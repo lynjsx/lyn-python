@@ -1,0 +1,136 @@
+"""Assembles the exact minimal JS scripts for a page:
+- 0 bytes if no interactive islands rendered (unless SPA nav / HMR explicitly enabled)
+- Includes ONLY the runtime modules (`blocks`, `components`, `context`, `live`, `call`, `server`)
+  and ONLY the tree-shaken Python helpers (`py.json`) actually used by islands on this page!
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections import deque
+from typing import Any
+
+DIST_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "runtime", "dist"))
+INLINE_MODULES = ("blocks", "components", "context", "live", "call", "server")
+SERVED_ASSETS = frozenset({"lyn.js", "nav.js", "hmr.js"})
+
+
+class BrowserRuntime:
+    _cache: dict[str, str] = {}
+    _py_catalog: dict[str, Any] | None = None
+
+    @classmethod
+    def dist_file(cls, name: str) -> str:
+        if name not in cls._cache:
+            path = os.path.join(DIST_DIR, name)
+            with open(path, "r", encoding="utf-8") as fh:
+                cls._cache[name] = fh.read()
+        return cls._cache[name]
+
+    @classmethod
+    def py_catalog(cls) -> dict[str, Any]:
+        if cls._py_catalog is None:
+            cls._py_catalog = json.loads(cls.dist_file("py.json"))
+        return cls._py_catalog
+
+    @classmethod
+    def asset_content(cls, name: str) -> str | None:
+        safe = os.path.basename(name)
+        if safe not in SERVED_ASSETS:
+            return None
+        return cls.dist_file(safe)
+
+    @classmethod
+    def py_bundle_for(cls, used_helpers: list[str] | set[str] | None) -> str:
+        if not used_helpers:
+            return ""
+        cat = cls.py_catalog()
+        fns: dict[str, str] = cat.get("functions") or {}
+        helpers: dict[str, str] = cat.get("helpers") or {}
+        needs: dict[str, list[str]] = cat.get("needs") or {}
+
+        needed_fns: list[str] = []
+        needed_fns_set: set[str] = set()
+        needed_helpers: list[str] = []
+        needed_helpers_set: set[str] = set()
+
+        q: deque[str] = deque(dict.fromkeys(str(h) for h in used_helpers))
+        while q:
+            item = q.popleft()
+            if item in fns and item not in needed_fns_set:
+                needed_fns_set.add(item)
+                needed_fns.append(item)
+                for dep in needs.get(item, []):
+                    q.append(dep)
+            elif item in helpers and item not in needed_helpers_set:
+                needed_helpers_set.add(item)
+                needed_helpers.append(item)
+                for dep in needs.get(item, []):
+                    q.append(dep)
+
+        if not needed_fns:
+            return ""
+
+        helper_code = ";".join(helpers[k] for k in needed_helpers)
+        fn_code = ",".join(fns[k] for k in needed_fns)
+        sep = ";" if helper_code else ""
+        body = f"{helper_code}{sep}const py={{{fn_code}}};return py;"
+        return (
+            f"__pe.py=Object.assign(__pe.py||{{}},"
+            f"(({cat['params']})=>{{{body}}})({{php:__pe.php,global:window}}));"
+        )
+
+    @classmethod
+    def scripts_for(
+        cls,
+        *,
+        compiled_files: list[Any],
+        islands: list[dict[str, Any]],
+        assets_path: str = "/_lyn/assets",
+        spa: bool = False,
+        hot: bool = False,
+    ) -> str:
+        if not islands and not spa and not hot:
+            return ""
+
+        parts: list[str] = []
+        used_mods: set[str] = set()
+        used_py: set[str] = set()
+        comp_js_seen: set[str] = set()
+        island_scripts: list[str] = []
+
+        if islands:
+            by_file = {cf.file: cf for cf in compiled_files}
+            for isl in islands:
+                cf = by_file.get(isl["file"])
+                if cf is None:
+                    continue
+                used_mods.update(cf.used_modules)
+                used_py.update(cf.used_py)
+                if cf.file not in comp_js_seen:
+                    comp_js_seen.add(cf.file)
+                    if cf.js_code.strip():
+                        island_scripts.append(cf.js_code)
+
+        parts.append(f'<script src="{assets_path}/lyn.js"></script>')
+        if spa or "nav" in used_mods:
+            parts.append(f'<script src="{assets_path}/nav.js"></script>')
+        if hot:
+            parts.append(f'<script src="{assets_path}/hmr.js"></script>')
+
+        inline: list[str] = []
+        for mod in INLINE_MODULES:
+            if mod in used_mods:
+                inline.append(cls.dist_file(f"{mod}.js").strip())
+
+        py_js = cls.py_bundle_for(sorted(used_py))
+        if py_js:
+            inline.append(py_js)
+        inline.extend(island_scripts)
+
+        if inline:
+            safe_js = "\n".join(inline).replace("</script", "<\\/script")
+            parts.append(f"<script>{safe_js}</script>")
+
+        return "\n".join(parts)

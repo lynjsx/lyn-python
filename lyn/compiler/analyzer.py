@@ -1,0 +1,821 @@
+"""AST-based analyzer for .lynpy files using Python's built-in `ast` module.
+
+- Distinguishes Components (Capitalized `def`) vs helpers / Server Functions (lowercase `def`)
+- Extracts `@route`, `@auth`, `@rate_limit`, `@service` decorators (and bare DSL calls above `def`)
+- Extracts reactive `state()`, `context()`, `live()`, `call()`, derived locals, local handlers
+  (both nested `def` and `lambda`), and reactive `Page.title/head/meta/redirect/path`
+- Classifies pure browser helpers (`can_run_in_browser`) vs server RPCs (`called_from_handlers`)
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..errors import CompileError
+from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode
+from .jsx_parser import JsxParser
+
+EVENT_ATTR_RE = re.compile(r"^on[A-Z]")
+
+SERVER_ONLY_NAMES: frozenset[str] = frozenset(
+    {
+        "open",
+        "os",
+        "sys",
+        "pathlib",
+        "Path",
+        "sqlite3",
+        "subprocess",
+        "socket",
+        "ssl",
+        "smtplib",
+        "urllib",
+        "http",
+        "shutil",
+        "tempfile",
+        "hashlib",
+        "hmac",
+        "secrets",
+        "time",
+        "datetime",
+        "Env",
+        "Db",
+        "Cache",
+        "Queue",
+        "Schedule",
+        "Storage",
+        "Mail",
+        "Auth",
+        "Events",
+        "Service",
+        "Live",
+        "LiveHub",
+        "validate",
+        "env",
+        "dispatch_job",
+        "job_progress",
+        "emit_event",
+        "live_notify",
+    }
+)
+
+BROWSER_SAFE_BUILTINS: frozenset[str] = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "bool",
+        "dict",
+        "enumerate",
+        "filter",
+        "float",
+        "format",
+        "int",
+        "len",
+        "list",
+        "map",
+        "max",
+        "min",
+        "range",
+        "reversed",
+        "round",
+        "set",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "zip",
+        "z_index",
+        "z_index_next",
+        "z_index_release",
+        "navigate",
+        "__lyn_jsx__",
+    }
+)
+
+
+@dataclass
+class ParamDef:
+    name: str
+    kind: str  # "req" | "opt" | "rest" | "keyreq" | "keyopt" | "keyrest"
+    default_code: str | None = None
+    annotation: str | None = None
+
+
+@dataclass
+class StateVar:
+    name: str
+    init_node: ast.AST | None
+    init_code: str
+    line: int
+
+
+@dataclass
+class ContextVar:
+    name: str
+    key_code: str
+    default_code: str
+    key_node: ast.AST
+    default_node: ast.AST | None
+    line: int
+
+
+@dataclass
+class LiveVar:
+    name: str
+    channel_code: str | None
+    init_code: str
+    auto_expr_node: ast.AST | None
+    line: int
+
+
+@dataclass
+class CallSpec:
+    vars: dict[str, str]
+    target_node: ast.AST
+    target_code: str
+    options: dict[str, dict[str, Any]]
+    is_callback: bool
+    line: int
+
+
+@dataclass
+class DerivedVar:
+    name: str
+    expr_node: ast.AST
+    expr_code: str
+    line: int
+
+
+@dataclass
+class LocalHandler:
+    name: str
+    node: ast.AST  # ast.FunctionDef or ast.Lambda
+    line: int
+
+
+@dataclass
+class PageBinding:
+    kind: str  # "title" | "head" | "redirect"
+    expr_node: ast.AST
+    expr_code: str
+    line: int
+
+
+@dataclass
+class RouteAnnotation:
+    path: str
+    methods: list[str] = field(default_factory=lambda: ["GET"])
+
+
+@dataclass
+class AuthAnnotation:
+    ability: str | None = None
+
+
+@dataclass
+class RateLimitAnnotation:
+    max: int = 60
+    per: int = 60
+
+
+@dataclass
+class ServiceAnnotation:
+    name: str = "default"
+
+
+@dataclass
+class ComponentDef:
+    name: str
+    params: list[ParamDef]
+    ast_node: ast.FunctionDef
+    line: int
+    col: int
+    state_vars: list[StateVar] = field(default_factory=list)
+    context_vars: list[ContextVar] = field(default_factory=list)
+    live_vars: list[LiveVar] = field(default_factory=list)
+    call_specs: list[CallSpec] = field(default_factory=list)
+    derived_vars: list[DerivedVar] = field(default_factory=list)
+    local_handlers: list[LocalHandler] = field(default_factory=list)
+    page_bindings: list[PageBinding] = field(default_factory=list)
+    uses_page_path: bool = False
+    is_interactive: bool = False
+    uses_blocks: bool = False
+    uses_server: bool = False
+    uses_nav: bool = False
+    route: RouteAnnotation | None = None
+    auth: AuthAnnotation | None = None
+    rate_limit: RateLimitAnnotation | None = None
+    service: ServiceAnnotation | None = None
+
+
+@dataclass
+class FunctionDef:
+    name: str
+    params: list[ParamDef]
+    ast_node: ast.FunctionDef
+    line: int
+    col: int
+    route: RouteAnnotation | None = None
+    auth: AuthAnnotation | None = None
+    rate_limit: RateLimitAnnotation | None = None
+    service: ServiceAnnotation | None = None
+    called_from_handlers: bool = False
+    can_run_in_browser: bool = False
+
+
+@dataclass
+class FileAnalysis:
+    file: str
+    raw_source: str
+    python_source: str
+    jsx_nodes: list[Any]
+    ast_tree: ast.Module
+    components: list[ComponentDef]
+    functions: list[FunctionDef]
+    top_level_code: str
+
+
+class Analyzer:
+    def __init__(self, source: str, file: str = "<eval>") -> None:
+        self._raw = str(source)
+        self._file = file
+        self._py_src = ""
+        self._jsx_nodes: list[Any] = []
+        self._components: list[ComponentDef] = []
+        self._functions: list[FunctionDef] = []
+
+    def analyze(self) -> FileAnalysis:
+        parsed_jsx = JsxParser(self._raw, file=self._file).parse()
+        self._py_src = parsed_jsx.python_source
+        self._jsx_nodes = parsed_jsx.nodes
+
+        try:
+            tree = ast.parse(self._py_src, filename=self._file)
+        except SyntaxError as exc:
+            raise CompileError(
+                exc.msg or "Python syntax error",
+                file=self._file,
+                line=exc.lineno or 1,
+                col=exc.offset or 1,
+            ) from exc
+
+        top_level_stmts: list[ast.stmt] = []
+        pending_route: RouteAnnotation | None = None
+        pending_auth: AuthAnnotation | None = None
+        pending_rate: RateLimitAnnotation | None = None
+        pending_service: ServiceAnnotation | None = None
+
+        for stmt in tree.body:
+            # Support bare top-level DSL statements right above def (route(...), auth(...), etc.)
+            if isinstance(stmt, ast.Expr):
+                ann = self._extract_annotation(stmt.value)
+                if ann is not None:
+                    if isinstance(ann, RouteAnnotation):
+                        pending_route = ann
+                    elif isinstance(ann, AuthAnnotation):
+                        pending_auth = ann
+                    elif isinstance(ann, RateLimitAnnotation):
+                        pending_rate = ann
+                    elif isinstance(ann, ServiceAnnotation):
+                        pending_service = ann
+                    continue
+
+            if isinstance(stmt, ast.FunctionDef):
+                dec_route, dec_auth, dec_rate, dec_service = self._extract_decorators(stmt.decorator_list)
+                route = dec_route or pending_route
+                auth = dec_auth or pending_auth
+                rate = dec_rate or pending_rate
+                service = dec_service or pending_service
+                pending_route = pending_auth = pending_rate = pending_service = None
+
+                name = stmt.name
+                params = self._extract_params(stmt.args)
+                if name and name[0].isupper():
+                    comp = self._analyze_component(stmt, name, params, route, auth, rate, service)
+                    self._components.append(comp)
+                else:
+                    fn = FunctionDef(
+                        name=name,
+                        params=params,
+                        ast_node=stmt,
+                        line=stmt.lineno,
+                        col=stmt.col_offset + 1,
+                        route=route,
+                        auth=auth,
+                        rate_limit=rate,
+                        service=service,
+                    )
+                    self._functions.append(fn)
+            else:
+                pending_route = pending_auth = pending_rate = pending_service = None
+                top_level_stmts.append(stmt)
+
+        fn_by_name = {f.name: f for f in self._functions}
+        for fn in self._functions:
+            fn.can_run_in_browser = (
+                fn.route is None
+                and fn.auth is None
+                and fn.service is None
+                and self._pure_browser_function(fn.ast_node, fn_by_name)
+            )
+
+        for comp in self._components:
+            self._mark_handler_server_calls(comp, fn_by_name)
+
+        top_code = "\n".join(self._slice(s) for s in top_level_stmts if self._slice(s))
+
+        return FileAnalysis(
+            file=self._file,
+            raw_source=self._raw,
+            python_source=self._py_src,
+            jsx_nodes=self._jsx_nodes,
+            ast_tree=tree,
+            components=self._components,
+            functions=self._functions,
+            top_level_code=top_code,
+        )
+
+    def _slice(self, node: ast.AST | None) -> str:
+        if node is None:
+            return ""
+        seg = ast.get_source_segment(self._py_src, node)
+        if seg is not None:
+            return seg
+        return ast.unparse(node)
+
+    def _extract_decorators(
+        self, decorators: list[ast.expr]
+    ) -> tuple[RouteAnnotation | None, AuthAnnotation | None, RateLimitAnnotation | None, ServiceAnnotation | None]:
+        route: RouteAnnotation | None = None
+        auth: AuthAnnotation | None = None
+        rate: RateLimitAnnotation | None = None
+        service: ServiceAnnotation | None = None
+        for dec in decorators:
+            ann = self._extract_annotation(dec)
+            if isinstance(ann, RouteAnnotation):
+                route = ann
+            elif isinstance(ann, AuthAnnotation):
+                auth = ann
+            elif isinstance(ann, RateLimitAnnotation):
+                rate = ann
+            elif isinstance(ann, ServiceAnnotation):
+                service = ann
+        return route, auth, rate, service
+
+    def _extract_annotation(self, expr: ast.expr) -> Any:
+        # Bare `@auth` decorator without parens
+        if isinstance(expr, ast.Name) and expr.id == "auth":
+            return AuthAnnotation(ability=None)
+
+        if not isinstance(expr, ast.Call):
+            return None
+
+        fn_name = None
+        if isinstance(expr.func, ast.Name):
+            fn_name = expr.func.id
+        elif isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name) and expr.func.value.id in ("lyn", "Lyn"):
+            fn_name = expr.func.attr
+
+        if fn_name == "route":
+            if not expr.args:
+                return None
+            first = expr.args[0]
+            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
+                return None
+            methods = ["GET"]
+            if len(expr.args) >= 2:
+                methods = [m.upper() for m in self._extract_str_list(expr.args[1])]
+            for kw in expr.keywords:
+                if kw.arg in ("method", "methods"):
+                    methods = [m.upper() for m in self._extract_str_list(kw.value)]
+            return RouteAnnotation(path=first.value, methods=methods)
+
+        if fn_name == "auth":
+            ability = None
+            if expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
+                ability = expr.args[0].value
+            for kw in expr.keywords:
+                if kw.arg == "ability" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    ability = kw.value.value
+            return AuthAnnotation(ability=ability)
+
+        if fn_name == "rate_limit":
+            max_req = 60
+            per_sec = 60
+            if len(expr.args) >= 1 and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, int):
+                max_req = expr.args[0].value
+            if len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant) and isinstance(expr.args[1].value, int):
+                per_sec = expr.args[1].value
+            for kw in expr.keywords:
+                if kw.arg == "max" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
+                    max_req = kw.value.value
+                elif kw.arg in ("per", "decay_seconds") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
+                    per_sec = kw.value.value
+            return RateLimitAnnotation(max=max_req, per=per_sec)
+
+        if fn_name == "service":
+            svc = "default"
+            if expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
+                svc = expr.args[0].value
+            return ServiceAnnotation(name=svc)
+
+        return None
+
+    def _extract_str_list(self, node: ast.expr) -> list[str]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            out: list[str] = []
+            for elt in node.elts:
+                out.extend(self._extract_str_list(elt))
+            return out or ["GET"]
+        return ["GET"]
+
+    def _extract_params(self, args: ast.arguments) -> list[ParamDef]:
+        out: list[ParamDef] = []
+        pos_args = list(args.posonlyargs) + list(args.args)
+        num_defaults = len(args.defaults)
+        first_default_idx = len(pos_args) - num_defaults
+
+        for idx, arg in enumerate(pos_args):
+            ann = self._slice(arg.annotation) if arg.annotation else None
+            if idx >= first_default_idx:
+                dflt = args.defaults[idx - first_default_idx]
+                out.append(ParamDef(name=arg.arg, kind="opt", default_code=self._slice(dflt), annotation=ann))
+            else:
+                out.append(ParamDef(name=arg.arg, kind="req", annotation=ann))
+
+        if args.vararg:
+            out.append(ParamDef(name=args.vararg.arg, kind="rest"))
+
+        for arg, dflt in zip(args.kwonlyargs, args.kw_defaults):
+            ann = self._slice(arg.annotation) if arg.annotation else None
+            if dflt is not None:
+                out.append(ParamDef(name=arg.arg, kind="keyopt", default_code=self._slice(dflt), annotation=ann))
+            else:
+                out.append(ParamDef(name=arg.arg, kind="keyreq", annotation=ann))
+
+        if args.kwarg:
+            out.append(ParamDef(name=args.kwarg.arg, kind="keyrest"))
+
+        return out
+
+    def _analyze_component(
+        self,
+        def_node: ast.FunctionDef,
+        name: str,
+        params: list[ParamDef],
+        route: RouteAnnotation | None,
+        auth: AuthAnnotation | None,
+        rate_limit: RateLimitAnnotation | None,
+        service: ServiceAnnotation | None,
+    ) -> ComponentDef:
+        state_vars: list[StateVar] = []
+        context_vars: list[ContextVar] = []
+        live_vars: list[LiveVar] = []
+        call_specs: list[CallSpec] = []
+        derived_vars: list[DerivedVar] = []
+        local_handlers: list[LocalHandler] = []
+        page_bindings: list[PageBinding] = []
+        reactive_names: set[str] = set()
+
+        for stmt in def_node.body:
+            # 1. `data, status, error, loading, run, progress = call(...)`
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], (ast.Tuple, ast.List))
+                and self._is_bare_call(stmt.value, "call")
+            ):
+                spec = self._extract_call_spec(stmt)
+                call_specs.append(spec)
+                for v in spec.vars.values():
+                    reactive_names.add(v)
+                continue
+
+            # 2. Nested `def handler(...): ...`
+            if isinstance(stmt, ast.FunctionDef):
+                local_handlers.append(LocalHandler(name=stmt.name, node=stmt, line=stmt.lineno))
+                continue
+
+            # 3. Single assignment: `x = state(...)`, `x = context(...)`, `x = live(...)`, `h = lambda ...`, `d = expr`
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                vname = stmt.targets[0].id
+                val = stmt.value
+                if isinstance(val, ast.Call) and isinstance(val.func, ast.Name):
+                    fname = val.func.id
+                    if fname == "state":
+                        init_node = val.args[0] if val.args else None
+                        init_code = self._slice(init_node) if init_node is not None else "None"
+                        state_vars.append(StateVar(name=vname, init_node=init_node, init_code=init_code, line=stmt.lineno))
+                        reactive_names.add(vname)
+                        continue
+                    if fname == "context":
+                        if not val.args:
+                            raise CompileError("context() requires a key name", file=self._file, line=stmt.lineno, col=stmt.col_offset + 1)
+                        key_node = val.args[0]
+                        default_node = val.args[1] if len(val.args) >= 2 else None
+                        context_vars.append(
+                            ContextVar(
+                                name=vname,
+                                key_code=self._slice(key_node),
+                                default_code=self._slice(default_node) if default_node is not None else "None",
+                                key_node=key_node,
+                                default_node=default_node,
+                                line=stmt.lineno,
+                            )
+                        )
+                        reactive_names.add(vname)
+                        continue
+                    if fname == "live":
+                        if not val.args:
+                            raise CompileError("live() requires at least 1 argument", file=self._file, line=stmt.lineno, col=stmt.col_offset + 1)
+                        if len(val.args) >= 2:
+                            live_vars.append(
+                                LiveVar(
+                                    name=vname,
+                                    channel_code=self._slice(val.args[0]),
+                                    init_code=self._slice(val.args[1]),
+                                    auto_expr_node=None,
+                                    line=stmt.lineno,
+                                )
+                            )
+                        else:
+                            live_vars.append(
+                                LiveVar(
+                                    name=vname,
+                                    channel_code=None,
+                                    init_code=self._slice(val.args[0]),
+                                    auto_expr_node=val.args[0],
+                                    line=stmt.lineno,
+                                )
+                            )
+                        reactive_names.add(vname)
+                        continue
+
+                if isinstance(val, ast.Lambda):
+                    local_handlers.append(LocalHandler(name=vname, node=val, line=stmt.lineno))
+                    continue
+
+                if self._reads_any_var(val, reactive_names) or self._contains_page_path(val):
+                    derived_vars.append(DerivedVar(name=vname, expr_node=val, expr_code=self._slice(val), line=stmt.lineno))
+                    reactive_names.add(vname)
+                    continue
+
+            # 4. Top-level reactive `Page.title(...)`, `Page.head(...)`, `Page.redirect(...)`
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and self._is_page_call(stmt.value):
+                kind = stmt.value.func.attr  # type: ignore[union-attr]
+                if kind in ("title", "head", "redirect") and stmt.value.args:
+                    arg = stmt.value.args[0]
+                    if self._reads_any_var(arg, reactive_names) or self._contains_page_path(arg):
+                        page_bindings.append(
+                            PageBinding(kind=kind, expr_node=arg, expr_code=self._slice(arg), line=stmt.lineno)
+                        )
+
+        uses_page_path = self._contains_page_path(def_node)
+        has_events = self._component_has_events(def_node)
+        uses_nav = uses_page_path or self._contains_navigate(def_node)
+        is_interactive = bool(
+            state_vars or context_vars or live_vars or call_specs or page_bindings or has_events or uses_page_path
+        )
+
+        return ComponentDef(
+            name=name,
+            params=params,
+            ast_node=def_node,
+            line=def_node.lineno,
+            col=def_node.col_offset + 1,
+            state_vars=state_vars,
+            context_vars=context_vars,
+            live_vars=live_vars,
+            call_specs=call_specs,
+            derived_vars=derived_vars,
+            local_handlers=local_handlers,
+            page_bindings=page_bindings,
+            uses_page_path=uses_page_path,
+            is_interactive=is_interactive,
+            uses_blocks=False,
+            uses_server=False,
+            uses_nav=uses_nav,
+            route=route,
+            auth=auth,
+            rate_limit=rate_limit,
+            service=service,
+        )
+
+    def _is_bare_call(self, node: ast.AST, name: str) -> bool:
+        return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+
+    def _is_page_call(self, node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "Page"
+        )
+
+    def _extract_call_spec(self, assign: ast.Assign) -> CallSpec:
+        slots = ("data", "status", "error", "loading", "run", "progress")
+        target = assign.targets[0]
+        assert isinstance(target, (ast.Tuple, ast.List))
+        vars_map: dict[str, str] = {}
+        for idx, elt in enumerate(target.elts):
+            if idx >= len(slots):
+                break
+            if isinstance(elt, ast.Name) and not elt.id.startswith("_"):
+                vars_map[slots[idx]] = elt.id
+
+        call_node = assign.value
+        assert isinstance(call_node, ast.Call)
+        if not call_node.args:
+            raise CompileError(
+                "call() requires a URL or callback target",
+                file=self._file,
+                line=assign.lineno,
+                col=assign.col_offset + 1,
+            )
+        target_node = call_node.args[0]
+        options: dict[str, dict[str, Any]] = {}
+        for kw in call_node.keywords:
+            if kw.arg:
+                options[kw.arg] = {"node": kw.value, "code": self._slice(kw.value)}
+
+        is_cb = isinstance(target_node, ast.Lambda)
+        return CallSpec(
+            vars=vars_map,
+            target_node=target_node,
+            target_code=self._slice(target_node),
+            options=options,
+            is_callback=is_cb,
+            line=assign.lineno,
+        )
+
+    def _contains_page_path(self, root: ast.AST) -> bool:
+        for n in ast.walk(root):
+            if self._is_page_call(n) and n.func.attr == "path":  # type: ignore[union-attr]
+                return True
+            if (
+                isinstance(n, ast.Attribute)
+                and isinstance(n.value, ast.Name)
+                and n.value.id == "Page"
+                and n.attr == "path"
+            ):
+                return True
+        return False
+
+    def _contains_navigate(self, root: ast.AST) -> bool:
+        for n in ast.walk(root):
+            if self._is_bare_call(n, "navigate"):
+                return True
+        # Also inspect JSX expressions inside this node
+        for jid in self._collect_jsx_ids(root):
+            if self._jsx_contains_call(self._jsx_nodes[jid], "navigate"):
+                return True
+        return False
+
+    def _jsx_contains_call(self, jnode: Any, fn_name: str) -> bool:
+        if isinstance(jnode, (ElementNode, ComponentNode)):
+            for attr in jnode.attrs:
+                if attr.kind == "expr" and fn_name in attr.value:
+                    try:
+                        tree = ast.parse(attr.value, mode="eval")
+                        if any(self._is_bare_call(n, fn_name) for n in ast.walk(tree)):
+                            return True
+                    except SyntaxError:
+                        pass
+            return any(self._jsx_contains_call(c, fn_name) for c in jnode.children)
+        if isinstance(jnode, FragmentNode):
+            return any(self._jsx_contains_call(c, fn_name) for c in jnode.children)
+        if isinstance(jnode, ExprNode):
+            try:
+                tree = ast.parse(jnode.code, mode="eval")
+                if any(self._is_bare_call(n, fn_name) for n in ast.walk(tree)):
+                    return True
+                for jid in self._collect_jsx_ids(tree):
+                    if self._jsx_contains_call(self._jsx_nodes[jid], fn_name):
+                        return True
+            except SyntaxError:
+                pass
+        return False
+
+    def _reads_any_var(self, root: ast.AST, var_set: set[str]) -> bool:
+        if not var_set:
+            return False
+        for n in ast.walk(root):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in var_set:
+                return True
+        return False
+
+    def _component_has_events(self, def_node: ast.FunctionDef) -> bool:
+        return any(self._jsx_has_events(self._jsx_nodes[jid]) for jid in self._collect_jsx_ids(def_node))
+
+    def _jsx_has_events(self, jnode: Any) -> bool:
+        if isinstance(jnode, (ElementNode, ComponentNode)):
+            if any(EVENT_ATTR_RE.match(a.name) for a in jnode.attrs):
+                return True
+            return any(self._jsx_has_events(c) for c in jnode.children)
+        if isinstance(jnode, FragmentNode):
+            return any(self._jsx_has_events(c) for c in jnode.children)
+        if isinstance(jnode, ExprNode):
+            try:
+                tree = ast.parse(jnode.code, mode="eval")
+            except SyntaxError:
+                return False
+            return any(self._jsx_has_events(self._jsx_nodes[jid]) for jid in self._collect_jsx_ids(tree))
+        return False
+
+    def _collect_jsx_ids(self, node: ast.AST) -> list[int]:
+        ids: list[int] = []
+        for n in ast.walk(node):
+            if (
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name)
+                and n.func.id == "__lyn_jsx__"
+                and n.args
+                and isinstance(n.args[0], ast.Constant)
+                and isinstance(n.args[0].value, int)
+            ):
+                ids.append(n.args[0].value)
+        return ids
+
+    def _pure_browser_function(self, def_node: ast.FunctionDef, fn_by_name: dict[str, FunctionDef]) -> bool:
+        param_names = {p.name for p in self._extract_params(def_node.args)}
+        local_assigned: set[str] = set(param_names)
+        for n in ast.walk(def_node):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                local_assigned.add(n.id)
+            elif isinstance(n, ast.ExceptHandler) and n.name:
+                local_assigned.add(n.name)
+
+        for n in ast.walk(def_node):
+            if isinstance(n, (ast.Import, ast.ImportFrom, ast.Global, ast.Await, ast.Yield, ast.YieldFrom)):
+                return False
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                ident = n.id
+                if ident in SERVER_ONLY_NAMES:
+                    return False
+                if ident in local_assigned or ident in BROWSER_SAFE_BUILTINS or ident in fn_by_name:
+                    continue
+                if ident and ident[0].isupper():
+                    return False
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                fname = n.func.id
+                if fname not in BROWSER_SAFE_BUILTINS and fname not in fn_by_name and fname not in local_assigned:
+                    return False
+        return True
+
+    def _mark_handler_server_calls(self, comp: ComponentDef, fn_by_name: dict[str, FunctionDef]) -> None:
+        # 1. Local handlers
+        for lh in comp.local_handlers:
+            self._scan_calls_for_server(lh.node, fn_by_name, comp)
+
+        # 2. call() callback targets
+        for cs in comp.call_specs:
+            if cs.is_callback:
+                self._scan_calls_for_server(cs.target_node, fn_by_name, comp)
+
+        # 3. live() initializers (so live.js can refresh via /_lyn/rpc on push events)
+        for lv in comp.live_vars:
+            try:
+                tree = ast.parse(lv.init_code, mode="eval")
+                self._scan_calls_for_server(tree, fn_by_name, comp)
+            except SyntaxError:
+                pass
+
+        # 4. Event attributes in JSX
+        for jid in self._collect_jsx_ids(comp.ast_node):
+            self._walk_jsx_for_server_calls(self._jsx_nodes[jid], fn_by_name, comp)
+
+    def _walk_jsx_for_server_calls(self, jnode: Any, fn_by_name: dict[str, FunctionDef], comp: ComponentDef) -> None:
+        if isinstance(jnode, (ElementNode, ComponentNode)):
+            for attr in jnode.attrs:
+                if EVENT_ATTR_RE.match(attr.name) and attr.kind == "expr":
+                    try:
+                        tree = ast.parse(attr.value, mode="eval")
+                        self._scan_calls_for_server(tree, fn_by_name, comp)
+                    except SyntaxError:
+                        pass
+            for child in jnode.children:
+                self._walk_jsx_for_server_calls(child, fn_by_name, comp)
+        elif isinstance(jnode, FragmentNode):
+            for child in jnode.children:
+                self._walk_jsx_for_server_calls(child, fn_by_name, comp)
+        elif isinstance(jnode, ExprNode):
+            try:
+                tree = ast.parse(jnode.code, mode="eval")
+                for jid in self._collect_jsx_ids(tree):
+                    self._walk_jsx_for_server_calls(self._jsx_nodes[jid], fn_by_name, comp)
+            except SyntaxError:
+                pass
+
+    def _scan_calls_for_server(self, node: ast.AST, fn_by_name: dict[str, FunctionDef], comp: ComponentDef) -> None:
+        for n in ast.walk(node):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                fname = n.func.id
+                if fname in fn_by_name:
+                    fn_by_name[fname].called_from_handlers = True
+                    comp.uses_server = True

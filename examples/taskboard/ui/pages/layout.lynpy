@@ -1,0 +1,18 @@
+def Layout(children=None):
+    Page.head('<link rel="stylesheet" href="/style.css">')
+    return (
+        <div>
+            <header class="topbar">
+                <a class="brand" href="/">
+                    <span class="pill">.lynpy</span>
+                    <span>Python TaskBoard</span>
+                </a>
+                <nav>
+                    <a href="/">Board</a>
+                    <a href="/about">About (0 JS)</a>
+                    <a href="/_lyn/studio" data-reload>⚙ Lyn Studio</a>
+                </nav>
+            </header>
+            <main>{children}</main>
+        </div>
+    )

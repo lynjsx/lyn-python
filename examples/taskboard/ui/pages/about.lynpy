@@ -1,0 +1,12 @@
+def About():
+    Page.title("About — lyn-python")
+    return (
+        <section class="card">
+            <h1>Zero-JS Static Page</h1>
+            <p>
+                This page is authored in <code>.lynpy</code> (Python + inline JSX) and rendered entirely on the server.
+                Because it declares no reactive state or event handlers, it ships <strong>0 bytes</strong> of component JavaScript.
+            </p>
+            <p><a href="/">← Back to TaskBoard</a></p>
+        </section>
+    )

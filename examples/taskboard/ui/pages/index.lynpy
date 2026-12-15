@@ -1,0 +1,155 @@
+from bootstrap import TaskBoardStore
+
+
+def list_tasks():
+    return TaskBoardStore.all()
+
+
+def create_task(title: str, priority: str):
+    clean = validate(
+        {"title": str(title).strip(), "priority": str(priority)},
+        {"title": "required|min:2|max:120", "priority": "required|in:low,medium,high"},
+    )
+    return TaskBoardStore.create(clean["title"], clean["priority"])
+
+
+def move_task(task_id: int, column: str):
+    clean = validate({"column": str(column)}, {"column": "required|in:todo,doing,done"})
+    return TaskBoardStore.move(int(task_id), clean["column"])
+
+
+def delete_task(task_id: int):
+    return TaskBoardStore.delete(int(task_id))
+
+
+def col_label(col: str) -> str:
+    if col == "todo":
+        return "To Do"
+    if col == "doing":
+        return "In Progress"
+    return "Done"
+
+
+def Index():
+    tasks = live("tasks", list_tasks())
+    draft = state("")
+    priority = state("medium")
+    filter_prio = state("all")
+    dragging = state(0)
+    over_col = state("")
+    err_msg = state("")
+    uploaded, upload_status, upload_err, uploading, do_upload, progress = call("/api/upload", method="POST")
+
+    visible = [t for t in tasks if filter_prio == "all" or t["priority"] == filter_prio]
+    open_count = sum(1 for t in tasks if t["column"] != "done")
+
+    Page.title(f"Python TaskBoard ({open_count} open)")
+
+    def add_task(e):
+        e.preventDefault()
+        err_msg = ""
+        try:
+            tasks = create_task(draft, priority)
+            draft = ""
+        except Exception as ex:
+            err_msg = ex.message
+
+    def set_filter(next_filter):
+        filter_prio = next_filter
+        navigate("/" if next_filter == "all" else f"/?priority={next_filter}", shallow=True)
+
+    def handle_upload(e):
+        if e.target.files[0]:
+            do_upload(e.target.files[0])
+
+    def handle_drag_over(e, col):
+        e.preventDefault()
+        if e.dataTransfer:
+            e.dataTransfer.dropEffect = "move"
+        if over_col != col:
+            over_col = col
+
+    def handle_drop(e, col):
+        e.preventDefault()
+        over_col = ""
+        tid = dragging if dragging > 0 else (int(e.dataTransfer.getData("text/plain")) if e.dataTransfer else 0)
+        dragging = 0
+        if tid > 0:
+            tasks = move_task(tid, col)
+
+    def handle_drag_start(e, tid):
+        dragging = tid
+        if e.dataTransfer:
+            e.dataTransfer.effectAllowed = "move"
+            e.dataTransfer.setData("text/plain", str(tid))
+
+    def handle_drag_end():
+        dragging = 0
+        over_col = ""
+
+    return (
+        <div>
+            <section class="toolbar">
+                <form class="form-row" onSubmit={add_task}>
+                    <input value={draft} onInput={lambda e: (draft := e.target.value)} placeholder="Add a Python task..." />
+                    <select value={priority} onChange={lambda e: (priority := e.target.value)}>
+                        <option value="high">High</option>
+                        <option value="medium">Medium</option>
+                        <option value="low">Low</option>
+                    </select>
+                    <button type="submit" disabled={len(draft.strip()) == 0}>Add Task</button>
+                </form>
+
+                <div class="form-row">
+                    <button type="button" class={"sec active" if filter_prio == "all" else "sec"} onClick={lambda: set_filter("all")}>All</button>
+                    <button type="button" class={"sec active" if filter_prio == "high" else "sec"} onClick={lambda: set_filter("high")}>High</button>
+                    <button type="button" class={"sec active" if filter_prio == "medium" else "sec"} onClick={lambda: set_filter("medium")}>Medium</button>
+                    <button type="button" class={"sec active" if filter_prio == "low" else "sec"} onClick={lambda: set_filter("low")}>Low</button>
+                </div>
+
+                <div class="form-row">
+                    <input type="file" disabled={uploading} onChange={handle_upload} />
+                    {<progress max="100" value={progress}>{progress}%</progress> if uploading else None}
+                    {<span class="ok">Uploaded: {uploaded["filename"]}</span> if upload_status == "success" else None}
+                    {<span class="err">{upload_err}</span> if upload_err is not None else None}
+                </div>
+            </section>
+
+            {<p class="err">{err_msg}</p> if err_msg != "" else None}
+
+            <section class="board">
+                {[
+                    <div
+                        key={col}
+                        data-col={col}
+                        class={"col drop-active" if over_col == col else "col"}
+                        onDragOver={lambda e: handle_drag_over(e, col)}
+                        onDrop={lambda e: handle_drop(e, col)}
+                    >
+                        <div class="col-head">
+                            <span>{col_label(col)}</span>
+                            <span>{len([t for t in visible if t["column"] == col])}</span>
+                        </div>
+                        {[
+                            <article
+                                key={t["id"]}
+                                data-task-id={t["id"]}
+                                class="task"
+                                draggable="true"
+                                onDragStart={lambda e: handle_drag_start(e, t["id"])}
+                                onDragEnd={handle_drag_end}
+                            >
+                                <div class="task-title">{t["title"]}</div>
+                                <div class="task-meta">
+                                    <span class={f"prio prio-{t['priority']}"}>{t["priority"]}</span>
+                                    <button type="button" class="sec" onClick={lambda: (tasks := delete_task(t["id"]))}>Delete</button>
+                                </div>
+                            </article>
+                            for t in visible if t["column"] == col
+                        ]}
+                    </div>
+                    for col in ["todo", "doing", "done"]
+                ]}
+            </section>
+        </div>
+    )

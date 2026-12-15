@@ -1,0 +1,45 @@
+# Realtime `live()` Subscriptions & `LiveHub`
+
+Subscribe any component variable to live server updates with zero WebSocket glue code.
+
+## Explicit or Auto-Tracked `live()`
+
+```python
+def list_tasks():
+    return Task.all()
+
+def Board():
+    # Explicit channel:
+    tasks = live("tasks", list_tasks())
+    # Or auto-tracked from Db.Model / Db.table reads during SSR:
+    # tasks = live(list_tasks())
+    return <ul>{[<li key={t["id"]}>{t["title"]}</li> for t in tasks]}</ul>
+```
+
+When the browser receives an event on `"tasks"`, `live.js` automatically refreshes `tasks` by calling `list_tasks()` over `/_lyn/rpc` (or directly applies the event payload if no RPC was attached).
+
+## Deny-by-Default Channel Authorization
+
+Register channel guards in `bootstrap.py` (supports exact names and `*` wildcards):
+
+```python
+from lyn import Live
+
+Live.channel("tasks", lambda user=None: True)
+Live.channel("org:*", lambda user, ch: user is not None and ch == f"org:{user['org_id']}")
+```
+
+Unauthorized channels are silently excluded from both polling and SSE streams.
+
+## Publishing Updates
+
+```python
+Live.notify("tasks", {"action": "create", "id": 5})
+# Or from any .lynpy file:
+live_notify("tasks", {"action": "create", "id": 5})
+```
+
+## Transport: Multiplexed ETag `304` + Native SSE
+
+- `GET /_lyn/live?channels=tasks&since=0` returns `{cursor, etag, events}` with `ETag` / `If-None-Match` `304 Not Modified` support and cross-tab `BroadcastChannel` sharing.
+- `GET /_lyn/live?channels=tasks&since=0&stream=1` upgrades to a live Server-Sent Events (`text/event-stream`) connection.

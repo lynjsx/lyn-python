@@ -1,0 +1,21 @@
+import platform
+from lyn.errors import RpcError
+from lyn.http.uploaded_file import UploadedFile
+
+
+@route("/api/health", method="GET")
+def health():
+    return {"ok": True, "framework": "lyn-python", "python": platform.python_version()}
+
+
+@route("/api/upload", method="POST")
+def upload_attachment(file):
+    if not isinstance(file, UploadedFile):
+        raise RpcError("Missing file upload", 400)
+    file.validate(max_bytes=5 * 1024 * 1024)
+    return {
+        "ok": True,
+        "filename": file.filename,
+        "size": file.size,
+        "content_type": file.content_type,
+    }

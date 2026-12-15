@@ -1,0 +1,75 @@
+# WSGI, ASGI, FastAPI, Flask & Django Integration
+
+`lyn-python` runs standalone with `lynpy serve` or embeds cleanly into any Python web server or framework with **zero extra dependencies**.
+
+## 1. Standalone WSGI (Gunicorn / uWSGI / Waitress)
+
+```python
+# wsgi.py
+from lyn import wsgi_app
+
+application = wsgi_app(".")
+# gunicorn wsgi:application -w 4 -b 0.0.0.0:8000
+```
+
+## 2. Standalone ASGI (Uvicorn / Hypercorn)
+
+```python
+# asgi.py
+from lyn import AsgiApp
+
+app = AsgiApp(".")
+# uvicorn asgi:app --host 0.0.0.0 --port 8000
+```
+
+## 3. FastAPI & Starlette
+
+Mount Lyn's runtime endpoints (`/_lyn/assets`, `/_lyn/rpc`, `/_lyn/live`, `/_lyn/studio`) and embed `.lynpy` islands directly into FastAPI HTML responses:
+
+```python
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from lyn import mount_fastapi
+
+api = FastAPI()
+lyn_ui = mount_fastapi(api, ".", mount_path="/_lyn")
+
+@api.get("/", response_class=HTMLResponse)
+async def home():
+    island = lyn_ui.render("Counter", initial=5)
+    return f"<!doctype html><html><body>{island}</body></html>"
+```
+
+## 4. Flask (Jinja2 `{{ lyn(...) }}` Helper)
+
+```python
+from flask import Flask, render_template_string
+from lyn import init_flask
+
+flask_app = Flask(__name__)
+init_flask(flask_app, ".")
+
+@flask_app.route("/")
+def index():
+    return render_template_string('<h1>Flask + Lyn</h1>{{ lyn("Counter", initial=3) }}')
+```
+
+`init_flask` wraps `flask_app.wsgi_app` with `WsgiMiddleware` for `/_lyn/*` and registers the `lyn()` Jinja2 global returning safe `RawHtml` (`__html__`).
+
+## 5. Django Views, Middleware & Templates
+
+```python
+from django.http import HttpResponse
+from lyn import DjangoAdapter
+
+lyn_django = DjangoAdapter(".")
+
+# Middleware in settings.py or custom wrapper:
+# mw = lyn_django.middleware(get_response, response_factory=HttpResponse)
+
+def dashboard(request):
+    island = lyn_django.render_component("Counter", initial=10)
+    return HttpResponse(f"<!doctype html><html><body>{island}</body></html>")
+```
+
+Because `RawHtml` implements `__html__()`, Django and Jinja2 templates render it safely without double-escaping.

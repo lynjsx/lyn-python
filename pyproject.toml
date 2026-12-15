@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lyn-python"
+version = "0.2.0"
+description = "Zero-dependency full-stack JSX-in-Python (.lynpy) reactive web framework for WSGI, ASGI, FastAPI, Flask, Django, and standalone Python."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Lyn Framework" }]
+keywords = ["lyn", "lynpy", "jsx", "python", "ssr", "islands", "realtime", "fullstack", "wsgi", "asgi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
+]
+dependencies = []
+
+[project.scripts]
+lynpy = "lyn.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lyn*"]
+
+[tool.setuptools.package-data]
+lyn = ["../runtime/dist/*"]

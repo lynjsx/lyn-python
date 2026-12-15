@@ -1,0 +1,217 @@
+"""Zero-dependency File Storage: LocalDisk (with HMAC temp URLs) + pure-Python AWS SigV4 S3Disk."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any
+
+
+class LocalDisk:
+    def __init__(self, *, root: str, public_prefix: str = "/uploads", secret: str | None = None) -> None:
+        self.root = os.path.abspath(str(root))
+        self.public_prefix = str(public_prefix).rstrip("/")
+        self._secret = secret or os.environ.get("LYN_APP_SECRET") or "lyn-dev-storage-secret"
+        os.makedirs(self.root, exist_ok=True)
+
+    def put(self, key: str, content: bytes | str | Any) -> str:
+        path = self._safe_path(key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if hasattr(content, "content") and isinstance(content.content, (bytes, bytearray)):
+            data = bytes(content.content)
+        elif isinstance(content, (bytes, bytearray)):
+            data = bytes(content)
+        else:
+            data = str(content).encode("utf-8")
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return str(key)
+
+    def get(self, key: str) -> bytes | None:
+        path = self._safe_path(key)
+        if not os.path.isfile(path):
+            return None
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def exists(self, key: str) -> bool:
+        return os.path.isfile(self._safe_path(key))
+
+    def delete(self, key: str) -> bool:
+        path = self._safe_path(key)
+        if os.path.isfile(path):
+            os.remove(path)
+        return True
+
+    def list(self, prefix: str = "") -> list[str]:
+        base = self._safe_path(prefix)
+        if not os.path.isdir(base):
+            return []
+        found: list[str] = []
+        for dirpath, _, filenames in os.walk(base):
+            for fn in filenames:
+                full = os.path.join(dirpath, fn)
+                rel = os.path.relpath(full, self.root).replace(os.sep, "/")
+                found.append(rel)
+        return sorted(found)
+
+    def url(self, key: str) -> str:
+        clean = str(key).lstrip("/")
+        return f"{self.public_prefix}/{clean}"
+
+    def signed_url(self, key: str, *, expires: int = 3600) -> str:
+        exp = int(time.time()) + int(expires)
+        clean = str(key).lstrip("/")
+        sig = hmac.new(self._secret.encode("utf-8"), f"{clean}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{self.url(clean)}?expires={exp}&sig={sig}"
+
+    def verify_signed_url(self, key: str, expires: int | str, sig: str) -> bool:
+        try:
+            exp = int(expires)
+        except (TypeError, ValueError):
+            return False
+        if time.time() > exp:
+            return False
+        clean = str(key).lstrip("/")
+        expected = hmac.new(self._secret.encode("utf-8"), f"{clean}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, str(sig))
+
+    def _safe_path(self, key: str) -> str:
+        clean = str(key).replace("\\", "/").lstrip("/")
+        if ".." in clean.split("/"):
+            raise ValueError("Path traversal not allowed")
+        full = os.path.abspath(os.path.join(self.root, clean))
+        if full != self.root and not full.startswith(self.root + os.sep):
+            raise ValueError("Path escapes storage root")
+        return full
+
+
+class S3Disk:
+    """Pure-Python AWS Signature V4 S3 / Cloudflare R2 / MinIO client (zero boto3 required)."""
+
+    def __init__(
+        self,
+        *,
+        bucket: str,
+        access_key: str,
+        secret_key: str,
+        region: str = "auto",
+        endpoint: str | None = None,
+    ) -> None:
+        self.bucket = str(bucket)
+        self._access_key = str(access_key)
+        self._secret_key = str(secret_key)
+        self.region = str(region)
+        self.endpoint = (endpoint or f"https://{self.bucket}.s3.{self.region}.amazonaws.com").rstrip("/")
+
+    def signed_url(
+        self,
+        key: str,
+        *,
+        method: str = "GET",
+        expires: int = 3600,
+        now: datetime | None = None,
+    ) -> str:
+        dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = dt.strftime("%Y%m%d")
+        scope = f"{date_stamp}/{self.region}/s3/aws4_request"
+        full_url = f"{self.endpoint}/{self._encode_key(key)}"
+        parsed = urllib.parse.urlparse(full_url)
+        host = parsed.netloc
+
+        query = {
+            "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+            "X-Amz-Credential": f"{self._access_key}/{scope}",
+            "X-Amz-Date": amz_date,
+            "X-Amz-Expires": str(int(expires)),
+            "X-Amz-SignedHeaders": "host",
+        }
+        canonical_qs = "&".join(f"{self._uri_encode(k)}={self._uri_encode(query[k])}" for k in sorted(query))
+        canonical_req = "\n".join(
+            [method.upper(), parsed.path, canonical_qs, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD"]
+        )
+        string_to_sign = "\n".join(
+            [
+                "AWS4-HMAC-SHA256",
+                amz_date,
+                scope,
+                hashlib.sha256(canonical_req.encode("utf-8")).hexdigest(),
+            ]
+        )
+        sig = hmac.new(self._signing_key(date_stamp), string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{full_url}?{canonical_qs}&X-Amz-Signature={sig}"
+
+    def put(self, key: str, content: bytes | str, *, content_type: str = "application/octet-stream") -> str:
+        data = bytes(content) if isinstance(content, (bytes, bytearray)) else str(content).encode("utf-8")
+        url = self.signed_url(key, method="PUT", expires=300)
+        req = urllib.request.Request(url, data=data, method="PUT", headers={"Content-Type": content_type})
+        with urllib.request.urlopen(req, timeout=15) as res:
+            if res.status < 200 or res.status >= 300:
+                raise RuntimeError(f"S3 PUT failed (HTTP {res.status})")
+        return str(key)
+
+    def get(self, key: str) -> bytes | None:
+        url = self.signed_url(key, method="GET", expires=300)
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as res:
+                return res.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise RuntimeError(f"S3 GET failed (HTTP {exc.code})") from exc
+
+    def delete(self, key: str) -> bool:
+        url = self.signed_url(key, method="DELETE", expires=300)
+        req = urllib.request.Request(url, method="DELETE")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as res:
+                return 200 <= res.status < 300
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return True
+            return False
+
+    def _signing_key(self, date_stamp: str) -> bytes:
+        k_date = hmac.new(f"AWS4{self._secret_key}".encode("utf-8"), date_stamp.encode("utf-8"), hashlib.sha256).digest()
+        k_region = hmac.new(k_date, self.region.encode("utf-8"), hashlib.sha256).digest()
+        k_service = hmac.new(k_region, b"s3", hashlib.sha256).digest()
+        return hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
+
+    def _encode_key(self, key: str) -> str:
+        clean = str(key).lstrip("/")
+        return "/".join(self._uri_encode(seg) for seg in clean.split("/"))
+
+    @staticmethod
+    def _uri_encode(s: str) -> str:
+        return urllib.parse.quote(str(s), safe="-_.~")
+
+
+class Storage:
+    LocalDisk = LocalDisk
+    S3Disk = S3Disk
+
+    _disks: dict[str, Any] = {}
+
+    @classmethod
+    def register(cls, name: str, disk: Any) -> Any:
+        cls._disks[str(name)] = disk
+        return disk
+
+    @classmethod
+    def disk(cls, name: str = "local") -> Any:
+        key = str(name)
+        if key not in cls._disks:
+            raise KeyError(f"Storage disk '{key}' not registered")
+        return cls._disks[key]
+
+    @classmethod
+    def reset(cls) -> None:
+        cls._disks = {}

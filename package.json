@@ -1,0 +1,11 @@
+{
+  "name": "lyn-python-runtime",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node runtime/build.mjs"
+  },
+  "devDependencies": {
+    "terser": "^5.36.0"
+  }
+}

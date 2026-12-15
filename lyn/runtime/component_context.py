@@ -1,0 +1,135 @@
+"""Tracks rendered islands during an HTTP request and resolves cross-file child components."""
+
+from __future__ import annotations
+
+import inspect
+import json
+from contextvars import ContextVar
+from typing import Any, Callable
+
+from ..errors import LynError
+from .raw_html import RawHtml
+
+_island_seq: ContextVar[int] = ContextVar("lyn_island_seq", default=0)
+_islands_var: ContextVar[list[dict[str, Any]] | None] = ContextVar("lyn_islands", default=None)
+_resolver_var: ContextVar[Callable[[str], tuple[Any, str] | None] | None] = ContextVar(
+    "lyn_component_resolver", default=None
+)
+
+
+class ComponentContext:
+    @classmethod
+    def reset(cls, resolver: Callable[[str], tuple[Any, str] | None] | None = None) -> None:
+        _island_seq.set(0)
+        _islands_var.set([])
+        _resolver_var.set(resolver)
+
+    @classmethod
+    def next_island_id(cls) -> str:
+        seq = _island_seq.get() + 1
+        _island_seq.set(seq)
+        return f"i{seq}"
+
+    @classmethod
+    def islands(cls) -> list[dict[str, Any]]:
+        lst = _islands_var.get()
+        if lst is None:
+            lst = []
+            _islands_var.set(lst)
+        return lst
+
+    @classmethod
+    def json_safe(cls, val: Any) -> bool:
+        if val is None or isinstance(val, (bool, int, float, str)):
+            return True
+        if isinstance(val, (list, tuple)):
+            return all(cls.json_safe(v) for v in val)
+        if isinstance(val, dict):
+            return all(isinstance(k, str) and cls.json_safe(v) for k, v in val.items())
+        return False
+
+    @classmethod
+    def record_island(
+        cls,
+        *,
+        id: str,
+        component: str,
+        file: str,
+        state: dict[str, Any],
+        props: dict[str, Any],
+        live: dict[str, Any],
+    ) -> None:
+        cls.islands().append(
+            {
+                "id": id,
+                "component": component,
+                "file": file,
+                "state": state,
+                "props": props,
+                "live": live,
+            }
+        )
+
+    @classmethod
+    def wrap_island(
+        cls,
+        html: Any,
+        *,
+        id: str,
+        component: str,
+        state: dict[str, Any],
+        props: dict[str, Any],
+        live: dict[str, Any],
+        has_root_tag: bool,
+    ) -> RawHtml:
+        body = str(html)
+        if not has_root_tag:
+            body = (
+                f'<div data-pe-id="{RawHtml.escape(id)}" '
+                f'data-pe-comp="{RawHtml.escape(component)}">{body}</div>'
+            )
+        payload: dict[str, Any] = {"state": state, "props": props}
+        if live:
+            payload["live"] = live
+        encoded = json.dumps(payload, default=str).replace("</", "<\\/")
+        return RawHtml(
+            f'{body}<script type="application/json" data-pe-state="{RawHtml.escape(id)}">{encoded}</script>'
+        )
+
+    @classmethod
+    def call_component(cls, name: str, current_globals: dict[str, Any], kwargs: dict[str, Any]) -> Any:
+        # 1. Same module first
+        fn = current_globals.get(name)
+        if callable(fn):
+            return cls._invoke(fn, kwargs)
+
+        # 2. Project-wide cross-file resolver
+        resolver = _resolver_var.get()
+        if resolver is not None:
+            resolved = resolver(name)
+            if resolved is not None:
+                mod, comp_name = resolved
+                target = getattr(mod, comp_name, None)
+                if callable(target):
+                    return cls._invoke(target, kwargs)
+
+        raise LynError(f"Unknown Lyn component <{name}>")
+
+    @classmethod
+    def _invoke(cls, fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        call_kw: dict[str, Any] = {}
+        for k, v in kwargs.items():
+            if k in params or has_varkw:
+                call_kw[k] = v
+            elif k == "class" and "class_name" in params:
+                call_kw["class_name"] = v
+            elif k == "class" and "className" in params:
+                call_kw["className"] = v
+            elif "-" in k:
+                snake = k.replace("-", "_")
+                if snake in params:
+                    call_kw[snake] = v
+        return fn(**call_kw)
