@@ -21,7 +21,13 @@
     'multiple', 'hidden', 'open', 'autofocus', 'novalidate'
   ]);
   // As Lyn\Runtime\Html: attributes holding a URL (see safeUrl), and those whose values are "true" and "false"
-  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'data', 'codebase']);
+  const URL_ATTRS = new Set([
+    'href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'data', 'codebase',
+    'background', 'ping', 'srcset', 'longdesc', 'manifest', 'dynsrc', 'lowsrc'
+  ]);
+  // Where a data:image/* URL may go (an image can't run script), and the attributes holding a list of URLs
+  const IMAGE_URL_ATTRS = new Set(['src', 'poster', 'srcset']);
+  const URL_LIST_ATTRS = new Set(['srcset', 'ping']);
   // Attributes parsed as a whole HTML document (as lyn.runtime.raw_html.HTML_ATTRS): never set from data.
   const HTML_ATTRS = new Set(['srcdoc']);
   const SAFE_SCHEMES = new Set(['http', 'https', 'mailto', 'tel', 'sms', 'blob']);
@@ -104,12 +110,29 @@
    * url, or about:blank when its scheme could run script on the page (javascript:) or open a page of its own
    * (data:text/html): as Lyn\Runtime\Html::safeUrl(), which says what is kept.
    */
-  function safeUrl(url) {
+  function safeUrl(url, allowImageData = true) {
     const bare = url.replace(/^[\x00-\x20]+/, '').replace(/[\t\n\r]/g, '');
     const m = /^([a-z][a-z0-9+.-]*):/i.exec(bare);
     if (!m) return url;
     const scheme = m[1].toLowerCase();
-    return SAFE_SCHEMES.has(scheme) || (scheme === 'data' && /^data:image\//i.test(bare)) ? url : 'about:blank';
+    return SAFE_SCHEMES.has(scheme) || (allowImageData && scheme === 'data' && /^data:image\//i.test(bare)) ? url : 'about:blank';
+  }
+
+  /**
+   * An URL attribute's value made safe (as lyn.runtime.raw_html.RawHtml.safe_url_attr): data:image/* only on
+   * src, poster and srcset, and every URL of srcset / ping checked; one unsafe URL makes the value about:blank.
+   */
+  function safeUrlAttr(lower, value) {
+    const allowImage = IMAGE_URL_ATTRS.has(lower);
+    if (URL_LIST_ATTRS.has(lower)) {
+      for (const cand of value.split(',')) {
+        const fields = cand.split(/\s+/).filter((f) => f !== '');
+        const urls = lower === 'ping' ? fields : fields.slice(0, 1);
+        if (urls.some((u) => safeUrl(u, allowImage) !== u)) return 'about:blank';
+      }
+      return value;
+    }
+    return safeUrl(value, allowImage);
   }
 
   /** A ; { or } in a style value stays part of it (as Lyn\Runtime\Html::cssEscape()). */
@@ -212,7 +235,7 @@
       el.setAttribute(attrName, '');
     } else {
       const str = isArrayLike(val) ? tokenList(val) : php.strval(val);
-      el.setAttribute(attrName, URL_ATTRS.has(lower) ? safeUrl(str) : str);
+      el.setAttribute(attrName, URL_ATTRS.has(lower) ? safeUrlAttr(lower, str) : str);
     }
   }
 

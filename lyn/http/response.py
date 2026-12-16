@@ -22,6 +22,22 @@ def check_header(name: str, value: str) -> None:
         raise ValueError(f"HTTP header {name!r} holds CR, LF or NUL")
 
 
+def _utf8(text: str) -> bytes:
+    """UTF-8 bytes; a lone surrogate (from surrogateescape-decoded data) becomes `?` instead of an error."""
+    return text.encode("utf-8", errors="replace")
+
+
+def is_external_url(location: Any) -> bool:
+    """True when a redirect target names a host (`https://x`, `//x`, `/\\x`) or a scheme (`javascript:`).
+
+    Browsers drop tabs and newlines and treat `\\` like `/`, so `/\\evil.example` and `/<TAB>/evil.example` count too.
+    """
+    raw = re.sub(r"[\t\n\r]", "", str(location)).lstrip("\x00 \x0b\x0c").replace("\\", "/")
+    if raw.startswith("//"):
+        return True
+    return bool(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw))
+
+
 def safe_location(location: Any) -> str:
     """A redirect target with CR, LF and NUL percent-encoded, so it can't add headers."""
     return _BAD_HEADER_RE.sub(lambda m: "%{:02X}".format(ord(m.group(0))), str(location))
@@ -54,7 +70,7 @@ class Response:
             if isinstance(body, (bytes, bytearray)):
                 self._body_bytes = bytes(body)
             else:
-                self._body_bytes = str(body).encode("utf-8")
+                self._body_bytes = _utf8(str(body))
 
     @classmethod
     def html(cls, html: Any, *, status: int = 200, headers: dict[str, str] | None = None) -> Response:
@@ -78,7 +94,18 @@ class Response:
         return cls(str(text), status=status, headers=hdrs)
 
     @classmethod
-    def redirect(cls, location: str, *, status: int = 302, headers: dict[str, str] | None = None) -> Response:
+    def redirect(
+        cls,
+        location: str,
+        *,
+        status: int = 302,
+        headers: dict[str, str] | None = None,
+        allow_external: bool = False,
+    ) -> Response:
+        """A redirect to a path on this site. Another host (or a scheme) raises ValueError unless
+        `allow_external=True`, so a `?next=` taken from a link can't send users to another site."""
+        if not allow_external and is_external_url(location):
+            raise ValueError(f"Refusing to redirect to an external URL {str(location)[:200]!r}: pass allow_external=True")
         hdrs = {"location": safe_location(location)}
         if headers:
             hdrs.update({k.lower(): v for k, v in headers.items()})
@@ -99,7 +126,7 @@ class Response:
         if self.is_stream and self._stream is not None:
             buf = bytearray()
             for chunk in self._stream:
-                buf.extend(chunk if isinstance(chunk, (bytes, bytearray)) else str(chunk).encode("utf-8"))
+                buf.extend(chunk if isinstance(chunk, (bytes, bytearray)) else _utf8(str(chunk)))
             self._body_bytes = bytes(buf)
             self._stream = None
             self.is_stream = False
@@ -118,7 +145,7 @@ class Response:
     def iter_bytes(self) -> Iterator[bytes]:
         if self.is_stream and self._stream is not None:
             for chunk in self._stream:
-                yield chunk if isinstance(chunk, (bytes, bytearray)) else str(chunk).encode("utf-8")
+                yield chunk if isinstance(chunk, (bytes, bytearray)) else _utf8(str(chunk))
         else:
             yield self._body_bytes
 
@@ -164,7 +191,7 @@ class Response:
                 chunk = await asyncio.to_thread(next, it, _STREAM_END)
                 if chunk is _STREAM_END or disconnected.is_set():
                     break
-                data = chunk if isinstance(chunk, (bytes, bytearray)) else str(chunk).encode("utf-8")
+                data = chunk if isinstance(chunk, (bytes, bytearray)) else _utf8(str(chunk))
                 if data:
                     await send({"type": "http.response.body", "body": data, "more_body": True})
             if not disconnected.is_set():

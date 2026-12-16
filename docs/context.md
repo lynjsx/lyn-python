@@ -40,7 +40,9 @@ def Inbox():
 - `Page.title(text)` — sets `<title>` during SSR and updates `document.title` reactively.
 - `Page.head(html)` / `Page.meta(name, content)` — deduplicates `<head>` tags during SSR and syncs them in the browser.
 - `Page.path()` — returns current pathname in SSR and subscribes to `lyn:navigated` in the browser.
-- `Page.redirect(url, status=302)` — sends an HTTP redirect on SSR or navigates on reactive state change.
+- `Page.redirect(url, status=302)` — sends an HTTP redirect on SSR or navigates on reactive state change. On the
+  server, a URL with another host or a scheme (`https://...`, `//host`, `/\host`) raises unless you pass
+  `allow_external=True` (the same goes for `Response.redirect`), so a `?next=` from a link can't send users away.
 - `Page.status(code)` — sets the HTTP response status code.
 
 ## Semantic Z-Index Manager (`z_index`)

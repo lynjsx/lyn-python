@@ -12,14 +12,29 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
+from ._fs import DIR_MODE, FILE_MODE, make_private_dir, write_private
+
 
 class LocalDisk:
-    def __init__(self, *, root: str, public_prefix: str = "/uploads", secret: str | None = None) -> None:
-        self.root = os.path.abspath(str(root))
+    def __init__(
+        self,
+        *,
+        root: str,
+        public_prefix: str = "/uploads",
+        secret: str | None = None,
+        file_mode: int = FILE_MODE,
+        dir_mode: int = DIR_MODE,
+    ) -> None:
+        # The real path, so a symlinked root still contains its own files (see _safe_path).
+        self.root = os.path.realpath(os.path.abspath(str(root)))
         self.public_prefix = str(public_prefix).rstrip("/")
         # None: a key derived from the app secret (Auth.derived_key("storage")), looked up when a URL is signed.
         self._secret = secret or None
-        os.makedirs(self.root, exist_ok=True)
+        # New files are 0600 and new folders 0700 by default: pass file_mode=0o644, dir_mode=0o755 when another
+        # user (say, a web server) serves them.
+        self.file_mode = int(file_mode)
+        self.dir_mode = int(dir_mode)
+        make_private_dir(self.root, self.dir_mode)
 
     def _signing_key(self) -> bytes:
         from .auth import Auth
@@ -30,15 +45,14 @@ class LocalDisk:
 
     def put(self, key: str, content: bytes | str | Any) -> str:
         path = self._safe_path(key)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        make_private_dir(os.path.dirname(path), self.dir_mode)
         if hasattr(content, "content") and isinstance(content.content, (bytes, bytearray)):
             data = bytes(content.content)
         elif isinstance(content, (bytes, bytearray)):
             data = bytes(content)
         else:
             data = str(content).encode("utf-8")
-        with open(path, "wb") as fh:
-            fh.write(data)
+        write_private(path, data, self.file_mode)
         return str(key)
 
     def get(self, key: str) -> bytes | None:
@@ -88,14 +102,20 @@ class LocalDisk:
             return False
         clean = str(key).lstrip("/")
         expected = hmac.new(self._signing_key(), f"{clean}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, str(sig))
+        return hmac.compare_digest(expected.encode("ascii"), str(sig).encode("utf-8"))
 
     def _safe_path(self, key: str) -> str:
         clean = str(key).replace("\\", "/").lstrip("/")
+        if "\x00" in clean:
+            raise ValueError("NUL byte in storage key")
         if ".." in clean.split("/"):
             raise ValueError("Path traversal not allowed")
         full = os.path.abspath(os.path.join(self.root, clean))
         if full != self.root and not full.startswith(self.root + os.sep):
+            raise ValueError("Path escapes storage root")
+        # A symlink inside the root must not lead out of it.
+        real = os.path.realpath(full)
+        if real != self.root and not real.startswith(self.root + os.sep):
             raise ValueError("Path escapes storage root")
         return full
 
@@ -195,6 +215,9 @@ class S3Disk:
 
     def _encode_key(self, key: str) -> str:
         clean = str(key).lstrip("/")
+        # `.` and `..` segments would be resolved by the server (another bucket or object); NUL is never a key.
+        if "\x00" in clean or any(seg in (".", "..") for seg in clean.split("/")):
+            raise ValueError(f"Invalid S3 object key {key!r}")
         return "/".join(self._uri_encode(seg) for seg in clean.split("/"))
 
     @staticmethod

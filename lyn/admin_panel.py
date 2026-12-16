@@ -23,6 +23,7 @@ import html as _html
 import inspect
 import ipaddress
 import json
+import logging
 import os
 import platform
 import re
@@ -44,11 +45,18 @@ from .permissions import Permissions
 from .runtime.server_registry import check_auth, check_permissions, user_can
 
 _ADMIN_ROLES = frozenset({"admin", "super", "superadmin", "super_admin", "owner"})
+log = logging.getLogger("lyn")
+
 _LOOPBACK_STRINGS = frozenset({"127.0.0.1", "::1", "localhost"})
+# Headers a reverse proxy adds: the localhost-only dev console never answers through one.
+_PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
 
 
 class _LoginLimiter:
-    """Per-IP sliding-window brute-force limiter for `/_lyn/admin/api/login` (10 / 60s)."""
+    """Per-IP sliding-window brute-force limiter for `/_lyn/admin/api/login` (10 / 60s). At most MAX_KEYS
+    addresses are tracked: idle ones are dropped first, then the oldest."""
+
+    MAX_KEYS = 10_000
 
     def __init__(self) -> None:
         self._buckets: dict[str, list[float]] = {}
@@ -57,6 +65,13 @@ class _LoginLimiter:
     def attempt(self, key: str, max_attempts: int = 10, decay_seconds: int = 60) -> tuple[bool, int]:
         now = time.monotonic()
         with self._lock:
+            if key not in self._buckets and len(self._buckets) >= self.MAX_KEYS:
+                for k in [k for k, b in self._buckets.items() if not b or now - b[-1] >= decay_seconds]:
+                    del self._buckets[k]
+                if len(self._buckets) >= self.MAX_KEYS:
+                    oldest = sorted(self._buckets, key=lambda k: self._buckets[k][-1] if self._buckets[k] else 0.0)
+                    for k in oldest[: len(oldest) // 2]:
+                        del self._buckets[k]
             bucket = [t for t in self._buckets.get(key, []) if now - t < decay_seconds]
             if len(bucket) >= max_attempts:
                 retry = max(1, int(decay_seconds - (now - bucket[0])))
@@ -132,7 +147,7 @@ class AdminPanel:
 
     @classmethod
     def encode_session(cls, user: dict[str, Any], *, ttl: int = 86_400) -> str:
-        data = {"user": user, "_exp": int(time.time()) + int(ttl), "_nonce": secrets.token_hex(8)}
+        data = {"user": user, "_exp": int(time.time()) + int(ttl), "_sid": secrets.token_hex(16)}
         raw = json.dumps(data, separators=(",", ":"), default=str).encode("utf-8")
         b64 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
         sig = hmac.new(Auth.derived_key("admin_session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
@@ -147,7 +162,7 @@ class AdminPanel:
             if not b64 or not sig:
                 return None
             expected = hmac.new(Auth.derived_key("admin_session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(sig, expected):
+            if not hmac.compare_digest(sig.encode("utf-8"), expected.encode("ascii")):
                 return None
             pad = "=" * (-len(b64) % 4)
             parsed = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
@@ -155,12 +170,31 @@ class AdminPanel:
                 return None
             if time.time() > float(parsed["_exp"]):
                 return None
+            if Auth.is_revoked(parsed.get("_sid")):
+                return None
             user = parsed.get("user")
             return user if isinstance(user, dict) else None
         except LynError:
             raise
         except Exception:
             return None
+
+    @classmethod
+    def revoke_session(cls, token: str | None) -> bool:
+        """Ends an admin session token before it expires (logout)."""
+        sid, exp = Auth._token_sid(token, "admin_session")
+        if sid is None:
+            return False
+        Auth.revoke_sid(sid, exp)
+        return True
+
+    @staticmethod
+    def _dev_peer_ok(request: Request, raw_peer: str | None) -> bool:
+        """The localhost-only dev mode: a loopback socket peer, reached directly (no reverse proxy in between)."""
+        peer = raw_peer if raw_peer is not None else request.remote_ip
+        if not AdminPanel._is_loopback_ip(peer):
+            return False
+        return not any(request.header(h) for h in _PROXY_HEADERS)
 
     @classmethod
     def session_cookie(cls, token: str, *, secure: bool = False, clear: bool = False) -> str:
@@ -191,8 +225,7 @@ class AdminPanel:
             and self.authenticate is None
             and not self.has_env_credentials()
         ):
-            peer = raw_peer if raw_peer is not None else request.remote_ip
-            if not self._is_loopback_ip(peer):
+            if not self._dev_peer_ok(request, raw_peer):
                 return self._with_security_headers(
                     Response.json(
                         {
@@ -1097,7 +1130,7 @@ class AdminPanel:
                 if not is_api and not self._expects_json(request):
                     if self.built_in_login:
                         return Response.html(self._render_login_html(request, raw_peer), status=200)
-                    return Response.redirect(Auth.login_redirect(), status=302)
+                    return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
                 return Response.json({"ok": False, "error": "Unauthenticated"}, status=401)
             if not self._user_satisfies_ability(active_user, self.ability):
                 if is_api:
@@ -1113,13 +1146,12 @@ class AdminPanel:
                 if not is_api and not self._expects_json(request):
                     if self.built_in_login:
                         return Response.html(self._render_login_html(request, raw_peer), status=200)
-                    return Response.redirect(Auth.login_redirect(), status=302)
+                    return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
                 return Response.json({"ok": False, "error": "Unauthenticated"}, status=401)
             return None
 
         if self.allow_loopback_dev:
-            peer = raw_peer if raw_peer is not None else request.remote_ip
-            if not self._is_loopback_ip(peer):
+            if not self._dev_peer_ok(request, raw_peer):
                 return Response.json(
                     {
                         "ok": False,
@@ -1200,7 +1232,7 @@ class AdminPanel:
         if request.method != "POST":
             return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "POST"})
 
-        bucket = f"lyn_admin_login:{request.remote_ip}"
+        bucket = f"lyn_admin_login:{request.client_ip}"
         ok_rate, retry = self._login_limiter.attempt(bucket, 10, 60)
         if not ok_rate:
             return Response.json(
@@ -1242,12 +1274,12 @@ class AdminPanel:
             env_user = self._env_str("LYN_ADMIN_EMAIL") or self._env_str("LYN_ADMIN_USER") or "admin"
             env_hash = self._env_str("LYN_ADMIN_PASSWORD_HASH")
             env_pass = self._env_str("LYN_ADMIN_PASSWORD")
-            user_ok = hmac.compare_digest(env_user.lower(), identity.lower())
+            user_ok = hmac.compare_digest(env_user.lower().encode("utf-8"), identity.lower().encode("utf-8"))
             pass_ok = False
             if env_hash is not None:
                 pass_ok = Auth.verify_password(password, env_hash)
             elif env_pass is not None:
-                pass_ok = hmac.compare_digest(env_pass, password)
+                pass_ok = hmac.compare_digest(env_pass.encode("utf-8"), password.encode("utf-8"))
             if user_ok and pass_ok:
                 user = {"id": "env-admin", "name": env_user, "email": env_user, "role": "admin"}
         elif self._has_db_users_table():
@@ -1270,12 +1302,14 @@ class AdminPanel:
                         stored_pw = row[cand]
                         break
             if row is None or stored_pw is None:
-                if self._dummy_hash is None:
-                    self._dummy_hash = Auth.hash_password(secrets.token_hex(16), iterations=10_000)
-                Auth.verify_password(password, self._dummy_hash)
+                # Same cost as a real check, so the answer time doesn't tell which accounts exist.
+                if AdminPanel._dummy_hash is None:
+                    AdminPanel._dummy_hash = Auth.hash_password(secrets.token_hex(16))
+                Auth.verify_password(password, AdminPanel._dummy_hash)
             elif Auth.verify_password(password, stored_pw):
                 Auth.login(row)
                 user = self._normalize_user(row)
+                self._rehash_if_needed(table, row, password, stored_pw)
         else:
             return Response.json(
                 {
@@ -1298,16 +1332,33 @@ class AdminPanel:
 
         self._login_limiter.clear(bucket)
         token = self.encode_session(user)
-        cookie = self.session_cookie(token, secure=request.is_secure)
+        cookie = self.session_cookie(token, secure=request.is_secure or Env.is_production())
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
+
+    @staticmethod
+    def _rehash_if_needed(table: str, row: dict[str, Any], password: str, stored_pw: str) -> None:
+        """Stores a new hash when the stored one uses fewer iterations than today's default (best effort)."""
+        if not Auth.needs_rehash(stored_pw):
+            return
+        id_col = Auth.id_column() if Auth.id_column() in row else "id"
+        if row.get(id_col) is None:
+            return
+        for col in (Auth.password_column(), "password_hash", "password"):
+            if row.get(col) == stored_pw:
+                try:
+                    Db.table(table).where(id_col, row[id_col]).update({col: Auth.hash_password(password)})
+                except Exception:
+                    log.warning("Lyn Admin could not rehash the password of %s=%r", id_col, row[id_col], exc_info=True)
+                return
 
     def _api_logout(self, request: Request) -> Response:
         if request.method != "POST":
             return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "POST"})
         self.project.boot()
+        self.revoke_session(request.cookies.get(self.COOKIE_NAME))
         Auth.logout()
         Auth.clear_cache()
-        cookie = self.session_cookie("", secure=request.is_secure, clear=True)
+        cookie = self.session_cookie("", secure=request.is_secure or Env.is_production(), clear=True)
         return Response.json({"ok": True}, status=200, headers={"set-cookie": cookie})
 
     def _api_dev_login(self, request: Request, raw_peer: str | None) -> Response:
@@ -1340,7 +1391,7 @@ class AdminPanel:
         user = self._normalize_user(picked) or {"id": target_id, "role": "admin"}
         Auth.clear_cache()
         token = self.encode_session(user)
-        cookie = self.session_cookie(token, secure=request.is_secure)
+        cookie = self.session_cookie(token, secure=request.is_secure or Env.is_production())
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
 
     def _is_local_dev_quick_login_allowed(self, request: Request, raw_peer: str | None) -> bool:
@@ -1348,8 +1399,7 @@ class AdminPanel:
             return False
         if Env.is_production():
             return False
-        peer = raw_peer if raw_peer is not None else request.remote_ip
-        return self._is_loopback_ip(peer)
+        return self._dev_peer_ok(request, raw_peer)
 
     def _dev_admin_accounts(self, request: Request, raw_peer: str | None) -> list[dict[str, Any]]:
         if not self._is_local_dev_quick_login_allowed(request, raw_peer):

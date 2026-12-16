@@ -13,7 +13,7 @@ _page_state: ContextVar[dict[str, Any] | None] = ContextVar("lyn_page_state", de
 def _get_state() -> dict[str, Any]:
     st = _page_state.get()
     if st is None:
-        st = {"title": None, "head": [], "path": "/", "status": 200, "redirect": None}
+        st = {"title": None, "head": [], "path": "/", "status": 200, "redirect": None, "allow_external": False}
         _page_state.set(st)
     return st
 
@@ -21,7 +21,9 @@ def _get_state() -> dict[str, Any]:
 class Page:
     @classmethod
     def reset(cls, path: str = "/") -> None:
-        _page_state.set({"title": None, "head": [], "path": path or "/", "status": 200, "redirect": None})
+        _page_state.set(
+            {"title": None, "head": [], "path": path or "/", "status": 200, "redirect": None, "allow_external": False}
+        )
 
     @classmethod
     def title(cls, value: str | None = None) -> str | None:
@@ -56,10 +58,12 @@ class Page:
         return int(st["status"])
 
     @classmethod
-    def redirect(cls, url: str, status: int = 302) -> None:
+    def redirect(cls, url: str, status: int = 302, *, allow_external: bool = False) -> None:
+        """Redirects to a path on this site; another host needs `allow_external=True` (see Response.redirect)."""
         st = _get_state()
         st["redirect"] = str(url)
         st["status"] = int(status)
+        st["allow_external"] = bool(allow_external)
 
     @classmethod
     def snapshot(cls) -> dict[str, Any]:
@@ -70,4 +74,5 @@ class Page:
             "path": st["path"],
             "status": st["status"],
             "redirect": st["redirect"],
+            "allow_external": bool(st.get("allow_external")),
         }

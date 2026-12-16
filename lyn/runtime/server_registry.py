@@ -75,7 +75,8 @@ def public_error(exc: BaseException, *, debug: bool) -> str:
 
 
 class RateLimiter:
-    """Sliding-window limiter keyed by name and client IP. Idle keys are pruned so the table stays bounded."""
+    """Sliding-window limiter keyed by name and client IP (`Request.client_ip`: the socket peer, or the address
+    a trusted proxy forwarded). Idle keys are pruned so the table stays bounded."""
 
     MAX_KEYS = 50_000
 
@@ -85,7 +86,7 @@ class RateLimiter:
         self._calls = 0
 
     def hit(self, name: str, rl: Any, request: Any) -> None:
-        ip = getattr(request, "remote_ip", "local") if request is not None else "local"
+        ip = (getattr(request, "client_ip", None) or getattr(request, "remote_ip", "local")) if request is not None else "local"
         key = f"{name}:{ip}"
         per = float(rl.per)
         now = time.monotonic()

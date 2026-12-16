@@ -21,8 +21,15 @@ BOOL_ATTRS: frozenset[str] = frozenset(
 )
 
 URL_ATTRS: frozenset[str] = frozenset(
-    {"href", "xlink:href", "src", "action", "formaction", "poster", "cite", "data", "codebase"}
+    {
+        "href", "xlink:href", "src", "action", "formaction", "poster", "cite", "data", "codebase",
+        "background", "ping", "srcset", "longdesc", "manifest", "dynsrc", "lowsrc",
+    }
 )
+# The attributes that may also hold a data:image/* URL: an image can't run script (an SVG as an <img> can't).
+IMAGE_URL_ATTRS: frozenset[str] = frozenset({"src", "poster", "srcset"})
+# Attributes holding a list of URLs: every one is checked.
+URL_LIST_ATTRS: frozenset[str] = frozenset({"srcset", "ping"})
 # Attributes whose value is parsed as a whole HTML document: escaping can't make an untrusted value safe.
 HTML_ATTRS: frozenset[str] = frozenset({"srcdoc"})
 
@@ -68,15 +75,33 @@ class RawHtml:
         )
 
     @staticmethod
-    def safe_url(url: str) -> str:
+    def safe_url(url: str, *, allow_image_data: bool = True) -> str:
+        """`url`, or about:blank when its scheme could run script (javascript:, vbscript:, data: other than
+        data:image/*). Browsers skip leading spaces and control characters and drop tabs and newlines, so this does
+        too before reading the scheme. `allow_image_data=False` refuses data:image/* as well."""
         bare = re.sub(r"^[\x00-\x20]+", "", url).replace("\t", "").replace("\n", "").replace("\r", "")
         m = _SCHEME_RE.match(bare)
         if not m:
             return url
         scheme = m.group(1).lower()
-        if scheme in SAFE_SCHEMES or (scheme == "data" and bare.lower().startswith("data:image/")):
+        if scheme in SAFE_SCHEMES or (allow_image_data and scheme == "data" and bare.lower().startswith("data:image/")):
             return url
         return "about:blank"
+
+    @classmethod
+    def safe_url_attr(cls, name: str, value: str) -> str:
+        """An URL attribute's value made safe: data:image/* only where an image goes (src, poster, srcset), and
+        every URL of a list attribute (srcset, ping) checked; one unsafe URL makes the whole value about:blank."""
+        lower = name.lower()
+        allow_image = lower in IMAGE_URL_ATTRS
+        if lower in URL_LIST_ATTRS:
+            for cand in value.split(","):
+                fields = cand.split()
+                urls = fields if lower == "ping" else fields[:1]
+                if any(cls.safe_url(u, allow_image_data=allow_image) != u for u in urls):
+                    return "about:blank"
+            return value
+        return cls.safe_url(value, allow_image_data=allow_image)
 
     @staticmethod
     def css_escape(css: str) -> str:
@@ -141,6 +166,6 @@ class RawHtml:
 
         val_str = str(val)
         if lower in URL_ATTRS:
-            val_str = cls.safe_url(val_str)
+            val_str = cls.safe_url_attr(lower, val_str)
 
         return f' {name}="{cls.escape(val_str)}"'

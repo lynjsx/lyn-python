@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from ..auth import Auth
 from ..config import Config
 from ..env import Env
-from ..errors import LynError, RateLimitError, RpcError, ValidationError
+from ..errors import AuthError, LynError, RateLimitError, RpcError, ValidationError
 from ..permissions import Permissions
 from ..project import EndpointRoute, PageRoute, Project
 from ..runtime.browser_runtime import BrowserRuntime
@@ -107,7 +107,8 @@ class App:
             self._enable_dev_admin()
 
     def _enable_dev_admin(self) -> None:
-        if self._admin is None:
+        # The localhost-only dev console never runs in production; app.admin() with a guard is the way there.
+        if self._admin is None and not Env.is_production():
             from ..admin_panel import AdminPanel
 
             cfg = self.project.config
@@ -245,7 +246,34 @@ class App:
 
     def _dispatch_with_middleware(self, req: Request) -> Response:
         t0 = time.perf_counter()
+        cfg = self.project.config
+        req.trusted_proxies = list(cfg.trusted_proxies)
+        auth_scope = Auth.begin_request()
+        try:
+            res = self._run_chain(req)
+        finally:
+            Auth.end_request(auth_scope)
+        self._add_security_headers(req, res)
+        if cfg.studio_enabled() and not req.path.startswith(cfg.studio_path) and req.path != "/_lyn/hmr":
+            ms = (time.perf_counter() - t0) * 1000.0
+            self._profiler.record(method=req.method, path=req.path, status=res.status, duration_ms=ms)
+        return res
 
+    def _add_security_headers(self, req: Request, res: Response) -> None:
+        """Default security headers (Config.security_headers, HSTS on HTTPS); a response's own headers win."""
+        cfg = self.project.config
+        if cfg.studio_enabled() and (req.path == cfg.studio_path or req.path.startswith(cfg.studio_path + "/")):
+            # An app-wide CORS middleware must never open Studio to other origins.
+            for name in [k for k in res.headers if k.startswith("access-control-")]:
+                del res.headers[name]
+        for name, value in (cfg.security_headers or {}).items():
+            if value:
+                res.headers.setdefault(str(name).lower(), str(value))
+        hsts = cfg.hsts_value()
+        if hsts and req.is_secure:
+            res.headers.setdefault("strict-transport-security", hsts)
+
+    def _run_chain(self, req: Request) -> Response:
         def base_handler(r: Request) -> Response:
             return self._route_request(r)
 
@@ -260,10 +288,6 @@ class App:
             res.header_items()
         except Exception as exc:
             res = self._error_json(exc)
-        cfg = self.project.config
-        if cfg.studio_enabled() and not req.path.startswith(cfg.studio_path) and req.path != "/_lyn/hmr":
-            ms = (time.perf_counter() - t0) * 1000.0
-            self._profiler.record(method=req.method, path=req.path, status=res.status, duration_ms=ms)
         return res
 
     def _error_json(self, exc: BaseException) -> Response:
@@ -283,6 +307,9 @@ class App:
                 self.project.refresh()
             cfg = self.project.config
             path = req.path
+
+            if req.is_json and cfg.max_json_bytes is not None and len(req.body) > cfg.max_json_bytes:
+                return self._error_json(PayloadTooLarge(cfg.max_json_bytes))
 
             # 0. Built-in Lyn Studio Developer UI (`/_lyn/studio`)
             if cfg.studio_enabled() and (path == cfg.studio_path or path.startswith(cfg.studio_path + "/")):
@@ -317,7 +344,7 @@ class App:
                 return self._handle_live(req)
 
             # 4. Dev hot-reload poll (`GET /_lyn/hmr`)
-            if path == "/_lyn/hmr" and req.method == "GET" and cfg.hot_reload:
+            if path == "/_lyn/hmr" and req.method == "GET" and cfg.hot_reload and not Env.is_production():
                 return Response.json({"version": self.project.version_token()})
 
             # 5. Static files in `public/`
@@ -374,7 +401,9 @@ class App:
 
         # A signed call from another node of the service mesh: checked, then run as the user it forwards.
         if req.header(SIG_HEADER):
-            payload = Service.verify_request(req.body, req.header(SIG_HEADER))
+            payload = Service.verify_request(
+                req.body, req.header(SIG_HEADER), method=req.method, path=self.project.config.rpc_path
+            )
             result = self.project.server_registry.dispatch(
                 payload, request=req, user=payload.get("user"), trusted=True
             )
@@ -538,13 +567,25 @@ class App:
             if not perms:
                 perms = list(getattr(route.comp_def, "permissions", []) or [])
             expects_json = "application/json" in req.header("accept").lower() or req.is_json
+            # `@auth` / `@auth("ability")` and `@rate_limit` on a page, as on RPC functions and endpoints.
+            try:
+                check_auth(route.comp_def, user)
+            except AuthError as exc:
+                if exc.status == 401 and not expects_json:
+                    return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
+                if not expects_json:
+                    return Response.text("Forbidden", status=exc.status)
+                return Response.json({"error": str(exc)}, status=exc.status)
+            rl = getattr(route.comp_def, "rate_limit", None)
+            if rl is not None:
+                self.project.server_registry.rate_limiter.hit(f"page:{route.comp_def.name}", rl, req)
             for perm in perms:
                 if not getattr(perm, "enforce", True):
                     continue
                 if not Permissions.allowed(perm.key, user):
                     if user is None:
                         if not expects_json:
-                            return Response.redirect(Auth.login_redirect(), status=302)
+                            return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
                         return Response.json({"error": "Unauthenticated"}, status=401)
                     if not expects_json:
                         return Response.text("Forbidden", status=403)
@@ -561,12 +602,14 @@ class App:
                 csrf_token=csrf,
             )
             if rendered.get("redirect"):
-                return Response.redirect(rendered["redirect"], status=rendered["status"])
+                return Response.redirect(
+                    rendered["redirect"], status=rendered["status"], allow_external=bool(rendered.get("allow_external"))
+                )
 
             headers = {"x-content-type-options": "nosniff"}
             if fresh:
                 # The page reads the token from <meta name="csrf-token">, so the cookie can be HttpOnly.
-                secure = "; Secure" if req.is_secure else ""
+                secure = "; Secure" if req.is_secure or Env.is_production() else ""
                 headers["set-cookie"] = f"_lyn_csrf={csrf}; Path=/; SameSite=Lax; HttpOnly{secure}"
             return Response.html(rendered["html"], status=rendered["status"], headers=headers)
         finally:
@@ -587,6 +630,10 @@ class App:
             return None
         full = os.path.abspath(os.path.join(pub, clean))
         if not (full.startswith(pub + os.sep) and os.path.isfile(full)):
+            return None
+        # A symlink in public/ must not serve a file from outside it.
+        real_pub = os.path.realpath(pub)
+        if not os.path.realpath(full).startswith(real_pub + os.sep):
             return None
         _, ext = os.path.splitext(full)
         mime = MIME_TYPES.get(ext.lower(), "application/octet-stream")

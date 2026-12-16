@@ -25,6 +25,20 @@ from .z_index import ZIndex
 
 _INT_RE = re.compile(r"^-?\d+$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_NUMBER_RE = re.compile(r"^-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
+_NUMERIC_RULES = frozenset({"integer", "int", "numeric"})
+_KNOWN_RULES = frozenset({"required", "string", "integer", "int", "numeric", "email", "min", "max", "in"})
+
+
+def _number(val: Any) -> float | None:
+    """The numeric value of an int, float or numeric string (bools aren't numbers), else None."""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str) and _NUMBER_RE.match(val.strip()):
+        return float(val.strip())
+    return None
 
 
 # --- Decorators (also parsed statically by Analyzer) ---
@@ -111,9 +125,10 @@ def navigate(_url: str, **_opts: Any) -> None:
 
 
 def validate(data: dict[str, Any], rules: dict[str, str | list[str]]) -> dict[str, Any]:
-    """Validates input dict against Lyn rule strings (`required|string|int|email|min:N|max:N|in:a,b`).
+    """Validates input dict against Lyn rule strings (`required|string|int|numeric|email|min:N|max:N|in:a,b`).
 
-    Returns a dict of validated fields, or raises `ValidationError` (HTTP 422).
+    `min` / `max` compare the number for a field with `int` / `integer` / `numeric`, else a string's length. Returns a dict of validated fields, or raises `ValidationError` (HTTP 422). An unknown rule
+    name raises ValueError: a typo never passes silently.
     """
     inp = {str(k): v for k, v in (data or {}).items()} if isinstance(data, dict) else {}
     clean: dict[str, Any] = {}
@@ -123,6 +138,9 @@ def validate(data: dict[str, Any], rules: dict[str, str | list[str]]) -> dict[st
         key = str(field)
         val = inp.get(key)
         parts = rule_spec if isinstance(rule_spec, list) else str(rule_spec).split("|")
+        rule_names = {str(r).strip().partition(":")[0] for r in parts}
+        # With integer / numeric, min and max compare the number ("100" with max:10 fails), not the text length.
+        numeric_field = bool(rule_names & _NUMERIC_RULES)
         field_errs: list[str] = []
 
         for raw_rule in parts:
@@ -130,6 +148,8 @@ def validate(data: dict[str, Any], rules: dict[str, str | list[str]]) -> dict[st
             if not rule:
                 continue
             name, _, arg = rule.partition(":")
+            if name not in _KNOWN_RULES:
+                raise ValueError(f"Unknown validation rule '{name}' for field '{key}'")
             if name == "required":
                 if val is None or (isinstance(val, str) and not val.strip()) or (isinstance(val, (list, dict)) and not val):
                     field_errs.append("is required")
@@ -142,21 +162,24 @@ def validate(data: dict[str, Any], rules: dict[str, str | list[str]]) -> dict[st
                     or (isinstance(val, str) and _INT_RE.match(val))
                 ):
                     field_errs.append("must be an integer")
+            elif name == "numeric":
+                if val is not None and _number(val) is None:
+                    field_errs.append("must be a number")
             elif name == "email":
                 if val is not None and str(val) != "" and not _EMAIL_RE.match(str(val)):
                     field_errs.append("must be a valid email")
-            elif name == "min":
-                lim = int(arg)
-                if isinstance(val, str) and len(val) < lim:
-                    field_errs.append(f"must be at least {lim} characters")
-                elif isinstance(val, (int, float)) and not isinstance(val, bool) and val < lim:
-                    field_errs.append(f"must be at least {lim}")
-            elif name == "max":
-                lim = int(arg)
-                if isinstance(val, str) and len(val) > lim:
-                    field_errs.append(f"must be at most {lim} characters")
-                elif isinstance(val, (int, float)) and not isinstance(val, bool) and val > lim:
-                    field_errs.append(f"must be at most {lim}")
+            elif name in ("min", "max"):
+                lim = float(arg)
+                shown = int(lim) if lim.is_integer() else lim
+                num = _number(val) if numeric_field else (
+                    val if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+                )
+                if num is not None:
+                    if (name == "min" and num < lim) or (name == "max" and num > lim):
+                        field_errs.append(f"must be at {'least' if name == 'min' else 'most'} {shown}")
+                elif isinstance(val, str) and not numeric_field:
+                    if (name == "min" and len(val) < lim) or (name == "max" and len(val) > lim):
+                        field_errs.append(f"must be at {'least' if name == 'min' else 'most'} {shown} characters")
             elif name == "in":
                 allowed = arg.split(",")
                 if val is not None and str(val) not in allowed:

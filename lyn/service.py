@@ -1,7 +1,9 @@
 """Microservices RPC mesh & `--split` service router with HMAC-SHA256 request signing.
 
 A mesh call is a POST to the service node's RPC endpoint whose JSON body holds the function, its arguments,
-the calling user, a timestamp and a nonce, signed with `X-Lyn-Service-Sig: HMAC-SHA256(secret, body)`.
+the calling user, a timestamp and a nonce, signed with
+`X-Lyn-Service-Sig: HMAC-SHA256(secret, "POST <rpc path>\n" + body)`, so a signature is valid for that one
+method, path and body.
 The receiving node checks the signature, refuses calls older than `MAX_SKEW` seconds or whose nonce it has
 already seen, and runs the function as the forwarded user.
 """
@@ -63,16 +65,26 @@ class Service:
         return cls._secret or os.environ.get("LYN_SERVICE_SECRET") or None
 
     @classmethod
-    def sign(cls, body: str | bytes, secret: str) -> str:
+    def sign(cls, body: str | bytes, secret: str, *, method: str = "POST", path: str = "/_lyn/rpc") -> str:
+        """HMAC-SHA256 over the method, the path and the body."""
         raw = body if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
-        return hmac.new(str(secret).encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        signed = f"{str(method).upper()} {path}\n".encode("utf-8") + bytes(raw)
+        return hmac.new(str(secret).encode("utf-8"), signed, hashlib.sha256).hexdigest()
 
     @classmethod
-    def verify_signature(cls, body: str | bytes, provided_sig: str | None, secret: str | None) -> bool:
+    def verify_signature(
+        cls,
+        body: str | bytes,
+        provided_sig: str | None,
+        secret: str | None,
+        *,
+        method: str = "POST",
+        path: str = "/_lyn/rpc",
+    ) -> bool:
         if not provided_sig or not secret:
             return False
-        expected = cls.sign(body, secret)
-        return hmac.compare_digest(expected, str(provided_sig))
+        expected = cls.sign(body, secret, method=method, path=path)
+        return hmac.compare_digest(expected.encode("ascii"), str(provided_sig).encode("utf-8"))
 
     @classmethod
     def identity(cls, user: Any) -> Any:
@@ -86,14 +98,25 @@ class Service:
         return {"id": uid} if uid is not None else None
 
     @classmethod
-    def verify_request(cls, body: bytes, provided_sig: str | None, *, now: float | None = None) -> dict[str, Any]:
-        """Checks a signed mesh call and returns its payload; raises RpcError (401, or 503 with no secret)."""
+    def verify_request(
+        cls,
+        body: bytes,
+        provided_sig: str | None,
+        *,
+        now: float | None = None,
+        method: str = "POST",
+        path: str = "/_lyn/rpc",
+    ) -> dict[str, Any]:
+        """Checks a signed mesh call and returns its payload; raises RpcError (401, or 503 with no secret).
+
+        `method` and `path` are this node's: the receiving request's method and its configured RPC path.
+        """
         from .errors import RpcError
 
         secret = cls.secret()
         if not secret:
             raise RpcError("This node has no LYN_SERVICE_SECRET, so it accepts no service mesh calls", 503)
-        if not cls.verify_signature(body, provided_sig, secret):
+        if not cls.verify_signature(body, provided_sig, secret, method=method, path=path):
             raise RpcError("Invalid service signature", 401)
         try:
             payload = json.loads(body.decode("utf-8"))
@@ -150,7 +173,7 @@ class Service:
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-Lyn-Rpc": "1",
-            "X-Lyn-Service-Sig": cls.sign(body, cfg["secret"]),
+            "X-Lyn-Service-Sig": cls.sign(body, cfg["secret"], method="POST", path=cfg["rpc_path"]),
         }
 
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
