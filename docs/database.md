@@ -45,6 +45,14 @@ with Db.connection().transaction(immediate=True) as conn:
     conn.table("accounts").where("id", 2).update({"balance": 110})
 ```
 
+A nested `transaction()` is a SAVEPOINT on SQLite: if it raises, only its own writes roll back. On a DB-API
+(`native=`) connection it is part of the outer transaction. `conn.in_transaction()` (or `Db.in_transaction()`) is
+true inside any `transaction()` block, and in a transaction begun with a raw `conn.execute("BEGIN")`, which runs
+until your own `COMMIT` or `ROLLBACK`.
+
+`conn.after_commit(fn)` runs `fn` once the open transaction has committed (at once outside one), and never if it
+rolls back. Model broadcasts use it, so subscribers never refetch data that isn't committed yet.
+
 ## Lightweight `Model` with Automatic `LiveHub` Broadcasts
 
 ```python
