@@ -31,7 +31,8 @@ The secret comes from `Auth.set_secret(...)` or the `LYN_APP_SECRET` environment
 - anywhere else, Lyn makes a random secret for the process and logs a warning, so sessions and signed URLs end
   when the process stops.
 
-There is no built-in default secret. Sessions and `LocalDisk` signed URLs use separate keys derived from the
+In production the secret must be at least 32 bytes, or signing raises `LynError`. There is no built-in default
+secret. Sessions and `LocalDisk` signed URLs use separate keys derived from the
 secret (`Auth.derived_key("session")`, `Auth.derived_key("storage")`), so neither signature works for the other.
 Tokens without an expiry are refused.
 
@@ -43,7 +44,15 @@ app.use(Auth.session_middleware(cookie_name="lyn_session"))
 
 # after a successful login, in an endpoint:
 return Response.json({"ok": True}, headers={"set-cookie": Auth.session_cookie(token, ttl=86_400)})
+
+# at logout: the token stops working at once, not only when it expires
+Auth.revoke_session(req.cookies.get("lyn_session"))
 ```
+
+Every token has its own id (`_sid`), so each login makes a new one. `Auth.revoke_session()` keeps the id in
+`Cache` until the token would have expired: with several processes, use a shared store (`Cache.use(...)` with
+Redis or a shared folder). While `App` handles a request, `Auth.login()` / `Auth.logout()` change only that
+request's user, never other requests'.
 
 ## Protecting RPCs & Endpoints (`@auth`, `@rate_limit`)
 
@@ -58,9 +67,12 @@ def delete_account(account_id: int):
 - Authenticated users lacking the required ability/role receive HTTP `403`.
 - Exceeding `@rate_limit` returns HTTP `429` with `retry_after` and a `Retry-After` header.
 
-Both decorators work the same on server functions (RPC) and on `@route` endpoints. A user has an ability when
-`user.can(ability)` is true, or, for a dict user, when it is in `user["abilities"]` or equals `user["role"]`
-(`role == "admin"` has every ability). Rate limits count per function and client IP.
+Both decorators work the same on server functions (RPC), on `@route` endpoints and on page components (a guest
+who opens an `@auth` page is redirected to `Auth.login_redirect()`; a user without the ability gets `403`). A user
+has an ability when `user.can(ability)` is true, or, for a dict user, when it is in `user["abilities"]` or equals
+`user["role"]` (`role == "admin"` has every ability). Rate limits count per function and client IP
+(`Request.client_ip`: behind a reverse proxy, list it in `trusted_proxies` or `LYN_TRUSTED_PROXIES`, or every
+visitor shares the proxy's address).
 
 ### Cross-site requests
 

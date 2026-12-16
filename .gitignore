@@ -13,3 +13,16 @@ venv/
 node_modules/
 .DS_Store
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.sqlite
+*.sqlite3
+*.db
+storage/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml

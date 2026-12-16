@@ -40,7 +40,8 @@ lynpy serve --port 8081 --split=billing
 ### How mesh calls are secured
 
 - The calling node checks `@auth`, `@rate_limit` and the RPC guard as usual, then sends the function, its
-  arguments, the calling user, a timestamp and a nonce, signed with HMAC-SHA256 (`X-Lyn-Service-Sig`).
+  arguments, the calling user, a timestamp and a nonce, signed with HMAC-SHA256 (`X-Lyn-Service-Sig`) over the
+  method, the RPC path and the body (`POST /_lyn/rpc\n` + body), so a signature is good for that call only.
 - The service node checks the signature, refuses calls more than 60 seconds old or whose nonce it has already
   seen (replays), and runs the function as the forwarded user, so `@auth("ability")` works on the node too.
   A user that isn't a dict is forwarded as `user.to_dict()`, or `{"id": user.id}`.

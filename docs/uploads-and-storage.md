@@ -49,6 +49,10 @@ files = disk.list("docs")
 temp_url = disk.signed_url("docs/readme.txt", expires=600)
 ```
 
+Keys can't leave `root`: `..`, a NUL byte, or a symlink pointing outside it raise `ValueError`. New files are
+created `0600` and folders `0700`; pass `file_mode=0o644, dir_mode=0o755` when another user (a web server) serves
+them. `S3Disk` refuses keys with `.` or `..` segments.
+
 `LocalDisk` rejects `..` traversal attempts automatically. Signed URLs use a key derived from the app secret
 (`LYN_APP_SECRET`, see [Auth](auth-and-middleware.md)), or from `secret=` when given. There is no built-in default.
 

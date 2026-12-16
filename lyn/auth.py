@@ -24,6 +24,14 @@ log = logging.getLogger("lyn")
 
 _UNSET = object()
 _request_user_var: ContextVar[Any] = ContextVar("lyn_auth_request_user", default=_UNSET)
+# True while App handles a request: Auth.login()/logout() then change only this request's user, and the
+# current_user_resolver's answer is cached for this request only, never for the whole process.
+_in_request: ContextVar[bool] = ContextVar("lyn_auth_in_request", default=False)
+_request_resolved: ContextVar[Any] = ContextVar("lyn_auth_request_resolved", default=_UNSET)
+MIN_SECRET_BYTES = 32
+# PBKDF2 iteration counts accepted from a stored hash: a huge count would make verifying it a denial of service.
+MIN_PASSWORD_ITERATIONS = 1_000
+MAX_PASSWORD_ITERATIONS = 10_000_000
 
 
 class Auth:
@@ -88,26 +96,46 @@ class Auth:
         _request_user_var.reset(token)
 
     @classmethod
+    def begin_request(cls) -> tuple[Token[bool], Token[Any], Token[Any]]:
+        """Marks the start of a request (App does this): user changes stay inside it. Pass the result to end_request."""
+        return (_in_request.set(True), _request_user_var.set(_UNSET), _request_resolved.set(_UNSET))
+
+    @classmethod
+    def end_request(cls, tokens: tuple[Token[bool], Token[Any], Token[Any]]) -> None:
+        _request_resolved.reset(tokens[2])
+        _request_user_var.reset(tokens[1])
+        _in_request.reset(tokens[0])
+
+    @classmethod
+    def in_request(cls) -> bool:
+        return _in_request.get()
+
+    @classmethod
     def set_user(cls, user: Any) -> None:
-        cls._session_user = user
-        cls._cached_user = user
-        cls._user_loaded = True
-        cls._clear_permissions_cache()
+        cls.login(user)
 
     @classmethod
     def login(cls, user: Any) -> None:
-        cls._session_user = user
-        cls._cached_user = user
-        cls._user_loaded = True
+        """Sets the current user: for this request only while App handles one, else for the process (CLI, tests)."""
+        if _in_request.get():
+            _request_user_var.set(user)
+        else:
+            cls._session_user = user
+            cls._cached_user = user
+            cls._user_loaded = True
         cls._clear_permissions_cache()
 
     @classmethod
     def logout(cls) -> None:
-        cls._session_user = None
-        cls._cached_user = None
-        cls._user_loaded = False
-        if _request_user_var.get() is not _UNSET:
+        """Clears the current user (this request's only, inside a request). Use revoke_session() for the token."""
+        if _in_request.get():
             _request_user_var.set(None)
+        else:
+            cls._session_user = None
+            cls._cached_user = None
+            cls._user_loaded = False
+            if _request_user_var.get() is not _UNSET:
+                _request_user_var.set(None)
         cls._clear_permissions_cache()
 
     @classmethod
@@ -115,6 +143,15 @@ class Auth:
         req_u = _request_user_var.get()
         if req_u is not _UNSET:
             return req_u
+        if _in_request.get():
+            # Never a user another request logged in or resolved: ask the resolver once per request.
+            if cls._current_user_resolver is None:
+                return None
+            cached = _request_resolved.get()
+            if cached is _UNSET:
+                cached = cls._current_user_resolver()
+                _request_resolved.set(cached)
+            return cached
         if cls._current_user_resolver is not None:
             if not cls._user_loaded:
                 cls._cached_user = cls._current_user_resolver()
@@ -212,6 +249,11 @@ class Auth:
         """
         configured = cls._secret or os.environ.get("LYN_APP_SECRET")
         if configured:
+            if Env.is_production() and len(configured.encode("utf-8")) < MIN_SECRET_BYTES:
+                raise LynError(
+                    f"LYN_APP_SECRET is shorter than {MIN_SECRET_BYTES} bytes: refusing to sign sessions or URLs in "
+                    "production (make one with: python -c 'import secrets; print(secrets.token_hex(32))')"
+                )
             return configured
         if Env.is_production():
             raise LynError("LYN_APP_SECRET is not set: refusing to sign sessions or URLs in production")
@@ -243,10 +285,12 @@ class Auth:
             if len(parts) != 4 or parts[0] != "pbkdf2":
                 return False
             iterations = int(parts[1])
+            if not MIN_PASSWORD_ITERATIONS <= iterations <= MAX_PASSWORD_ITERATIONS:
+                return False
             salt = parts[2]
             expected_hex = parts[3]
             dk = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt.encode("utf-8"), iterations, dklen=32)
-            return hmac.compare_digest(dk.hex(), expected_hex)
+            return hmac.compare_digest(dk.hex().encode("ascii"), expected_hex.encode("utf-8"))
         except Exception:
             return False
 
@@ -264,8 +308,11 @@ class Auth:
 
     @classmethod
     def encode_session(cls, payload: dict[str, Any], *, ttl: int = 86_400) -> str:
+        """A signed session token that ends after `ttl` seconds. Each token has its own id (`_sid`), so a new
+        one is made at every login and revoke_session() can end one before it expires."""
         data = dict(payload)
         data["_exp"] = int(time.time()) + int(ttl)
+        data["_sid"] = secrets.token_hex(16)
         raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
         b64 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
         sig = hmac.new(cls.derived_key("session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
@@ -280,7 +327,7 @@ class Auth:
             if not b64 or not sig:
                 return None
             expected = hmac.new(cls.derived_key("session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(sig, expected):
+            if not hmac.compare_digest(sig.encode("utf-8"), expected.encode("ascii")):
                 return None
             pad = "=" * (-len(b64) % 4)
             parsed = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
@@ -288,11 +335,61 @@ class Auth:
                 return None
             if time.time() > float(parsed["_exp"]):
                 return None
+            if cls.is_revoked(parsed.get("_sid")):
+                return None
             return parsed
         except LynError:
             raise
         except Exception:
             return None
+
+    REVOKED_PREFIX = "lyn:revoked-session:"
+
+    @classmethod
+    def revoke_session(cls, token: str | None) -> bool:
+        """Ends a session token before it expires (logout): its id is kept in `Cache` until then.
+
+        Use a shared Cache store (Redis, file) when several processes serve the app. Returns False for a token
+        that isn't valid (nothing to revoke).
+        """
+        sid, exp = cls._token_sid(token, "session")
+        if sid is None:
+            return False
+        cls.revoke_sid(sid, exp)
+        return True
+
+    @classmethod
+    def revoke_sid(cls, sid: str, expires_at: float) -> None:
+        from .cache import Cache
+
+        ttl = max(1.0, float(expires_at) - time.time())
+        Cache.put(cls.REVOKED_PREFIX + str(sid), 1, ttl=ttl)
+
+    @classmethod
+    def is_revoked(cls, sid: Any) -> bool:
+        if not isinstance(sid, str) or not sid:
+            return False
+        from .cache import Cache
+
+        return bool(Cache.get(cls.REVOKED_PREFIX + sid))
+
+    @classmethod
+    def _token_sid(cls, token: str | None, purpose: str) -> tuple[str | None, float]:
+        """The `_sid` and `_exp` of a validly signed token for `purpose`, else (None, 0)."""
+        try:
+            b64, sig = str(token or "").split(".", 1)
+            expected = hmac.new(cls.derived_key(purpose), b64.encode("ascii"), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(sig.encode("utf-8"), expected.encode("ascii")):
+                return None, 0.0
+            parsed = json.loads(base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-8"))
+            sid, exp = parsed.get("_sid"), parsed.get("_exp")
+            if isinstance(sid, str) and sid and isinstance(exp, (int, float)):
+                return sid, float(exp)
+        except LynError:
+            raise
+        except Exception:
+            pass
+        return None, 0.0
 
     @classmethod
     def session_cookie(
@@ -318,7 +415,7 @@ class Auth:
     def verify_csrf(cls, session_token: str | None, provided_token: str | None) -> bool:
         if not session_token or not provided_token:
             return False
-        return hmac.compare_digest(str(session_token), str(provided_token))
+        return hmac.compare_digest(str(session_token).encode("utf-8"), str(provided_token).encode("utf-8"))
 
     @classmethod
     def pkce_pair(cls) -> dict[str, str]:

@@ -10,6 +10,8 @@ import threading
 import time
 from typing import Any, Callable
 
+from ._fs import make_private_dir, write_private
+
 
 class MemoryStore:
     def __init__(self) -> None:
@@ -68,7 +70,7 @@ class MemoryStore:
 class FileStore:
     def __init__(self, directory: str) -> None:
         self._dir = os.path.abspath(str(directory))
-        os.makedirs(self._dir, exist_ok=True)
+        make_private_dir(self._dir)
 
     def _file_for(self, key: str) -> str:
         digest = hashlib.sha1(str(key).encode("utf-8")).hexdigest()
@@ -94,8 +96,7 @@ class FileStore:
 
     def put(self, key: str, value: Any, *, ttl: float | None = None) -> Any:
         exp = time.time() + float(ttl) if ttl is not None else None
-        with open(self._file_for(key), "w", encoding="utf-8") as fh:
-            json.dump({"value": value, "expires_at": exp}, fh)
+        write_private(self._file_for(key), json.dumps({"value": value, "expires_at": exp}))
         return value
 
     def remember(self, key: str, fn: Callable[[], Any], *, ttl: float | None = None) -> Any:

@@ -2,15 +2,54 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import parse_qs
 
 from ..errors import RpcError
 from .uploaded_file import UploadedFile
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
+# Deepest JSON nesting accepted in a request body; deeper bodies read as invalid JSON.
+MAX_JSON_DEPTH = 64
+# Most fields / parts read from one form-encoded or multipart body; more is an HTTP 413.
+MAX_FORM_FIELDS = 1000
+MAX_MULTIPART_PARTS = 1000
+
+
+def json_depth_ok(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
+    """True when `value` (parsed JSON) nests no deeper than `limit` lists / objects."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, (dict, list)):
+            if depth > limit:
+                return False
+            children = cur.values() if isinstance(cur, dict) else cur
+            stack.extend((c, depth + 1) for c in children if isinstance(c, (dict, list)))
+    return True
+
+
+def parse_networks(entries: Iterable[str]) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Addresses and CIDR ranges (`10.0.0.0/8`, `::1`); entries that are neither are skipped."""
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw in entries or ():
+        try:
+            nets.append(ipaddress.ip_network(str(raw).strip(), strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        addr = ipaddress.ip_address(str(value).strip().strip("[]").split("%", 1)[0])
+    except ValueError:
+        return None
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return mapped if mapped is not None else addr
 
 
 class PayloadTooLarge(RpcError):
@@ -53,6 +92,8 @@ class Request:
         self.headers: dict[str, str] = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
         self.body: bytes = body if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
         self.remote_ip: str = remote_ip
+        # Proxies whose X-Forwarded-For is believed (App sets this from Config.trusted_proxies).
+        self.trusted_proxies: list[str] = []
         self.user: Any = None
         self._query_cache: dict[str, str] | None = None
         self._cookies_cache: dict[str, str] | None = None
@@ -165,6 +206,32 @@ class Request:
         return self.scheme == "https" or fwd == "https"
 
     @property
+    def client_ip(self) -> str:
+        """The client's address: the socket peer, or, when the peer is a trusted proxy, the nearest
+        X-Forwarded-For entry (read right to left) that isn't one. Spoofed headers from anyone else are ignored."""
+        nets = parse_networks(self.trusted_proxies)
+        if not nets:
+            return self.remote_ip
+
+        def trusted(ip: str) -> bool:
+            addr = _ip(ip)
+            return addr is not None and any(addr.version == n.version and addr in n for n in nets)
+
+        if not trusted(self.remote_ip):
+            return self.remote_ip
+        hops = [h.strip() for h in self.header("x-forwarded-for").split(",") if h.strip()]
+        if not hops and self.header("x-real-ip").strip():
+            hops = [self.header("x-real-ip").strip()]
+        for hop in reversed(hops):
+            if _ip(hop) is None:
+                # A malformed entry: what lies to its left can't be told from what a client made up.
+                return self.remote_ip
+            if not trusted(hop):
+                return str(_ip(hop))
+        # Every hop is a trusted proxy: the leftmost one is as close to the client as is known.
+        return str(_ip(hops[0])) if hops else self.remote_ip
+
+    @property
     def query(self) -> dict[str, str]:
         if self._query_cache is None:
             parsed = parse_qs(self.query_string, keep_blank_values=True)
@@ -189,7 +256,8 @@ class Request:
             self._json_parsed = True
             if self.body:
                 try:
-                    self._json_cache = json.loads(self.body.decode("utf-8"))
+                    parsed = json.loads(self.body.decode("utf-8"))
+                    self._json_cache = parsed if json_depth_ok(parsed) else None
                 except Exception:
                     self._json_cache = None
         return self._json_cache
@@ -221,7 +289,12 @@ class Request:
         low_ct = self.media_type
 
         if low_ct == "application/x-www-form-urlencoded":
-            parsed = parse_qs(self.body.decode("utf-8", errors="replace"), keep_blank_values=True)
+            try:
+                parsed = parse_qs(
+                    self.body.decode("utf-8", errors="replace"), keep_blank_values=True, max_num_fields=MAX_FORM_FIELDS
+                )
+            except ValueError as exc:
+                raise RpcError(f"Form has more than {MAX_FORM_FIELDS} fields", 413) from exc
             for k, vals in parsed.items():
                 self._fields_cache[k] = vals[-1]
             return
@@ -232,6 +305,9 @@ class Request:
                 return
             boundary = (m.group(1) or m.group(2)).encode("latin-1")
             delim = b"--" + boundary
+            # One delimiter per part, plus the closing one.
+            if self.body.count(delim) > MAX_MULTIPART_PARTS + 1:
+                raise RpcError(f"Multipart body has more than {MAX_MULTIPART_PARTS} parts", 413)
             chunks = self.body.split(delim)
             for chunk in chunks[1:]:
                 if chunk.startswith(b"--"):

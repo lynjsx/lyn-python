@@ -35,7 +35,7 @@ class AdminPanelTest(unittest.TestCase):
         Admin.reset()
         Permissions.reset()
         AdminPanel.reset_login_limiter()
-        Auth.set_secret("admin-panel-test-secret")
+        Auth.set_secret("admin-panel-test-secret-32-bytes-or-more")
 
     def tearDown(self) -> None:
         Db.reset()

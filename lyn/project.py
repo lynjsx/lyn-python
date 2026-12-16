@@ -216,7 +216,11 @@ class Project:
 
         page_snap = Page.snapshot()
         if page_snap["redirect"]:
-            return {"redirect": page_snap["redirect"], "status": page_snap["status"]}
+            return {
+                "redirect": page_snap["redirect"],
+                "status": page_snap["status"],
+                "allow_external": bool(page_snap.get("allow_external")),
+            }
 
         islands = ComponentContext.islands()
         scripts = BrowserRuntime.scripts_for(

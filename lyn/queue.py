@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from ._fs import make_private_dir, write_private
 from .runtime.live_hub import LiveHub
 
 
@@ -37,7 +38,7 @@ class QueueManager:
     def __init__(self, storage_dir: str | None = None) -> None:
         self._storage_dir = os.path.abspath(storage_dir) if storage_dir else None
         if self._storage_dir:
-            os.makedirs(self._storage_dir, exist_ok=True)
+            make_private_dir(self._storage_dir)
         self._handlers: dict[str, dict[str, Any]] = {}
         self._jobs: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
@@ -229,8 +230,7 @@ class QueueManager:
         if not self._storage_dir:
             return
         path = os.path.join(self._storage_dir, f"{rec['id']}.json")
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(rec, fh, default=str)
+        write_private(path, json.dumps(rec, default=str))
 
     def _load_persisted(self) -> None:
         if not self._storage_dir:

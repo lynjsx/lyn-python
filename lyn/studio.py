@@ -16,6 +16,7 @@ import re
 import threading
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from .http.request import Request
 from .http.response import Response
@@ -96,7 +97,17 @@ class Studio:
         else:
             hostname = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
         allowed = LOOPBACK_HOSTS | {h.strip().lower() for h in cfg.studio_hosts}
-        return hostname in allowed or hostname.endswith(".localhost")
+        if not (hostname in allowed or hostname.endswith(".localhost")):
+            return False
+        # Another site's page (a cross-site Origin or Sec-Fetch-Site) never reaches Studio, even with a loopback Host.
+        site = req.header("sec-fetch-site").strip().lower()
+        if site and site not in ("same-origin", "none"):
+            return False
+        origin = req.header("origin").strip().lower()
+        if origin:
+            if origin == "null" or urlsplit(origin).netloc != host:
+                return False
+        return True
 
     def handle(self, req: Request) -> Response:
         if not self.allows(req):

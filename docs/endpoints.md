@@ -36,7 +36,10 @@ clean = validate(
 )
 ```
 
-Supported rules: `required`, `string`, `int` / `integer`, `email`, `min:N`, `max:N`, `in:a,b,c`. Failures raise `ValidationError` which `App` renders as HTTP `422` with `{"ok": false, "error": "...", "data": {"errors": {...}}}`.
+Supported rules: `required`, `string`, `int` / `integer`, `numeric`, `email`, `min:N`, `max:N`, `in:a,b,c`. On a field with
+`int` / `integer` / `numeric`, `min` and `max` compare the number (`"100"` fails `integer|max:10`); otherwise they compare a
+string's length. An unknown rule name raises `ValueError`, so a typo can't pass silently. Failures raise `ValidationError`
+which `App` renders as HTTP `422` with `{"ok": false, "error": "...", "data": {"errors": {...}}}`.
 
 ## Middleware (`app.use()`)
 

@@ -6,6 +6,18 @@ import json
 import os
 from typing import Any, Callable
 
+from .env import Env
+
+# Headers added to every framework response that doesn't set its own. Set a name to None (or "") in
+# `Config.security_headers` / lyn.json "security_headers" to leave that header out.
+DEFAULT_SECURITY_HEADERS: dict[str, str | None] = {
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "SAMEORIGIN",
+    "referrer-policy": "strict-origin-when-cross-origin",
+    "cross-origin-opener-policy": "same-origin",
+}
+DEFAULT_HSTS = "max-age=31536000"
+
 
 class Config:
     def __init__(self, root: str | None = None) -> None:
@@ -28,6 +40,18 @@ class Config:
         self.debug: bool | None = None
         # Largest request body read, in bytes; bigger requests get HTTP 413.
         self.max_body_bytes: int = 16 * 1024 * 1024
+        # Largest JSON body (RPC calls, JSON endpoints), in bytes; bigger ones get HTTP 413.
+        self.max_json_bytes: int = 1024 * 1024
+        # Default security headers (see DEFAULT_SECURITY_HEADERS); a response's own header always wins.
+        self.security_headers: dict[str, str | None] = dict(DEFAULT_SECURITY_HEADERS)
+        # Strict-Transport-Security on HTTPS responses: None sends DEFAULT_HSTS in production only, False never,
+        # True or a header value always.
+        self.hsts: str | bool | None = None
+        # Reverse proxies (addresses or CIDR ranges) whose X-Forwarded-For names the client (Request.client_ip).
+        # Default: the comma-separated LYN_TRUSTED_PROXIES env var; with none, the socket peer is the client.
+        self.trusted_proxies: list[str] = [
+            p.strip() for p in (os.environ.get("LYN_TRUSTED_PROXIES") or "").split(",") if p.strip()
+        ]
         self.csrf_verifier: Callable[[Any], bool] | None = None
         self.auth_resolver: Callable[[Any], Any] | None = None
         self.rpc_guard: Callable[..., bool] | None = None
@@ -76,6 +100,15 @@ class Config:
                 cfg.debug = bool(data["debug"])
             if data.get("max_body_bytes"):
                 cfg.max_body_bytes = int(data["max_body_bytes"])
+            if data.get("max_json_bytes"):
+                cfg.max_json_bytes = int(data["max_json_bytes"])
+            if isinstance(data.get("security_headers"), dict):
+                for name, val in data["security_headers"].items():
+                    cfg.security_headers[str(name).lower()] = None if val in (None, False, "") else str(val)
+            if "hsts" in data:
+                cfg.hsts = data["hsts"]
+            if isinstance(data.get("trusted_proxies"), list):
+                cfg.trusted_proxies = [str(p) for p in data["trusted_proxies"]]
         return cfg
 
     @property
@@ -103,7 +136,23 @@ class Config:
         return os.path.abspath(os.path.join(self.root, self.bootstrap))
 
     def studio_enabled(self) -> bool:
+        """Studio is never on in production (`LYN_ENV` / `APP_ENV` = production), whatever lyn.json says."""
+        if Env.is_production():
+            return False
         return bool(self.hot_reload) if self.studio is None else bool(self.studio)
 
     def debug_enabled(self) -> bool:
+        """Real exception messages in 500 answers: never in production, whatever lyn.json says."""
+        if Env.is_production():
+            return False
         return bool(self.hot_reload) if self.debug is None else bool(self.debug)
+
+    def hsts_value(self) -> str | None:
+        """The Strict-Transport-Security value for an HTTPS response, or None."""
+        if self.hsts is False:
+            return None
+        if self.hsts is None:
+            return DEFAULT_HSTS if Env.is_production() else None
+        if self.hsts is True:
+            return DEFAULT_HSTS
+        return str(self.hsts) or None
