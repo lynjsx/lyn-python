@@ -5,6 +5,7 @@ and forward-only SQL schema Migrator.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sqlite3
@@ -18,6 +19,12 @@ from .runtime.live_hub import LiveHub
 _IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
 _ALLOWED_OPS = frozenset({"=", "!=", "<>", "<", "<=", ">", ">=", "LIKE", "IN"})
 _MISSING = object()
+# A statement that opens a transaction itself (`BEGIN`, `BEGIN IMMEDIATE`, `SAVEPOINT x`, `START TRANSACTION`)
+_OPENS_TX_RE = re.compile(r"^\s*(BEGIN|SAVEPOINT|START\s+TRANSACTION)\b", re.IGNORECASE)
+# A statement that ends a transaction by throwing its work away (`ROLLBACK`, not `ROLLBACK TO SAVEPOINT x`)
+_ROLLBACK_RE = re.compile(r"^\s*ROLLBACK\b(?!\s+(TRANSACTION\s+)?TO\b)", re.IGNORECASE)
+
+log = logging.getLogger("lyn.db")
 
 
 class DbError(Exception):
@@ -36,7 +43,12 @@ class Connection:
         self.wal = bool(wal)
         self.native = native
         self._conn: sqlite3.Connection | None = None
-        self._in_tx: bool = False
+        # Open transaction() blocks: 1 for the outermost, +1 for each nested one (a SAVEPOINT on SQLite)
+        self._tx_depth: int = 0
+        # after_commit() callbacks, one list per open transaction() level
+        self._after_commit: list[list[Callable[[], Any]]] = []
+        # after_commit() callbacks registered in a transaction begun with a raw `BEGIN` on this connection
+        self._raw_tx_callbacks: list[Callable[[], Any]] = []
         self._lock = threading.RLock()
         if native is None and self.path != ":memory:":
             parent = os.path.dirname(os.path.abspath(self.path))
@@ -52,35 +64,91 @@ class Connection:
         return self._conn
 
     def execute(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
+        return int(self._run(sql, params, "lastrowid"))
+
+    def execute_rowcount(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
+        return int(self._run(sql, params, "rowcount"))
+
+    def _run(self, sql: str, params: list[Any] | tuple[Any, ...], result: str) -> int:
         with self._lock:
+            was_open = self._driver_in_transaction()
             if self.native is not None:
                 cur = self.native.cursor()
                 cur.execute(sql, tuple(params))
                 # Inside transaction() the commit waits for the end of the block, so the block stays atomic.
-                if not self._in_tx and hasattr(self.native, "commit"):
+                if self._should_commit(sql, was_open) and hasattr(self.native, "commit"):
                     self.native.commit()
-                return int(getattr(cur, "lastrowid", 0) or 0)
+            else:
+                conn = self._ensure_sqlite()
+                cur = conn.execute(sql, tuple(params))
+                if self._should_commit(sql, was_open):
+                    conn.commit()
+            value = int(getattr(cur, result, 0) or 0)
+            if was_open and self._tx_depth == 0 and not self._driver_in_transaction():
+                # This statement ended a transaction begun with a raw `BEGIN`: its after_commit() callbacks run now,
+                # unless it was a ROLLBACK
+                callbacks, self._raw_tx_callbacks = self._raw_tx_callbacks, []
+                if not _ROLLBACK_RE.match(sql):
+                    self._run_callbacks(callbacks)
+            return value
 
-            conn = self._ensure_sqlite()
-            cur = conn.execute(sql, tuple(params))
-            if not self._in_tx:
-                conn.commit()
-            return int(cur.lastrowid or 0)
+    def _should_commit(self, sql: str, was_open: bool) -> bool:
+        """Whether a statement run outside transaction() is committed at once (autocommit).
 
-    def execute_rowcount(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
+        Not inside transaction(), and not in a transaction begun with a raw `BEGIN` on this connection (nor the
+        `BEGIN` itself), which the caller ends with its own COMMIT or ROLLBACK. A driver that doesn't say whether a
+        transaction is open (`in_transaction`) keeps committing after every statement.
+        """
+        if self._tx_depth > 0 or was_open:
+            return False
+        return not (self._driver_reports_transactions() and _OPENS_TX_RE.match(sql))
+
+    def _driver_reports_transactions(self) -> bool:
+        target = self.native if self.native is not None else self._conn
+        return target is not None and isinstance(getattr(target, "in_transaction", None), bool)
+
+    def _driver_in_transaction(self) -> bool:
+        """The driver's own flag: True in a transaction begun on the connection directly, too (`in_transaction`,
+        as sqlite3 has it). False for a driver without one."""
+        target = self.native if self.native is not None else self._conn
+        return target is not None and getattr(target, "in_transaction", False) is True
+
+    def in_transaction(self) -> bool:
+        """Whether a transaction is open: a transaction() block (at any nesting level), or one begun on the
+        connection directly with `BEGIN` (when the driver reports it, as sqlite3 does).
+
+        Lyn's own depth is checked first: the driver's flag alone can miss a transaction Lyn began itself.
+        """
+        return self._tx_depth > 0 or self._driver_in_transaction()
+
+    def transaction_level(self) -> int:
+        """How many transaction() blocks are open: 0 outside one, 2 inside a nested one."""
+        return self._tx_depth
+
+    def after_commit(self, callback: Callable[[], Any]) -> None:
+        """Runs `callback` once the open transaction commits, or at once outside a transaction.
+
+        Inside transaction() it runs after the outermost block commits; if the block it was registered in rolls
+        back (a nested block: its SAVEPOINT), it never runs. In a transaction begun with a raw `BEGIN` on this
+        connection it runs when a later statement here ends that transaction, and not after a ROLLBACK. A failing
+        callback is logged and doesn't stop the others: the transaction has already committed.
+        """
         with self._lock:
-            if self.native is not None:
-                cur = self.native.cursor()
-                cur.execute(sql, tuple(params))
-                if not self._in_tx and hasattr(self.native, "commit"):
-                    self.native.commit()
-                return int(getattr(cur, "rowcount", 0) or 0)
+            if self._tx_depth > 0:
+                self._after_commit[-1].append(callback)
+                return
+            if self._driver_in_transaction():
+                self._raw_tx_callbacks.append(callback)
+                return
+        self._run_callbacks([callback])
 
-            conn = self._ensure_sqlite()
-            cur = conn.execute(sql, tuple(params))
-            if not self._in_tx:
-                conn.commit()
-            return int(cur.rowcount or 0)
+    @staticmethod
+    def _run_callbacks(callbacks: list[Callable[[], Any]]) -> None:
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:
+                log.exception("Lyn Db after_commit callback failed")
 
     def has_table(self, name: str) -> bool:
         clean = _IDENT_RE.sub("", str(name))
@@ -134,42 +202,104 @@ class Connection:
 
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Iterator[Connection]:
+        """Runs the block in a transaction: COMMIT at the end, ROLLBACK if it raises.
+
+        A nested block is a SAVEPOINT on SQLite, so its own failure rolls back only its writes. On a DB-API
+        (`native`) connection a nested block is part of the outer transaction, which commits or rolls back as a
+        whole. after_commit() callbacks run once the outermost block has committed.
+        """
         with self._lock:
             if self.native is not None:
-                if self._in_tx:
-                    # Nested block: part of the outer transaction, which commits or rolls back as a whole.
-                    yield self
+                if self._tx_depth > 0:
+                    # Nested block: part of the outer transaction, which commits or rolls back as a whole, so its
+                    # callbacks wait for the outer block whether or not it raised.
+                    self._enter_level()
+                    try:
+                        yield self
+                    finally:
+                        self._leave_level(keep=True)
                     return
-                self._in_tx = True
+                self._enter_level()
+                committed = False
                 try:
                     yield self
                     if hasattr(self.native, "commit"):
                         self.native.commit()
+                    committed = True
                 except BaseException:
                     if hasattr(self.native, "rollback"):
                         self.native.rollback()
                     raise
                 finally:
-                    self._in_tx = False
+                    callbacks = self._leave_level(keep=False)
+                if committed:
+                    self._run_callbacks(callbacks)
                 return
 
             conn = self._ensure_sqlite()
+            if self._tx_depth > 0 or self._driver_in_transaction():
+                yield from self._savepoint(conn)
+                return
             prev_iso = conn.isolation_level
             conn.isolation_level = None
-            self._in_tx = True
+            self._enter_level()
+            committed = False
             try:
                 conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
                 yield self
                 conn.execute("COMMIT")
-            except Exception:
+                committed = True
+            except BaseException:
                 try:
                     conn.execute("ROLLBACK")
                 except Exception:
                     pass
                 raise
             finally:
-                self._in_tx = False
+                callbacks = self._leave_level(keep=False)
                 conn.isolation_level = prev_iso
+            if committed:
+                self._run_callbacks(callbacks)
+
+    def _savepoint(self, conn: sqlite3.Connection) -> Iterator[Connection]:
+        """A nested transaction() on SQLite: inside another block, or in a transaction begun with a raw `BEGIN`."""
+        # isolation_level is left alone: setting it commits an open transaction on older Pythons, and sqlite3 runs
+        # SAVEPOINT / RELEASE as written either way
+        name = f"lyn_sp_{self._tx_depth + 1}"
+        conn.execute(f"SAVEPOINT {name}")
+        self._enter_level()
+        try:
+            yield self
+        except BaseException:
+            self._leave_level(keep=False)  # its writes are undone, so its callbacks never run
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                conn.execute(f"RELEASE SAVEPOINT {name}")
+            except Exception:
+                pass
+            raise
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+        callbacks = self._leave_level(keep=False)
+        # Released: its callbacks now wait for the transaction around it
+        if self._tx_depth > 0:
+            self._after_commit[-1].extend(callbacks)
+        elif self._driver_in_transaction():
+            self._raw_tx_callbacks.extend(callbacks)
+        else:
+            self._run_callbacks(callbacks)
+
+    def _enter_level(self) -> None:
+        self._tx_depth += 1
+        self._after_commit.append([])
+
+    def _leave_level(self, *, keep: bool) -> list[Callable[[], Any]]:
+        """Closes the innermost level and returns its callbacks; `keep` hands them to the level around it."""
+        self._tx_depth -= 1
+        callbacks = self._after_commit.pop() if self._after_commit else []
+        if keep and self._after_commit:
+            self._after_commit[-1].extend(callbacks)
+            return []
+        return callbacks
 
     def table(self, name: str) -> Query:
         return Query(self, str(name))
@@ -179,6 +309,7 @@ class Connection:
 
     def close(self) -> None:
         with self._lock:
+            self._raw_tx_callbacks = []
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
@@ -388,8 +519,11 @@ class Model:
 
     @classmethod
     def _broadcast(cls, action: str, row_id: Any) -> None:
-        if cls.live_channel:
-            LiveHub.notify(cls.live_channel, {"action": action, "id": row_id})
+        if not cls.live_channel:
+            return
+        channel, payload = cls.live_channel, {"action": action, "id": row_id}
+        # Inside a transaction the write isn't visible yet (and may roll back): notify once it has committed
+        Db.connection(cls.connection_name).after_commit(lambda: LiveHub.notify(channel, payload))
 
 
 class Migrator:
@@ -480,6 +614,13 @@ class Db:
             return cls.connection(connection).columns(table_name)
         except Exception:
             return []
+
+    @classmethod
+    def in_transaction(cls, name: str = "default") -> bool:
+        """Whether a transaction is open on the connection (see Connection.in_transaction)."""
+        key = str(name)
+        conn = cls._connections.get(key)
+        return conn is not None and conn.in_transaction()
 
     @classmethod
     def table(cls, table_name: str, *, connection: str = "default") -> Query:

@@ -197,6 +197,9 @@ class Auth:
 
     @classmethod
     def reset(cls) -> None:
+        # The secret set with set_secret() goes too: one suite's (or tenant's) key must not sign the next one's
+        # sessions. The random per-process fallback stays, as it would in a long-running worker.
+        cls._secret = None
         cls._table = "users"
         cls._id_column = "id"
         cls._password_column = "password"

@@ -1,0 +1,43 @@
+name: tests
+
+# Every push to main and every pull request: the test suite on the oldest Python pyproject.toml allows
+# (requires-python >=3.10), one in between, and the newest release.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.13', '3.15']
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # The browser runtime and compiled-JS tests run in Node (they are skipped without it)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # lyn-python has no dependencies. tzdata gives zoneinfo a tz database even where the OS has none, for the
+      # daylight-saving cron tests (America/New_York)
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install tzdata
+      - name: Tests
+        run: python -m unittest discover -s tests

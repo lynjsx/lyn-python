@@ -58,3 +58,10 @@ Invoke from system cron or a container sidecar:
 ```bash
 * * * * * cd /srv/app && lynpy schedule:run
 ```
+
+Expressions are read as wall-clock time in the timezone of the datetime they are checked against: the server's
+local time for `schedule:run`, or the zone of an aware datetime passed to `Schedule.run_due(dt)` /
+`Schedule.matches(expr, dt)`. Daylight-saving changes follow Vixie cron: when clocks go back, a fixed-time entry
+(`30 1 * * *`) runs once, not again in the repeated hour; when clocks go forward, an entry whose time was skipped
+(`30 2 * * *`) runs in the first minute after the change. Entries whose minute or hour starts with `*` follow the
+real clock.
