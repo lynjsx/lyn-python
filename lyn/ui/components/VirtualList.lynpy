@@ -1,0 +1,82 @@
+"""VirtualList: renders 10,000+ rows smoothly. Only the rows inside the scroll viewport (plus an overscan
+buffer) exist in the DOM. Install it into your app with `lynpy ui:add VirtualList`.
+
+    <VirtualList
+        rows={events}
+        columns={[{"key": "id", "label": "#"}, {"key": "message", "label": "Message"}]}
+        row_height={40}
+        height={460}
+    />
+"""
+
+
+def vl_filter(rows: list, columns: list, query: str) -> list:
+    needle = str(query).strip().lower()
+    if needle == "":
+        return rows
+    return [row for row in rows if any(needle in str(row.get(col["key"], "")).lower() for col in columns)]
+
+
+def VirtualList(
+    rows: list,
+    columns: list,
+    row_height: int = 40,
+    height: int = 460,
+    overscan: int = 6,
+    search_placeholder: str = "Filter rows...",
+):
+    top = state(0)
+    search = state("")
+    picked = state(-1)
+
+    filtered = vl_filter(rows, columns, search)
+    total = len(filtered)
+    step = max(1, row_height)
+    visible_count = max(1, (height + step - 1) // step)
+    first = max(0, top - overscan)
+    last = -1 if total == 0 else min(total - 1, top + visible_count + overscan)
+    in_view = filtered[first:last + 1] if last >= first else []
+    window_label = "0 rows" if total == 0 else f"Window {first + 1}–{last + 1} of {total:,}"
+
+    def set_search(e):
+        search = e.target.value
+        top = 0
+
+    def on_scroll(e):
+        row_top = int(e.target.scrollTop // step)
+        if row_top != top:
+            top = row_top
+
+    return (
+        <section style="font:13px/1.4 ui-sans-serif,system-ui,sans-serif;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;background:#fff;color:#0f172a">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-bottom:1px solid #e2e8f0;background:#f8fafc">
+                <input
+                    type="search"
+                    value={search}
+                    placeholder={search_placeholder}
+                    onInput={set_search}
+                    style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit;min-width:220px"
+                />
+                <span style="color:#64748b">{window_label}</span>
+            </div>
+            <div style="display:flex;padding:8px 14px;border-bottom:1px solid #e2e8f0;background:#f8fafc;font-weight:600;color:#475569">
+                {[<div key={col["key"]} style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-right:8px">{col["label"]}</div> for col in columns]}
+            </div>
+            <div onScroll={on_scroll} style={f"height:{height}px;overflow-y:auto;position:relative"}>
+                <div style={f"height:{total * step}px;position:relative"}>
+                    <div style={f"transform:translateY({first * step}px)"}>
+                        {[
+                            <div
+                                key={row.get("id", first + i)}
+                                onClick={lambda: (picked := int(row.get("id", -1)))}
+                                style={f"height:{step}px;display:flex;align-items:center;padding:0 14px;border-bottom:1px solid #f1f5f9;cursor:pointer;background:" + ("#ecfdf5" if int(row.get("id", -2)) == picked else "#fff")}
+                            >
+                                {[<div key={col["key"]} style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-right:8px">{str(row.get(col["key"], ""))}</div> for col in columns]}
+                            </div>
+                            for i, row in enumerate(in_view)
+                        ]}
+                    </div>
+                </div>
+            </div>
+        </section>
+    )

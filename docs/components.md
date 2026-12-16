@@ -1,5 +1,8 @@
 # Components, State, `call()` & Drag-and-Drop
 
+Ready-made components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`) are one command away: see
+[Built-in UI Components](ui-components.md).
+
 In `.lynpy`, **Capitalized functions** (`def Counter(...)`) are UI components and **lowercase functions** (`def save_task(...)`) are server helpers or Server RPCs.
 
 ## Static vs Interactive Components
@@ -23,6 +26,11 @@ def ProductCard(sku: str, name: str, price: float):
         </article>
     )
 ```
+
+Locals computed only from props or constants (`step = max(1, row_height)`) are computed in the browser as well, when a
+reactive part of the component uses them. This works when their expression is something the browser can compute: props,
+other such locals, literals, browser-safe builtins and pure helper functions from the same file. A local assigned more
+than once, or one that calls the server, is computed only during server rendering.
 
 ## Event Handlers (Two Pythonic Styles)
 

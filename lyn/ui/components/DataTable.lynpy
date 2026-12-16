@@ -1,0 +1,165 @@
+"""DataTable: a shareable data table with live search, column sorting, row selection, a per-page selector
+and built-in pagination. Install it into your app with `lynpy ui:add DataTable`.
+
+    <DataTable
+        rows={users}
+        columns={[{"key": "id", "label": "ID"}, {"key": "name", "label": "Name"}]}
+        per_page={15}
+        title="Users"
+    />
+
+Rows are dicts; give each one an "id" so selection and keys stay stable.
+The helpers below run in Python on the server and, compiled to JavaScript, in the browser.
+"""
+
+
+def dt_filter(rows: list, columns: list, search: str) -> list:
+    needle = str(search).strip().lower()
+    if needle == "":
+        return rows
+    return [row for row in rows if any(needle in str(row.get(col["key"], "")).lower() for col in columns)]
+
+
+def dt_is_number(value) -> bool:
+    text = str(value).strip().lstrip("-")
+    if text.count(".") > 1:
+        return False
+    digits = text.replace(".", "")
+    return digits != "" and digits.isdigit()
+
+
+def dt_sort(rows: list, sort_by: str, sort_dir: str) -> list:
+    if sort_by == "" or len(rows) <= 1:
+        return rows
+    descending = str(sort_dir).upper() == "DESC"
+    if all(dt_is_number(row.get(sort_by, "")) for row in rows):
+        return sorted(rows, key=lambda row: float(row.get(sort_by, 0)), reverse=descending)
+    return sorted(rows, key=lambda row: str(row.get(sort_by, "")).lower(), reverse=descending)
+
+
+def DataTable(
+    rows: list,
+    columns: list,
+    per_page: int = 15,
+    title: str = "",
+    search_placeholder: str = "Search...",
+):
+    search = state("")
+    sort_by = state(columns[0]["key"] if len(columns) > 0 else "id")
+    sort_dir = state("ASC")
+    page = state(1)
+    page_size = state(max(1, per_page))
+    selected = state([])
+
+    filtered = dt_filter(rows, columns, search)
+    ordered = dt_sort(filtered, sort_by, sort_dir)
+    total = len(ordered)
+    last_page = max(1, (total + page_size - 1) // page_size)
+    cur_page = max(1, min(last_page, page))
+    offset = (cur_page - 1) * page_size
+    visible = ordered[offset:offset + page_size]
+    first_shown = 0 if total == 0 else offset + 1
+    last_shown = min(total, offset + page_size)
+    selected_count = len(selected)
+
+    def set_search(e):
+        search = e.target.value
+        page = 1
+
+    def set_page_size(e):
+        page_size = max(1, int(e.target.value))
+        page = 1
+
+    def toggle_sort(key):
+        if sort_by == key:
+            sort_dir = "DESC" if sort_dir == "ASC" else "ASC"
+        else:
+            sort_by = key
+            sort_dir = "ASC"
+        page = 1
+
+    def toggle_row(row_id):
+        if row_id in selected:
+            selected = [x for x in selected if x != row_id]
+        else:
+            selected = [*selected, row_id]
+
+    return (
+        <section style="font:14px/1.5 ui-sans-serif,system-ui,sans-serif;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;background:#fff;color:#0f172a">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid #e2e8f0;background:#f8fafc">
+                <div style="display:flex;align-items:center;gap:10px">
+                    {<strong style="font-size:15px">{title}</strong> if title != "" else None}
+                    {<span style="font-size:12px;padding:2px 8px;border-radius:999px;background:#d1fae5;color:#065f46;font-weight:600">{selected_count} selected</span> if selected_count > 0 else None}
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <input
+                        type="search"
+                        value={search}
+                        placeholder={search_placeholder}
+                        onInput={set_search}
+                        style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit;min-width:200px"
+                    />
+                    <select
+                        value={str(page_size)}
+                        onChange={set_page_size}
+                        style="padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit;background:#fff"
+                    >
+                        <option value="10">10 / page</option>
+                        <option value="15">15 / page</option>
+                        <option value="25">25 / page</option>
+                        <option value="50">50 / page</option>
+                    </select>
+                </div>
+            </div>
+            <div style="overflow-x:auto">
+                <table style="width:100%;border-collapse:collapse;font-size:13px">
+                    <thead>
+                        <tr style="background:#f8fafc;border-bottom:1px solid #e2e8f0">
+                            <th style="width:36px;padding:10px 12px;text-align:left"></th>
+                            {[
+                                <th
+                                    key={col["key"]}
+                                    onClick={lambda: toggle_sort(col["key"])}
+                                    style="padding:10px 14px;text-align:left;cursor:pointer;user-select:none;color:#475569;font-weight:600"
+                                >
+                                    {col["label"]}{(" ▲" if sort_dir == "ASC" else " ▼") if sort_by == col["key"] else ""}
+                                </th>
+                                for col in columns
+                            ]}
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {<tr><td colspan={len(columns) + 1} style="padding:24px;text-align:center;color:#64748b">No matching records.</td></tr> if len(visible) == 0 else [
+                            <tr key={row.get("id", i)} style="border-bottom:1px solid #f1f5f9">
+                                <td style="padding:10px 12px">
+                                    <input
+                                        type="checkbox"
+                                        checked={row.get("id", "") in selected}
+                                        onChange={lambda: toggle_row(row.get("id", ""))}
+                                    />
+                                </td>
+                                {[<td key={col["key"]} style="padding:10px 14px">{str(row.get(col["key"], ""))}</td> for col in columns]}
+                            </tr>
+                            for i, row in enumerate(visible)
+                        ]}
+                    </tbody>
+                </table>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;border-top:1px solid #e2e8f0;background:#f8fafc;font-size:13px">
+                <span style="color:#64748b">Showing <strong>{first_shown}</strong>–<strong>{last_shown}</strong> of <strong>{total}</strong></span>
+                <div style="display:flex;align-items:center;gap:8px">
+                    <button
+                        disabled={cur_page <= 1}
+                        onClick={lambda: (page := max(1, cur_page - 1))}
+                        style="padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer"
+                    >Prev</button>
+                    <span>Page <strong>{cur_page}</strong> / {last_page}</span>
+                    <button
+                        disabled={cur_page >= last_page}
+                        onClick={lambda: (page := min(last_page, cur_page + 1))}
+                        style="padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer"
+                    >Next</button>
+                </div>
+            </div>
+        </section>
+    )

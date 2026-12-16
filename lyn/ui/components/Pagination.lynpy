@@ -1,0 +1,40 @@
+"""Pagination: accessible server-rendered page links for paginated queries. Static: it ships 0 bytes of
+JavaScript. Install it into your app with `lynpy ui:add Pagination`.
+
+    <Pagination page={page} last_page={last_page} total={total} per_page={20} base_url="/users?page=" />
+"""
+
+
+def Pagination(page: int, last_page: int, total: int, per_page: int = 20, base_url: str = "?page="):
+    last_page = max(1, last_page)
+    page = max(1, min(last_page, page))
+    first_shown = 0 if total == 0 else (page - 1) * per_page + 1
+    last_shown = min(total, page * per_page)
+    start = max(1, page - 2)
+    end = min(last_page, page + 2)
+    link_style = "padding:5px 10px;border:1px solid #cbd5e1;border-radius:6px;text-decoration:none;color:#0f172a;background:#fff"
+    off_style = "padding:5px 10px;border:1px solid #e2e8f0;border-radius:6px;color:#94a3b8;background:#f8fafc"
+    active_style = "padding:5px 10px;border:1px solid #10b981;border-radius:6px;text-decoration:none;color:#fff;background:#10b981;font-weight:600"
+
+    return (
+        <nav aria-label="Pagination" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font:13px/1.4 ui-sans-serif,system-ui,sans-serif;padding:10px 0">
+            <span style="color:#64748b">Showing <strong>{first_shown}</strong>–<strong>{last_shown}</strong> of <strong>{total}</strong></span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                {<a href={base_url + str(page - 1)} rel="prev" style={link_style}>Prev</a> if page > 1 else <span aria-disabled="true" style={off_style}>Prev</span>}
+                {<a href={base_url + "1"} style={link_style}>1</a> if start > 1 else None}
+                {<span style="color:#94a3b8">…</span> if start > 2 else None}
+                {[
+                    <a
+                        key={p}
+                        href={base_url + str(p)}
+                        aria-current={"page" if p == page else None}
+                        style={active_style if p == page else link_style}
+                    >{p}</a>
+                    for p in range(start, end + 1)
+                ]}
+                {<span style="color:#94a3b8">…</span> if end < last_page - 1 else None}
+                {<a href={base_url + str(last_page)} style={link_style}>{last_page}</a> if end < last_page else None}
+                {<a href={base_url + str(page + 1)} rel="next" style={link_style}>Next</a> if page < last_page else <span aria-disabled="true" style={off_style}>Next</span>}
+            </div>
+        </nav>
+    )

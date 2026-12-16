@@ -33,4 +33,4 @@ where = ["."]
 include = ["lyn*"]
 
 [tool.setuptools.package-data]
-lyn = ["../runtime/dist/*"]
+lyn = ["../runtime/dist/*", "ui/components/*.lynpy"]

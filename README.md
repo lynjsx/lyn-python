@@ -58,6 +58,7 @@ lynpy serve
 | Layer | Built-in Module | Highlights |
 | --- | --- | --- |
 | **UI & Islands** | `Compiler` + `BrowserRuntime` | Built-in `ast` parser, 0 B JS when static, zero `async`/`await`, tree-shaken `__pe.py`, comprehensions, f-strings, HTML5 DnD, reactive `Page.*`, `z_index` |
+| **UI Components** | `lyn.ui.UiKit` | Built-in `DataTable`, `Pagination`, `VirtualList`, `CrudPanel` (`lynpy ui:add`), shareable `.lyn-ui.json` bundles (`ui:export`, `ui:install`) |
 | **Config & `.env`** | `lyn.Env` | Zero-dep `.env` loader (`Env.load`, `Env.get`, `Env.int`, `Env.float`, `Env.bool`, `Env.require`) |
 | **Database & ORM** | `lyn.Db` | Native stdlib `sqlite3` + pluggable DB-API 2.0 (PostgreSQL/MySQL), lazy `Db.register`, opt-in WAL, `Query`, `Model` with `live_channel`, `Migrator` |
 | **Cache & Redis** | `lyn.Cache` | `MemoryStore`, `FileStore`, and pure-Python TCP RESP2 `RedisStore` (`remember`, `increment`, TTL) |
@@ -78,6 +79,7 @@ lynpy serve
 
 ### Frontend & UI
 - [Components, State, `call()` & Drag-and-Drop](docs/components.md)
+- [Built-in UI Components: DataTable, Pagination, VirtualList, CrudPanel](docs/ui-components.md)
 - [Pages, Layouts, Dynamic Routes & SPA Nav](docs/pages.md)
 - [Shared Context, Reactive `Page` & `z_index`](docs/context.md)
 - [Python Functions in the Browser (`__pe.py`)](docs/browser-stdlib.md)

@@ -97,6 +97,35 @@ BROWSER_SAFE_BUILTINS: frozenset[str] = frozenset(
 )
 
 
+def is_browser_pure_expr(node: ast.AST, known: set[str], browser_fns: set[str]) -> bool:
+    """True when the browser can compute this expression by itself: it reads only `known` names (props,
+    other locals the browser has), names it binds itself (comprehension targets, lambda parameters) and
+    literals, and calls only browser-safe builtins, browser helpers and methods."""
+    bound: set[str] = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            bound.add(n.id)
+        elif isinstance(n, ast.arg):
+            bound.add(n.arg)
+    for n in ast.walk(node):
+        if isinstance(n, (ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr)):
+            return False
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+            fname = n.func.id
+            if fname not in BROWSER_SAFE_BUILTINS and fname not in browser_fns and fname not in bound:
+                return False
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+            ident = n.id
+            if ident in SERVER_ONLY_NAMES:
+                return False
+            if ident in known or ident in bound or ident in BROWSER_SAFE_BUILTINS or ident in browser_fns:
+                continue
+            if ident in ("True", "False", "None"):
+                continue
+            return False
+    return True
+
+
 @dataclass
 class ParamDef:
     name: str
@@ -199,6 +228,9 @@ class ComponentDef:
     live_vars: list[LiveVar] = field(default_factory=list)
     call_specs: list[CallSpec] = field(default_factory=list)
     derived_vars: list[DerivedVar] = field(default_factory=list)
+    # Locals assigned once from props or constants (not reactive): the browser recomputes the pure ones when a
+    # reactive binding reads them, e.g. `step = max(1, row_height)` used in a list that scrolls.
+    static_locals: list[DerivedVar] = field(default_factory=list)
     local_handlers: list[LocalHandler] = field(default_factory=list)
     page_bindings: list[PageBinding] = field(default_factory=list)
     uses_page_path: bool = False
@@ -479,9 +511,18 @@ class Analyzer:
         live_vars: list[LiveVar] = []
         call_specs: list[CallSpec] = []
         derived_vars: list[DerivedVar] = []
+        static_locals: list[DerivedVar] = []
         local_handlers: list[LocalHandler] = []
         page_bindings: list[PageBinding] = []
         reactive_names: set[str] = set()
+        param_names = {p.name for p in params}
+        store_counts: dict[str, int] = {}
+        for top in def_node.body:
+            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for n in ast.walk(top):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    store_counts[n.id] = store_counts.get(n.id, 0) + 1
 
         for stmt in def_node.body:
             # 1. `data, status, error, loading, run, progress = call(...)`
@@ -566,6 +607,9 @@ class Analyzer:
                     reactive_names.add(vname)
                     continue
 
+                if vname not in param_names and store_counts.get(vname, 0) == 1:
+                    static_locals.append(DerivedVar(name=vname, expr_node=val, expr_code=self._slice(val), line=stmt.lineno))
+
             # 4. Top-level reactive `Page.title(...)`, `Page.head(...)`, `Page.redirect(...)`
             if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and self._is_page_call(stmt.value):
                 kind = stmt.value.func.attr  # type: ignore[union-attr]
@@ -594,6 +638,7 @@ class Analyzer:
             live_vars=live_vars,
             call_specs=call_specs,
             derived_vars=derived_vars,
+            static_locals=static_locals,
             local_handlers=local_handlers,
             page_bindings=page_bindings,
             uses_page_path=uses_page_path,

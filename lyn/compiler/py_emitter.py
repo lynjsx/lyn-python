@@ -497,7 +497,8 @@ class PyEmitter:
             slot = self._next_text_id()
             plan.texts.append({"slot": slot, "code": code, "line": expr_node.line})  # type: ignore[union-attr]
             ssr_expr = self._replace_jsx_in_python(code, None)
-            return f"__LynRawHtml('<!--pe:t:{slot}-->' + __LynRawHtml.render_value({ssr_expr}))"
+            # The closing marker keeps static text after the value out of the value's text node.
+            return f"__LynRawHtml('<!--pe:t:{slot}-->' + __LynRawHtml.render_value({ssr_expr}) + '<!--/pe:t:{slot}-->')"
 
         ssr_expr = self._replace_jsx_in_python(code, None)
         return f"__LynRawHtml(__LynRawHtml.render_value({ssr_expr}))"

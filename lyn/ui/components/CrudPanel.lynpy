@@ -1,0 +1,163 @@
+"""CrudPanel: an interactive Create, Read, Update, Delete panel with search and pagination. The rows live in
+the browser, which makes it right for prototypes and admin screens; give it server functions to persist.
+Install it into your app with `lynpy ui:add CrudPanel`.
+
+    <CrudPanel
+        title="Products"
+        columns={[{"key": "name", "label": "Name", "required": True}, {"key": "price", "label": "Price"}]}
+        initial_rows={[{"id": 1, "name": "Mug", "price": "12"}]}
+    />
+"""
+
+
+def cp_filter(rows: list, columns: list, query: str) -> list:
+    needle = str(query).strip().lower()
+    if needle == "":
+        return rows
+    return [row for row in rows if any(needle in str(row.get(col["key"], "")).lower() for col in columns)]
+
+
+def cp_next_id(rows: list) -> int:
+    return max([int(row.get("id", 0)) for row in rows] + [0]) + 1
+
+
+def CrudPanel(title: str, columns: list, initial_rows: list = [], per_page: int = 10):
+    rows = state(initial_rows)
+    next_id = state(cp_next_id(initial_rows))
+    search = state("")
+    page = state(1)
+    editing_id = state(0)
+    show_form = state(False)
+    draft = state({})
+    error = state("")
+
+    filtered = cp_filter(rows, columns, search)
+    total = len(filtered)
+    size = max(1, per_page)
+    last_page = max(1, (total + size - 1) // size)
+    cur_page = max(1, min(last_page, page))
+    visible = filtered[(cur_page - 1) * size:cur_page * size]
+
+    def set_search(e):
+        search = e.target.value
+        page = 1
+
+    def open_new():
+        editing_id = 0
+        draft = {}
+        error = ""
+        show_form = True
+
+    def open_edit(row):
+        editing_id = int(row.get("id", 0))
+        draft = dict(row)
+        error = ""
+        show_form = True
+
+    def set_field(key, value):
+        draft = {**draft, key: value}
+
+    def save():
+        for col in columns:
+            if col.get("required") and str(draft.get(col["key"], "")).strip() == "":
+                error = f"{col['label']} is required."
+                return
+        if editing_id > 0:
+            rows = [{**draft, "id": editing_id} if int(r.get("id", 0)) == editing_id else r for r in rows]
+        else:
+            rows = [*rows, {**draft, "id": next_id}]
+            next_id = next_id + 1
+        show_form = False
+        error = ""
+
+    def remove(row_id):
+        rows = [r for r in rows if int(r.get("id", 0)) != row_id]
+
+    return (
+        <section style="font:14px/1.5 ui-sans-serif,system-ui,sans-serif;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;background:#fff;color:#0f172a">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid #e2e8f0;background:#f8fafc">
+                <strong style="font-size:16px">{title}</strong>
+                <div style="display:flex;gap:8px;align-items:center">
+                    <input
+                        type="search"
+                        value={search}
+                        placeholder="Search..."
+                        onInput={set_search}
+                        style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit"
+                    />
+                    <button
+                        onClick={open_new}
+                        style="padding:7px 12px;border:none;border-radius:6px;background:#10b981;color:#fff;font-weight:600;cursor:pointer"
+                    >+ New</button>
+                </div>
+            </div>
+
+            {(
+                <div style="padding:14px 16px;border-bottom:1px solid #e2e8f0;background:#f0fdf4">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                        <strong>{f"Edit #{editing_id}" if editing_id > 0 else "Create New"}</strong>
+                        <button onClick={lambda: (show_form := False)} style="background:none;border:none;cursor:pointer;color:#64748b">✕</button>
+                    </div>
+                    {<p style="color:#dc2626;margin:0 0 8px;font-size:13px">{error}</p> if error != "" else None}
+                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:12px">
+                        {[
+                            <label key={col["key"]} style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#334155">
+                                <span>{col["label"]}</span>
+                                <input
+                                    value={str(draft.get(col["key"], ""))}
+                                    onInput={lambda e: set_field(col["key"], e.target.value)}
+                                    style="padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit;background:#fff"
+                                />
+                            </label>
+                            for col in columns
+                        ]}
+                    </div>
+                    <div style="display:flex;gap:8px">
+                        <button
+                            onClick={save}
+                            style="padding:7px 14px;border:none;border-radius:6px;background:#10b981;color:#fff;font-weight:600;cursor:pointer"
+                        >Save</button>
+                        <button onClick={lambda: (show_form := False)} style="padding:7px 12px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer">Cancel</button>
+                    </div>
+                </div>
+            ) if show_form else None}
+
+            <div style="overflow-x:auto">
+                <table style="width:100%;border-collapse:collapse;font-size:13px">
+                    <thead>
+                        <tr style="background:#f8fafc;border-bottom:1px solid #e2e8f0">
+                            {[<th key={col["key"]} style="padding:10px 14px;text-align:left;color:#475569">{col["label"]}</th> for col in columns]}
+                            <th style="padding:10px 14px;text-align:right;color:#475569">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {<tr><td colspan={len(columns) + 1} style="padding:20px;text-align:center;color:#64748b">No records yet.</td></tr> if len(visible) == 0 else [
+                            <tr key={row.get("id", i)} style="border-bottom:1px solid #f1f5f9">
+                                {[<td key={col["key"]} style="padding:10px 14px">{str(row.get(col["key"], ""))}</td> for col in columns]}
+                                <td style="padding:10px 14px;text-align:right;white-space:nowrap">
+                                    <button
+                                        onClick={lambda: open_edit(row)}
+                                        style="padding:4px 9px;border:1px solid #cbd5e1;border-radius:5px;background:#fff;cursor:pointer;margin-right:6px"
+                                    >Edit</button>
+                                    <button
+                                        onClick={lambda: remove(int(row.get("id", 0)))}
+                                        style="padding:4px 9px;border:1px solid #fecdd3;border-radius:5px;background:#fff1f2;color:#be123c;cursor:pointer"
+                                    >Delete</button>
+                                </td>
+                            </tr>
+                            for i, row in enumerate(visible)
+                        ]}
+                    </tbody>
+                </table>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 16px;border-top:1px solid #e2e8f0;background:#f8fafc;font-size:13px">
+                <span style="color:#64748b">{total} total</span>
+                <div style="display:flex;gap:8px;align-items:center">
+                    <button disabled={cur_page <= 1} onClick={lambda: (page := max(1, cur_page - 1))} style="padding:4px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer">Prev</button>
+                    <span>{cur_page} / {last_page}</span>
+                    <button disabled={cur_page >= last_page} onClick={lambda: (page := min(last_page, cur_page + 1))} style="padding:4px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer">Next</button>
+                </div>
+            </div>
+        </section>
+    )

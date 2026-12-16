@@ -9,7 +9,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from .analyzer import CallSpec, ComponentDef, FileAnalysis, FunctionDef
+from .analyzer import CallSpec, ComponentDef, FileAnalysis, FunctionDef, is_browser_pure_expr
 from .py_emitter import IslandPlan
 from .py_to_js import PyToJs
 
@@ -120,8 +120,13 @@ class JsEmitter:
                 if slot in cs.vars:
                     state_vars.add(cs.vars[slot])
 
-        derived_vars = {d.name: d.expr_node for d in comp.derived_vars}
         prop_vars = {p.name for p in comp.params}
+        # Props and constants the browser recomputes itself, in source order so each may use the ones before.
+        static_vars: dict[str, ast.AST] = {}
+        for sl in comp.static_locals:
+            if is_browser_pure_expr(sl.expr_node, prop_vars | set(static_vars), browser_fns):
+                static_vars[sl.name] = sl.expr_node
+        derived_vars = {**static_vars, **{d.name: d.expr_node for d in comp.derived_vars}}
         local_handlers = {lh.name: lh.node for lh in comp.local_handlers}
         call_runners = {cs.vars["run"]: idx for idx, cs in enumerate(comp.call_specs) if "run" in cs.vars}
 

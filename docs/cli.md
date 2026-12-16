@@ -16,6 +16,10 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 | `lynpy queue:work [dir] [--once]` | Run the durable background job queue worker |
 | `lynpy schedule:run [dir]` | Execute all cron tasks due for the current minute |
 | `lynpy lsp` | Start the stdio Language Server Protocol (LSP 3.17) server |
+| `lynpy ui:list [--json]` | List the built-in UI components: `DataTable`, `Pagination`, `VirtualList`, `CrudPanel` |
+| `lynpy ui:add <Component> [dir] [--force]` | Copy a built-in component into `ui/components/` ([Built-in UI Components](ui-components.md)) |
+| `lynpy ui:export <file.lynpy> [--out=...] [--name=...] [--version=...] [--author=...] [--description=...] [--tags=a,b]` | Package a component as a shareable `.lyn-ui.json` bundle (default `dist/ui/<Name>.lyn-ui.json`) |
+| `lynpy ui:install <bundle.lyn-ui.json> [dir] [--force]` | Install a shared bundle into `ui/components/` after checking that it compiles |
 | `lynpy version` | Print `lyn-python` and Python versions |
 
 ## CI Check Example (GitHub Actions)

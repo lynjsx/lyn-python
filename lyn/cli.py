@@ -18,6 +18,7 @@ from .lsp.server import LspServer
 from .project import Project
 from .queue import Queue
 from .schedule import Schedule
+from .ui import UiError, UiKit
 from .version import VERSION
 
 
@@ -51,6 +52,12 @@ class Cli:
             return self._cmd_schedule_run()
         if cmd == "lsp":
             return self._cmd_lsp()
+        if cmd in ("ui:list", "ui:add", "ui:export", "ui:install"):
+            try:
+                return getattr(self, "_cmd_" + cmd.replace(":", "_"))()
+            except UiError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
         if cmd in ("version", "-v", "--version"):
             print(f"lyn-python {VERSION} (Python {platform.python_version()})")
             return 0
@@ -342,6 +349,66 @@ class Cli:
         LspServer().run()
         return 0
 
+    def _cmd_ui_list(self) -> int:
+        _pos, opts = self._parse_opts(self._argv)
+        catalog = UiKit.catalog()
+        if opts.get("json"):
+            print(json.dumps([{k: v for k, v in e.items() if k != "file"} for e in catalog.values()], indent=2))
+            return 0
+        print("Built-in Lyn UI components:\n")
+        for item in catalog.values():
+            print(f"  {item['name']:<14} v{item['version']:<6} {item['description']}")
+            print(f"  {'':<22}Tags: {', '.join(item['tags'])}\n")
+        print("Install into your project: lynpy ui:add <Component> [target] [--force]")
+        print("Export your own to share:  lynpy ui:export <file.lynpy> [--out=dist/ui/Name.lyn-ui.json]")
+        print("Install a shared bundle:   lynpy ui:install <bundle.lyn-ui.json> [target] [--force]")
+        return 0
+
+    def _cmd_ui_add(self) -> int:
+        pos, opts = self._parse_opts(self._argv)
+        if not pos:
+            print("Usage: lynpy ui:add <Component> [target] [--force]", file=sys.stderr)
+            return 1
+        dest = UiKit.components_dir(pos[1] if len(pos) > 1 else None)
+        path = UiKit.add(pos[0], dest, overwrite=bool(opts.get("force")))
+        name = os.path.basename(path)[: -len(".lynpy")]
+        print(f"Added UI component: {path}")
+        print(f"Use it in any page: <{name} ... />")
+        return 0
+
+    def _cmd_ui_export(self) -> int:
+        pos, opts = self._parse_opts(self._argv)
+        if not pos:
+            print(
+                "Usage: lynpy ui:export <file.lynpy> [--out=path.lyn-ui.json] [--name=...] [--version=1.0.0] "
+                "[--author=...] [--description=...] [--tags=a,b]",
+                file=sys.stderr,
+            )
+            return 1
+        src = pos[0]
+        name = str(opts.get("name") or os.path.basename(src).rsplit(".", 1)[0])
+        out = str(opts.get("out") or os.path.join(os.getcwd(), "dist", "ui", name + ".lyn-ui.json"))
+        meta: dict[str, Any] = {"name": name}
+        for key in ("version", "author", "description", "license"):
+            if isinstance(opts.get(key), str):
+                meta[key] = opts[key]
+        if isinstance(opts.get("tags"), str):
+            meta["tags"] = [t.strip() for t in opts["tags"].split(",") if t.strip()]
+        bundle = UiKit.export(src, out, meta)
+        print(f"Exported shareable UI bundle: {out}")
+        print(f"  Components: {', '.join(bundle['components'])}")
+        return 0
+
+    def _cmd_ui_install(self) -> int:
+        pos, opts = self._parse_opts(self._argv)
+        if not pos:
+            print("Usage: lynpy ui:install <bundle.lyn-ui.json> [target] [--force]", file=sys.stderr)
+            return 1
+        dest = UiKit.components_dir(pos[1] if len(pos) > 1 else None)
+        path = UiKit.install(pos[0], dest, overwrite=bool(opts.get("force")))
+        print(f"Installed UI component: {path}")
+        return 0
+
     @staticmethod
     def _print_help() -> None:
         print(
@@ -356,6 +423,10 @@ class Cli:
             "  lynpy queue:work [target] [--once]              Run durable background job queue worker\n"
             "  lynpy schedule:run [target]                     Execute due cron scheduled tasks\n"
             "  lynpy lsp                                       Start stdio Language Server Protocol (LSP 3.17) server\n"
+            "  lynpy ui:list [--json]                          List built-in UI components (DataTable, CrudPanel, ...)\n"
+            "  lynpy ui:add <Component> [target] [--force]     Copy a built-in UI component into ui/components/\n"
+            "  lynpy ui:export <file.lynpy> [--out=...]        Package a component as a shareable .lyn-ui.json bundle\n"
+            "  lynpy ui:install <bundle.lyn-ui.json> [target]  Install a shared .lyn-ui.json bundle\n"
         )
 
 
