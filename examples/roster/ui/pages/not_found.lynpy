@@ -1,0 +1,12 @@
+def NotFound():
+    Page.status(404)
+    Page.title("Not Found — ShiftGrid")
+    return (
+        <div class="page">
+            <section class="panel">
+                <h1>Page Not Found</h1>
+                <p class="muted">That ShiftGrid route does not exist.</p>
+                <a href="/" class="btn btn-primary">Return to Weekly Schedule</a>
+            </section>
+        </div>
+    )

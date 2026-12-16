@@ -1,0 +1,191 @@
+from site_store import SiteStore
+
+
+def site_home_add_cart(sku: str, qty: int = 1):
+    return SiteStore.add_to_cart(sku, qty)
+
+
+def fmt_price(cents: int) -> str:
+    return f"${(int(cents) / 100):.2f}"
+
+
+def Index():
+    Page.title("Kumo Tea & Craft — Single-Origin Teas & Kiln Ceramics")
+    Page.meta("description", "Small-batch Japanese teas and hand-thrown ceramics built with Lyn Python.")
+
+    featured_teas = state(SiteStore.featured("Tea"))
+    featured_ceramics = state(SiteStore.featured("Ceramics"))
+    cart = context("cart", SiteStore.cart_snapshot())
+    query = state("")
+    added_sku = state("")
+
+    quantities = cart["quantities"]
+
+    def submit_search(e):
+        e.preventDefault()
+        clean = query.strip()
+        if clean != "":
+            navigate(f"/products?q={encodeURIComponent(clean)}")
+        else:
+            navigate("/products")
+
+    def quick_add(sku):
+        cart = site_home_add_cart(sku, 1)
+        added_sku = sku
+
+    return (
+        <div class="site-container page-stack">
+            <section class="hero">
+                <div class="hero-copy">
+                    <span class="eyebrow">Spring Harvest &amp; Wood-Fired Studio</span>
+                    <h1>Quiet rituals in single-origin leaf and hand-thrown stoneware.</h1>
+                    <p class="hero-lead">
+                        Direct-trade first-flush harvests from Uji, Wazuka, and Alishan paired with small-batch
+                        cast-iron teapots, Tokoname kyusu, and Bizen stoneware mugs.
+                    </p>
+
+                    <form class="hero-search" onSubmit={submit_search}>
+                        <span class="search-icon" aria-hidden="true">
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <circle cx="11" cy="11" r="8" />
+                                <path d="m21 21-4.3-4.3" />
+                            </svg>
+                        </span>
+                        <input
+                            type="search"
+                            value={query}
+                            onInput={lambda e: (query := e.target.value)}
+                            placeholder="Search matcha, sencha, teapot, stoneware..."
+                            aria-label="Search teas and ceramics"
+                        />
+                        <button type="submit" class="btn btn-primary">Search Catalog</button>
+                    </form>
+
+                    <div class="hero-links">
+                        <a href="/products?cat=Tea" class="btn btn-secondary">Explore Teas</a>
+                        <a href="/products?cat=Ceramics" class="btn btn-secondary">Explore Ceramics</a>
+                        <a href="/about" class="text-link">Our Craft Story</a>
+                    </div>
+                </div>
+
+                <div class="hero-art" aria-hidden="true">
+                    <div class="craft-plaque">
+                        <svg width="96" height="96" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M14 28h28v11a14 14 0 0 1-28 0V28Z" />
+                            <path d="M42 30h6a6 6 0 0 1 0 12h-6" />
+                            <path d="M18 28c0-6 4.5-10 10-10s10 4 10 10" />
+                            <circle cx="28" cy="14" r="2.5" />
+                            <path d="M10 48h36" />
+                            <path d="M22 8c0-2 2-3 2-5" />
+                            <path d="M34 8c0-2 2-3 2-5" />
+                        </svg>
+                        <div class="plaque-meta">
+                            <span>Harvest No. 14</span>
+                            <strong>8 Curated Goods</strong>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="section-block">
+                <div class="section-head">
+                    <div>
+                        <span class="eyebrow">Tea Room</span>
+                        <h2>Featured Single-Origin Teas</h2>
+                    </div>
+                    <a href="/products?cat=Tea" class="text-link">View all teas</a>
+                </div>
+
+                <div class="product-grid">
+                    {[
+                        <article key={p["sku"]} class="product-card">
+                            <div class="card-top">
+                                <span class="badge">{p["badge"]}</span>
+                                <span class="origin-tag">{p["origin"]}</span>
+                            </div>
+                            <div class="card-art tea-art" aria-hidden="true">
+                                <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                                    <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                                </svg>
+                            </div>
+                            <h3>
+                                <a href={f"/products/{p['sku']}"}>{p["name"]}</a>
+                            </h3>
+                            <p class="card-desc">{p["tagline"]}</p>
+                            <div class="card-specs">
+                                <span>{p["weight"]}</span>
+                                <span>{p["steep"]}</span>
+                            </div>
+                            <div class="card-foot">
+                                <strong class="price">{fmt_price(p["price_cents"])}</strong>
+                                <div class="card-actions">
+                                    <a href={f"/products/{p['sku']}"} class="btn btn-ghost btn-sm">Details</a>
+                                    <button type="button" class="btn btn-primary btn-sm" onClick={lambda: quick_add(p["sku"])}>
+                                        {f"In Cart ({quantities.get(p['sku'], 0)})" if quantities.get(p["sku"], 0) > 0 else "Add to Cart"}
+                                    </button>
+                                </div>
+                            </div>
+                        </article>
+                        for p in featured_teas
+                    ]}
+                </div>
+            </section>
+
+            <section class="section-block">
+                <div class="section-head">
+                    <div>
+                        <span class="eyebrow">Kiln &amp; Foundry</span>
+                        <h2>Featured Ceramics &amp; Teaware</h2>
+                    </div>
+                    <a href="/products?cat=Ceramics" class="text-link">View all ceramics</a>
+                </div>
+
+                <div class="product-grid">
+                    {[
+                        <article key={p["sku"]} class="product-card">
+                            <div class="card-top">
+                                <span class="badge badge-warm">{p["badge"]}</span>
+                                <span class="origin-tag">{p["origin"]}</span>
+                            </div>
+                            <div class="card-art ceramic-art" aria-hidden="true">
+                                <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M17 8h1a4 4 0 1 1 0 8h-1" />
+                                    <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                                    <line x1="6" x2="6" y1="2" y2="4" />
+                                    <line x1="10" x2="10" y1="2" y2="4" />
+                                    <line x1="14" x2="14" y1="2" y2="4" />
+                                </svg>
+                            </div>
+                            <h3>
+                                <a href={f"/products/{p['sku']}"}>{p["name"]}</a>
+                            </h3>
+                            <p class="card-desc">{p["tagline"]}</p>
+                            <div class="card-specs">
+                                <span>{p["weight"]}</span>
+                                <span>{p["steep"]}</span>
+                            </div>
+                            <div class="card-foot">
+                                <strong class="price">{fmt_price(p["price_cents"])}</strong>
+                                <div class="card-actions">
+                                    <a href={f"/products/{p['sku']}"} class="btn btn-ghost btn-sm">Details</a>
+                                    <button type="button" class="btn btn-primary btn-sm" onClick={lambda: quick_add(p["sku"])}>
+                                        {f"In Cart ({quantities.get(p['sku'], 0)})" if quantities.get(p["sku"], 0) > 0 else "Add to Cart"}
+                                    </button>
+                                </div>
+                            </div>
+                        </article>
+                        for p in featured_ceramics
+                    ]}
+                </div>
+            </section>
+
+            {(
+                <div class="toast-inline">
+                    Added item to your tea bag. Open <strong>Cart</strong> in the top bar to review or check out.
+                </div>
+                if added_sku != ""
+                else None
+            )}
+        </div>
+    )

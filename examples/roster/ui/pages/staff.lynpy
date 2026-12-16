@@ -1,0 +1,184 @@
+from roster_store import RosterStore
+
+
+def staff_initials(name: str) -> str:
+    parts = [p for p in str(name).replace("Dr.", "").strip().split(" ") if p]
+    if len(parts) >= 2:
+        return (parts[0][0] + parts[1][0]).upper()
+    if len(parts) == 1:
+        return parts[0][:2].upper()
+    return "RN"
+
+
+def filter_directory(items: list, dept_filter: str, compliance: str, query: str) -> list:
+    needle = str(query).strip().lower()
+    return [
+        st
+        for st in items
+        if (dept_filter == "ALL" or st["dept_code"] == dept_filter)
+        and (
+            compliance == "all"
+            or (compliance == "overtime" and st["is_overtime"])
+            or (compliance == "compliant" and not st["is_overtime"])
+        )
+        and (
+            needle == ""
+            or needle in st["name"].lower()
+            or needle in st["title"].lower()
+            or needle in st["role"].lower()
+            or needle in st["skills"].lower()
+        )
+    ]
+
+
+@route("/staff")
+def Staff():
+    directory = state(RosterStore.staff_snapshot())
+    dept_filter = state("ALL")
+    compliance_filter = state("all")
+    search = state("")
+
+    summary = directory["summary"]
+    visible = filter_directory(directory["staff"], dept_filter, compliance_filter, search)
+
+    Page.title(f"Staff Directory ({len(visible)}) — ShiftGrid")
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <h1>Clinical Staff Directory &amp; Compliance</h1>
+                    <p class="muted">
+                        Role roster, department allocation, weekly hours, and &gt;40h overtime compliance tracking
+                    </p>
+                </div>
+                <a href="/" class="btn btn-ghost">Back to Schedule</a>
+            </header>
+
+            <section class="kpi-strip">
+                <div class="kpi-card">
+                    <div class="kpi-label">Active Clinicians</div>
+                    <div class="kpi-val">{summary["total_staff"]}</div>
+                    <div class="kpi-sub">Across 4 hospital units</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Compliant (&lt;=40h)</div>
+                    <div class="kpi-val text-ok">{summary["compliant_count"]}</div>
+                    <div class="kpi-sub">Within weekly safety cap</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Overtime (&gt;40h)</div>
+                    <div class={"kpi-val text-danger" if summary["overtime_count"] > 0 else "kpi-val text-ok"}>{summary["overtime_count"]}</div>
+                    <div class="kpi-sub">Flagged for workload review</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Avg Weekly Hours</div>
+                    <div class="kpi-val">{summary["avg_hours"]}h</div>
+                    <div class="kpi-sub">Target band 32h-40h</div>
+                </div>
+            </section>
+
+            <section class="dept-cards">
+                {[
+                    <button
+                        key={d["code"]}
+                        type="button"
+                        class={"dept-card active" if dept_filter == d["code"] else "dept-card"}
+                        onClick={lambda: (dept_filter := "ALL" if dept_filter == d["code"] else d["code"])}
+                    >
+                        <div class="row-between">
+                            <span class="dept-title">
+                                <span class="dot" style={f"background: {d['color']}"}></span>
+                                <strong>{d["name"]}</strong>
+                            </span>
+                            <span class="pill pill-subtle">{d["code"]}</span>
+                        </div>
+                        <div class="small muted">{d["staff_count"]} clinicians · {d["total_hours"]}h scheduled</div>
+                    </button>
+                    for d in directory["departments"]
+                ]}
+            </section>
+
+            <section class="toolbar">
+                <div class="search-wrap">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="11" cy="11" r="8" />
+                        <path d="m21 21-4.3-4.3" />
+                    </svg>
+                    <input
+                        type="search"
+                        value={search}
+                        onInput={lambda e: (search := e.target.value)}
+                        placeholder="Search by clinician, role, or certification (ACLS, CCRN)..."
+                        aria-label="Search staff directory"
+                    />
+                </div>
+
+                <div class="seg" role="group" aria-label="Overtime compliance filter">
+                    <button type="button" class={"seg-btn active" if compliance_filter == "all" else "seg-btn"} onClick={lambda: (compliance_filter := "all")}>
+                        All ({summary["total_staff"]})
+                    </button>
+                    <button type="button" class={"seg-btn active" if compliance_filter == "overtime" else "seg-btn"} onClick={lambda: (compliance_filter := "overtime")}>
+                        Overtime &gt;40h ({summary["overtime_count"]})
+                    </button>
+                    <button type="button" class={"seg-btn active" if compliance_filter == "compliant" else "seg-btn"} onClick={lambda: (compliance_filter := "compliant")}>
+                        Compliant ({summary["compliant_count"]})
+                    </button>
+                </div>
+            </section>
+
+            <section class="staff-grid">
+                {[
+                    <article key={st["id"]} class="staff-card">
+                        <div class="row-between">
+                            <div class="row-gap">
+                                <span class="avatar" style={f"background: {st['dept_color']}"}>{staff_initials(st["name"])}</span>
+                                <div>
+                                    <strong>{st["name"]}</strong>
+                                    <div class="small muted">{st["title"]} · {st["dept_name"]}</div>
+                                </div>
+                            </div>
+                            <span class="pill pill-subtle">{st["role"].upper()}</span>
+                        </div>
+
+                        <div class="compliance-row">
+                            {(
+                                <span class="pill pill-danger">
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                                        <line x1="12" y1="9" x2="12" y2="13" />
+                                        <line x1="12" y1="17" x2="12.01" y2="17" />
+                                    </svg>
+                                    <span>OVERTIME &gt;40h (+{st["overtime_hours"]}h)</span>
+                                </span>
+                                if st["is_overtime"]
+                                else
+                                <span class="pill pill-ok">
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+                                        <polyline points="20 6 9 17 4 12" />
+                                    </svg>
+                                    <span>COMPLIANT (&lt;=40h)</span>
+                                </span>
+                            )}
+                            <span class="small muted">{st["shift_count"]} shifts · {st["week_hours"]}h / {st["max_hours_week"]}h</span>
+                        </div>
+
+                        <div class="util-bar">
+                            <div
+                                class={"util-fill over" if st["is_overtime"] else "util-fill"}
+                                style={f"width: {min(100, st['util_pct'])}%"}
+                            ></div>
+                        </div>
+
+                        <div class="skill-row">
+                            {[
+                                <span key={sk} class="pill pill-subtle">{sk}</span>
+                                for sk in st["skill_list"]
+                            ]}
+                        </div>
+                    </article>
+                    for st in visible
+                ]}
+            </section>
+        </div>
+    )

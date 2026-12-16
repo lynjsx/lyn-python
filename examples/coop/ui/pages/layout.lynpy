@@ -1,0 +1,135 @@
+from coop_store import CoopStore
+
+
+def coop_set_theme(next_theme: str):
+    return CoopStore.set_theme(next_theme)
+
+
+def Layout(children=None):
+    Page.head('<link rel="stylesheet" href="/style.css">')
+
+    theme = context("coop_theme", CoopStore.get_theme())
+    member = context("coop_member", CoopStore.get_active_member())
+    pending = context("coop_pending", CoopStore.pending_approvals_count())
+    cur_path = Page.path()
+
+    def toggle_theme():
+        next_val = "light" if theme == "dark" else "dark"
+        theme = coop_set_theme(next_val)
+
+    return (
+        <div class={"coop-shell dark" if theme == "dark" else "coop-shell"} data-theme={theme}>
+            <aside class="sidebar">
+                <a href="/" class="brand">
+                    <span class="brand-mark" aria-hidden="true">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" />
+                            <path d="m9 12 2 2 4-4" />
+                        </svg>
+                    </span>
+                    <span class="brand-copy">
+                        <strong>BayaniCoop</strong>
+                        <span>Member Portal</span>
+                    </span>
+                </a>
+
+                <div class="nav-group">
+                    <span class="nav-label">Member Workspace</span>
+                    <nav class="nav-list" aria-label="BayaniCoop navigation">
+                        <a href="/" class={"nav-link active" if cur_path == "/" else "nav-link"}>
+                            <span class="nav-left">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <rect x="3" y="3" width="7" height="9" rx="1" />
+                                    <rect x="14" y="3" width="7" height="5" rx="1" />
+                                    <rect x="14" y="12" width="7" height="9" rx="1" />
+                                    <rect x="3" y="16" width="7" height="5" rx="1" />
+                                </svg>
+                                <span>Dashboard</span>
+                            </span>
+                        </a>
+
+                        <a href="/savings" class={"nav-link active" if cur_path == "/savings" else "nav-link"}>
+                            <span class="nav-left">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1" />
+                                    <path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4" />
+                                </svg>
+                                <span>Savings &amp; CBU</span>
+                            </span>
+                        </a>
+
+                        <a href="/loans" class={"nav-link active" if cur_path == "/loans" else "nav-link"}>
+                            <span class="nav-left">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <line x1="3" y1="22" x2="21" y2="22" />
+                                    <line x1="6" y1="18" x2="6" y2="11" />
+                                    <line x1="10" y1="18" x2="10" y2="11" />
+                                    <line x1="14" y1="18" x2="14" y2="11" />
+                                    <line x1="18" y1="18" x2="18" y2="11" />
+                                    <polygon points="12 2 20 7 4 7" />
+                                </svg>
+                                <span>Loans &amp; Co-Maker</span>
+                            </span>
+                        </a>
+
+                        <a href="/approvals" class={"nav-link active" if cur_path == "/approvals" else "nav-link"}>
+                            <span class="nav-left">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M9 11l3 3L22 4" />
+                                    <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+                                </svg>
+                                <span>Approvals Queue</span>
+                            </span>
+                            {(<span class="nav-pill">{pending}</span> if pending > 0 else None)}
+                        </a>
+
+                        <a href="/login" class={"nav-link active" if cur_path == "/login" else "nav-link"}>
+                            <span class="nav-left">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                                    <circle cx="9" cy="7" r="4" />
+                                    <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                                    <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                                </svg>
+                                <span>Switch Persona</span>
+                            </span>
+                        </a>
+                    </nav>
+                </div>
+
+                <div class="sidebar-footer">
+                    <button type="button" class="side-btn" onClick={toggle_theme}>
+                        {(
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <circle cx="12" cy="12" r="4" />
+                                <path d="M12 2v2" />
+                                <path d="M12 20v2" />
+                                <path d="m4.93 4.93 1.41 1.41" />
+                                <path d="m17.66 17.66 1.41 1.41" />
+                                <path d="M2 12h2" />
+                                <path d="M20 12h2" />
+                                <path d="m6.34 17.66-1.41 1.41" />
+                                <path d="m19.07 4.93-1.41 1.41" />
+                            </svg>
+                            if theme == "dark"
+                            else
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                            </svg>
+                        )}
+                        <span>{"Light Theme" if theme == "dark" else "Dark Theme"}</span>
+                    </button>
+
+                    <div class="user-chip">
+                        <div class="user-chip-name">{member["name"]}</div>
+                        <div class="user-chip-role">{member["role_label"]} · {member["member_code"]}</div>
+                        <a href="/login" class="user-chip-link">Change demo account</a>
+                    </div>
+                </div>
+            </aside>
+
+            <div class="main-col">
+                <main class="page-wrap">{children}</main>
+            </div>
+        </div>
+    )

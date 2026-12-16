@@ -1,0 +1,13 @@
+def NotFound():
+    Page.status(404)
+    Page.title("Page Not Found — Kumo Tea & Craft")
+    return (
+        <div class="site-container page-stack">
+            <section class="empty-panel">
+                <span class="eyebrow">404</span>
+                <h1>We could not find that page</h1>
+                <p class="muted">The tea room link you followed does not exist in this storefront.</p>
+                <a href="/" class="btn btn-primary">Return Home</a>
+            </section>
+        </div>
+    )

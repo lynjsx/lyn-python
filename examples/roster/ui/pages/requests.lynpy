@@ -1,0 +1,241 @@
+from roster_store import RosterStore
+
+
+def roster_review_request(request_id: int, decision: str):
+    return RosterStore.review_request(int(request_id), str(decision))
+
+
+def roster_create_request(
+    kind: str,
+    day_label: str,
+    department_code: str,
+    target_staff_id: int,
+    reason: str,
+):
+    return RosterStore.create_request(
+        str(kind),
+        str(day_label),
+        str(department_code),
+        int(target_staff_id),
+        str(reason),
+    )
+
+
+def filter_requests(items: list, tab: str) -> list:
+    if tab == "pending":
+        return [r for r in items if r["status"] == "pending"]
+    if tab == "swap":
+        return [r for r in items if r["kind"] == "swap"]
+    if tab == "time_off":
+        return [r for r in items if r["kind"] == "time_off"]
+    return items
+
+
+@route("/requests")
+def Requests():
+    data = state(RosterStore.requests_snapshot())
+    active_user = context("roster_user", RosterStore.get_active_user())
+    pending_count = context("roster_pending", RosterStore.pending_count())
+
+    tab = state("pending")
+    notice = state("")
+    err_msg = state("")
+
+    req_kind = state("swap")
+    req_day = state("Wed · 07:00-15:00")
+    req_dept = state("ER")
+    req_target = state("0")
+    req_reason = state("")
+
+    all_requests = data["requests"]
+    visible = filter_requests(all_requests, tab)
+    can_review = active_user["role"] in ("manager", "lead")
+
+    Page.title(f"Approvals ({pending_count} pending) — ShiftGrid")
+
+    def decide(req_id, decision):
+        err_msg = ""
+        notice = ""
+        try:
+            data = roster_review_request(req_id, decision)
+            pending_count = data["pending_count"]
+            notice = f"Request #{req_id} marked {decision}."
+        except Exception as ex:
+            err_msg = ex.message
+
+    def submit_request(e):
+        e.preventDefault()
+        err_msg = ""
+        notice = ""
+        try:
+            data = roster_create_request(req_kind, req_day, req_dept, int(req_target or 0), req_reason)
+            pending_count = data["pending_count"]
+            req_reason = ""
+            tab = "pending"
+            notice = "Request submitted to the approvals queue."
+        except Exception as ex:
+            err_msg = ex.message
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <h1>Swap &amp; Time-Off Approvals</h1>
+                    <p class="muted">
+                        <strong>{pending_count}</strong> pending item(s) awaiting clinical lead review
+                    </p>
+                </div>
+
+                <div class="seg" role="tablist" aria-label="Request filter">
+                    <button type="button" class={"seg-btn active" if tab == "pending" else "seg-btn"} onClick={lambda: (tab := "pending")}>
+                        Pending ({pending_count})
+                    </button>
+                    <button type="button" class={"seg-btn active" if tab == "swap" else "seg-btn"} onClick={lambda: (tab := "swap")}>
+                        Swaps
+                    </button>
+                    <button type="button" class={"seg-btn active" if tab == "time_off" else "seg-btn"} onClick={lambda: (tab := "time_off")}>
+                        Time Off
+                    </button>
+                    <button type="button" class={"seg-btn active" if tab == "all" else "seg-btn"} onClick={lambda: (tab := "all")}>
+                        All ({len(all_requests)})
+                    </button>
+                </div>
+            </header>
+
+            {(
+                <div class="alert alert-warn">
+                    You are viewing as <strong>{active_user["name"]}</strong> (STAFF). Switch to a Manager or Department Lead in the sidebar to approve or reject requests.
+                </div>
+                if not can_review
+                else None
+            )}
+
+            {(<div class="alert alert-ok">{notice}</div> if notice != "" else None)}
+            {(<div class="alert alert-danger">{err_msg}</div> if err_msg != "" else None)}
+
+            <div class="two-col">
+                <section class="panel">
+                    <h2>Approval Queue ({len(visible)})</h2>
+                    {(
+                        <p class="muted">No requests match the selected tab.</p>
+                        if len(visible) == 0
+                        else
+                        <div class="req-list">
+                            {[
+                                <article key={r["id"]} class="req-card">
+                                    <div class="row-between">
+                                        <div class="req-head-left">
+                                            <span class="dot" style={f"background: {r['dept_color'] or '#6366f1'}"}></span>
+                                            <strong>{r["requester_name"]}</strong>
+                                            {(
+                                                <span class="muted small">to {r["target_name"]}</span>
+                                                if r["target_name"]
+                                                else None
+                                            )}
+                                        </div>
+                                        <span class={f"pill pill-{r['status']}"}>{r["status"].upper()}</span>
+                                    </div>
+
+                                    <div class="req-tags">
+                                        <span class="pill pill-subtle">{"SHIFT SWAP" if r["kind"] == "swap" else "TIME OFF"}</span>
+                                        <span class="pill pill-subtle">{r["department_code"]}</span>
+                                        <span class="small muted">{r["day_label"]}</span>
+                                    </div>
+
+                                    <p class="req-reason">{r["reason"]}</p>
+
+                                    {(
+                                        <div class="row-gap">
+                                            <button type="button" class="btn btn-primary btn-sm" onClick={lambda: decide(r["id"], "approved")}>
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true">
+                                                    <polyline points="20 6 9 17 4 12" />
+                                                </svg>
+                                                <span>Approve</span>
+                                            </button>
+                                            <button type="button" class="btn btn-danger btn-sm" onClick={lambda: decide(r["id"], "rejected")}>
+                                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true">
+                                                    <path d="M18 6 6 18" />
+                                                    <path d="m6 6 12 12" />
+                                                </svg>
+                                                <span>Reject</span>
+                                            </button>
+                                        </div>
+                                        if r["status"] == "pending" and can_review
+                                        else (
+                                            <div class="small muted">Reviewed by {r["reviewed_by"]}</div>
+                                            if r["reviewed_by"]
+                                            else <div class="small muted">Awaiting manager or lead review</div>
+                                        )
+                                    )}
+                                </article>
+                                for r in visible
+                            ]}
+                        </div>
+                    )}
+                </section>
+
+                <section class="panel">
+                    <h2>Submit New Request</h2>
+                    <p class="muted small">Submitting as <strong>{active_user["name"]}</strong> ({active_user["dept_code"]}).</p>
+                    <form class="stack" onSubmit={submit_request}>
+                        <label class="field">
+                            <span>Request Type</span>
+                            <select value={req_kind} onChange={lambda e: (req_kind := e.target.value)}>
+                                <option value="swap">Shift Swap</option>
+                                <option value="time_off">Time-Off / PTO</option>
+                            </select>
+                        </label>
+
+                        <label class="field">
+                            <span>Department</span>
+                            <select value={req_dept} onChange={lambda e: (req_dept := e.target.value)}>
+                                {[
+                                    <option key={d["code"]} value={d["code"]}>{d["code"]} - {d["name"]}</option>
+                                    for d in data["departments"]
+                                ]}
+                            </select>
+                        </label>
+
+                        <label class="field">
+                            <span>Shift Window / Date</span>
+                            <input
+                                type="text"
+                                value={req_day}
+                                onInput={lambda e: (req_day := e.target.value)}
+                                placeholder="e.g. Thu · 07:00-15:00"
+                                required
+                            />
+                        </label>
+
+                        {(
+                            <label class="field">
+                                <span>Proposed Replacement Clinician</span>
+                                <select value={req_target} onChange={lambda e: (req_target := e.target.value)}>
+                                    <option value="0">-- Open Swap Pool --</option>
+                                    {[
+                                        <option key={st["id"]} value={str(st["id"])}>{st["name"]} ({st["dept_code"]})</option>
+                                        for st in data["staff"]
+                                    ]}
+                                </select>
+                            </label>
+                            if req_kind == "swap"
+                            else None
+                        )}
+
+                        <label class="field">
+                            <span>Reason</span>
+                            <input
+                                type="text"
+                                value={req_reason}
+                                onInput={lambda e: (req_reason := e.target.value)}
+                                placeholder="Provide handoff or coverage context..."
+                                required
+                            />
+                        </label>
+
+                        <button type="submit" class="btn btn-primary">Submit Request</button>
+                    </form>
+                </section>
+            </div>
+        </div>
+    )

@@ -1,0 +1,170 @@
+from coop_store import CoopStore
+
+
+def coop_review_loan(loan_id: int, decision: str):
+    return CoopStore.review_loan(int(loan_id), str(decision))
+
+
+def fmt_app_php(amount: float) -> str:
+    return f"PHP {float(amount):,.2f}"
+
+
+@route("/approvals")
+def Approvals():
+    data = state(CoopStore.approvals_snapshot())
+    active_member = context("coop_member", CoopStore.get_active_member())
+    pending_ctx = context("coop_pending", CoopStore.pending_approvals_count())
+
+    notice = state("")
+    err_msg = state("")
+
+    actor = data["actor"]
+    pending_loans = data["pending"]
+    history = data["history"]
+    can_approve = actor["is_officer"]
+
+    Page.title(f"Officer Approvals ({len(pending_loans)} pending) — BayaniCoop")
+
+    def decide(loan_id, decision):
+        err_msg = ""
+        notice = ""
+        try:
+            data = coop_review_loan(loan_id, decision)
+            pending_ctx = data["pending_count"]
+            notice = (
+                "Loan approved and disbursed directly to the borrower's Regular Savings."
+                if decision == "approve"
+                else "Loan application declined."
+            )
+        except Exception as ex:
+            err_msg = ex.message
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <span class="eyebrow">Credit Committee</span>
+                    <h1>Officer Approvals Queue</h1>
+                    <p class="muted">
+                        <strong>{len(pending_loans)}</strong> pending loan application(s) · Reviewing as <strong>{actor["name"]}</strong> ({actor["role_label"]})
+                    </p>
+                </div>
+                <a href="/login" class="btn btn-ghost">Switch Persona</a>
+            </header>
+
+            {(
+                <div class="alert alert-warn">
+                    <strong>Read-only Member View:</strong> {actor["name"]} is a Regular Member. Visit <a href="/login" class="inline-link">Switch Persona</a> to sign in as Elena (Board Chair), Marco (Loan Officer), or David (Treasurer) to approve or decline loans.
+                </div>
+                if not can_approve
+                else None
+            )}
+
+            {(<div class="alert alert-ok">{notice}</div> if notice != "" else None)}
+            {(<div class="alert alert-danger">{err_msg}</div> if err_msg != "" else None)}
+
+            <section class="card">
+                <div class="card-head">
+                    <div>
+                        <h2>Pending Loan Applications ({len(pending_loans)})</h2>
+                        <p class="muted small">Approving a loan activates the schedule and credits the borrower's savings ledger.</p>
+                    </div>
+                </div>
+
+                {(
+                    <div class="empty-box">
+                        <p class="muted">All pending loan applications have been reviewed.</p>
+                        <a href="/loans" class="btn btn-secondary btn-sm">Submit a Test Loan Application</a>
+                    </div>
+                    if len(pending_loans) == 0
+                    else
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Loan #</th>
+                                    <th>Borrower</th>
+                                    <th>Product &amp; Purpose</th>
+                                    <th>Co-Maker</th>
+                                    <th class="num">Principal</th>
+                                    <th>Decision</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {[
+                                    <tr key={ln["id"]}>
+                                        <td class="mono">{ln["loan_number"]}</td>
+                                        <td>
+                                            <strong>{ln["borrower_name"]}</strong>
+                                            <div class="small muted">CBU {fmt_app_php(ln["borrower_cbu"])}</div>
+                                        </td>
+                                        <td>
+                                            <strong>{ln["product_name"]}</strong>
+                                            <div class="small muted">{ln["term_months"]} mos · {ln["purpose"]}</div>
+                                        </td>
+                                        <td>{ln["co_maker_name"]}</td>
+                                        <td class="num">
+                                            <strong>{fmt_app_php(ln["principal"])}</strong>
+                                            <div class="small muted">{fmt_app_php(ln["monthly_payment"])}/mo</div>
+                                        </td>
+                                        <td>
+                                            {(
+                                                <div class="row-actions">
+                                                    <button type="button" class="btn btn-primary btn-sm" onClick={lambda: decide(ln["id"], "approve")}>
+                                                        Approve
+                                                    </button>
+                                                    <button type="button" class="btn btn-danger btn-sm" onClick={lambda: decide(ln["id"], "decline")}>
+                                                        Decline
+                                                    </button>
+                                                </div>
+                                                if can_approve
+                                                else <span class="badge badge-pending">OFFICER ONLY</span>
+                                            )}
+                                        </td>
+                                    </tr>
+                                    for ln in pending_loans
+                                ]}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <div>
+                        <h2>Recent Credit Decisions ({len(history)})</h2>
+                        <p class="muted small">Disbursed, declined, and paid cooperative loans</p>
+                    </div>
+                </div>
+
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Loan #</th>
+                                <th>Borrower</th>
+                                <th>Product</th>
+                                <th class="num">Principal</th>
+                                <th>Status</th>
+                                <th>Reviewed By</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {[
+                                <tr key={ln["id"]}>
+                                    <td class="mono">{ln["loan_number"]}</td>
+                                    <td>{ln["borrower_name"]}</td>
+                                    <td>{ln["product_name"]}</td>
+                                    <td class="num">{fmt_app_php(ln["principal"])}</td>
+                                    <td><span class={f"badge badge-{ln['status']}"}>{ln["status"].upper()}</span></td>
+                                    <td class="muted">{ln["reviewed_by"] or "Committee"}</td>
+                                </tr>
+                                for ln in history
+                            ]}
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    )

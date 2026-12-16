@@ -1,0 +1,194 @@
+from site_store import SiteStore
+
+
+def site_catalog_add_cart(sku: str, qty: int = 1):
+    return SiteStore.add_to_cart(sku, qty)
+
+
+def fmt_catalog_price(cents: int) -> str:
+    return f"${(int(cents) / 100):.2f}"
+
+
+def filter_and_sort_catalog(items: list, query: str, category: str, sort_by: str) -> list:
+    needle = str(query).strip().lower()
+    matched = [
+        p
+        for p in items
+        if (category == "All" or p["category"] == category)
+        and (
+            needle == ""
+            or needle in p["name"].lower()
+            or needle in p["origin"].lower()
+            or needle in p["tagline"].lower()
+            or needle in p["category"].lower()
+        )
+    ]
+    if sort_by == "price-asc":
+        return sorted(matched, key=lambda p: p["price_cents"])
+    if sort_by == "price-desc":
+        return sorted(matched, key=lambda p: p["price_cents"], reverse=True)
+    if sort_by == "name":
+        return sorted(matched, key=lambda p: p["name"].lower())
+    return matched
+
+
+@route("/products")
+def Products():
+    catalog_items = state(SiteStore.catalog())
+    cart = context("cart", SiteStore.cart_snapshot())
+
+    search = state("")
+    category = state("All")
+    sort_by = state("featured")
+    last_added = state("")
+
+    visible = filter_and_sort_catalog(catalog_items, search, category, sort_by)
+    quantities = cart["quantities"]
+
+    Page.title(
+        f"Catalog ({len(visible)}) — Kumo Tea & Craft"
+        if search.strip() == ""
+        else f"Search: {search.strip()} — Kumo Tea & Craft"
+    )
+
+    def sync_from_url(el):
+        q_val = URLSearchParams(location.search).get("q")
+        cat_val = URLSearchParams(location.search).get("cat")
+        if q_val:
+            search = q_val
+        if cat_val in ("Tea", "Ceramics"):
+            category = cat_val
+
+    def update_search(e):
+        val = e.target.value
+        search = val
+        clean = val.strip()
+        if clean != "":
+            navigate(f"/products?q={encodeURIComponent(clean)}", shallow=True, replace=True)
+        else:
+            navigate("/products", shallow=True, replace=True)
+
+    def set_category(cat):
+        category = cat
+
+    def reset_filters():
+        search = ""
+        category = "All"
+        sort_by = "featured"
+        navigate("/products", shallow=True, replace=True)
+
+    def add_item(sku, name):
+        cart = site_catalog_add_cart(sku, 1)
+        last_added = name
+
+    return (
+        <div class="site-container page-stack" onMount={sync_from_url}>
+            <header class="page-head">
+                <div>
+                    <span class="eyebrow">Full Collection</span>
+                    <h1>Tea &amp; Ceramics Catalog</h1>
+                    <p class="muted">
+                        Showing {len(visible)} of {len(catalog_items)} artisanal goods.
+                    </p>
+                </div>
+                <a href="/" class="btn btn-ghost">Back to Home</a>
+            </header>
+
+            <section class="catalog-toolbar">
+                <div class="search-box">
+                    <span class="search-icon" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="11" cy="11" r="8" />
+                            <path d="m21 21-4.3-4.3" />
+                        </svg>
+                    </span>
+                    <input
+                        type="search"
+                        value={search}
+                        onInput={update_search}
+                        placeholder="Filter by tea, clay, region, or notes..."
+                        aria-label="Filter products"
+                    />
+                </div>
+
+                <div class="chip-row" role="group" aria-label="Category filter">
+                    <button type="button" class={"chip active" if category == "All" else "chip"} onClick={lambda: set_category("All")}>All</button>
+                    <button type="button" class={"chip active" if category == "Tea" else "chip"} onClick={lambda: set_category("Tea")}>Tea</button>
+                    <button type="button" class={"chip active" if category == "Ceramics" else "chip"} onClick={lambda: set_category("Ceramics")}>Ceramics</button>
+                </div>
+
+                <label class="sort-control">
+                    <span class="muted small">Sort</span>
+                    <select value={sort_by} onChange={lambda e: (sort_by := e.target.value)}>
+                        <option value="featured">Featured</option>
+                        <option value="name">Name (A-Z)</option>
+                        <option value="price-asc">Price: Low to High</option>
+                        <option value="price-desc">Price: High to Low</option>
+                    </select>
+                </label>
+            </section>
+
+            {(
+                <div class="toast-inline">
+                    Added <strong>{last_added}</strong> to your cart.
+                </div>
+                if last_added != ""
+                else None
+            )}
+
+            {(
+                <div class="empty-panel">
+                    <h3>No products match your current filter</h3>
+                    <p class="muted">Try another keyword or clear your category selection.</p>
+                    <button type="button" class="btn btn-secondary" onClick={reset_filters}>Reset Filters</button>
+                </div>
+                if len(visible) == 0
+                else
+                <div class="product-grid">
+                    {[
+                        <article key={p["sku"]} class="product-card">
+                            <div class="card-top">
+                                <span class={"badge" if p["category"] == "Tea" else "badge badge-warm"}>{p["category"]}</span>
+                                <span class="origin-tag">{p["origin"]}</span>
+                            </div>
+                            <div class={"card-art tea-art" if p["category"] == "Tea" else "card-art ceramic-art"} aria-hidden="true">
+                                {(
+                                    <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                                        <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                                    </svg>
+                                    if p["category"] == "Tea"
+                                    else
+                                    <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M17 8h1a4 4 0 1 1 0 8h-1" />
+                                        <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                                        <line x1="6" x2="6" y1="2" y2="4" />
+                                        <line x1="10" x2="10" y1="2" y2="4" />
+                                        <line x1="14" x2="14" y1="2" y2="4" />
+                                    </svg>
+                                )}
+                            </div>
+                            <h3>
+                                <a href={f"/products/{p['sku']}"}>{p["name"]}</a>
+                            </h3>
+                            <p class="card-desc">{p["tagline"]}</p>
+                            <div class="card-specs">
+                                <span>{p["weight"]}</span>
+                                <span>{p["steep"]}</span>
+                            </div>
+                            <div class="card-foot">
+                                <strong class="price">{fmt_catalog_price(p["price_cents"])}</strong>
+                                <div class="card-actions">
+                                    <a href={f"/products/{p['sku']}"} class="btn btn-ghost btn-sm">Details</a>
+                                    <button type="button" class="btn btn-primary btn-sm" onClick={lambda: add_item(p["sku"], p["name"])}>
+                                        {f"In Cart ({quantities.get(p['sku'], 0)})" if quantities.get(p["sku"], 0) > 0 else "Add to Cart"}
+                                    </button>
+                                </div>
+                            </div>
+                        </article>
+                        for p in visible
+                    ]}
+                </div>
+            )}
+        </div>
+    )

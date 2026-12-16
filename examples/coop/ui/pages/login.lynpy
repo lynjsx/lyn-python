@@ -1,0 +1,106 @@
+from coop_store import CoopStore
+
+
+def coop_login_switch_persona(member_id: int):
+    return CoopStore.switch_persona(int(member_id))
+
+
+def fmt_login_php(amount: float) -> str:
+    return f"PHP {float(amount):,.2f}"
+
+
+def member_initials(name: str) -> str:
+    parts = [p for p in str(name).strip().split(" ") if p]
+    if len(parts) >= 2:
+        return (parts[0][0] + parts[1][0]).upper()
+    return str(name)[:2].upper()
+
+
+@route("/login")
+def Login():
+    members = state(CoopStore.list_members())
+    active_member = context("coop_member", CoopStore.get_active_member())
+    pending = context("coop_pending", CoopStore.pending_approvals_count())
+    switching_id = state(0)
+
+    Page.title("Switch Demo Persona — BayaniCoop")
+
+    def choose_persona(member_id):
+        switching_id = member_id
+        snap = coop_login_switch_persona(member_id)
+        active_member = snap["member"]
+        pending = snap["pending_approvals"]
+        navigate("/", reload=True)
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <span class="eyebrow">One-Click Demo Access</span>
+                    <h1>BayaniCoop Persona Switcher</h1>
+                    <p class="muted">
+                        Choose any seeded cooperative member below. Elena Reyes (Board Chair) is active by default on first visit.
+                    </p>
+                </div>
+                <a href="/" class="btn btn-primary">Continue as {active_member["name"]}</a>
+            </header>
+
+            <section class="persona-grid">
+                {[
+                    <article key={m["id"]} class={"persona-card active" if m["id"] == active_member["id"] else "persona-card"}>
+                        <div class="row-between">
+                            <div class="row-gap">
+                                <span class="persona-avatar">{member_initials(m["name"])}</span>
+                                <div>
+                                    <h3>{m["name"]}</h3>
+                                    <div class="small muted">{m["email"]}</div>
+                                </div>
+                            </div>
+                            <span class={"badge badge-active" if m["id"] == active_member["id"] else "badge"}>
+                                {"ACTIVE" if m["id"] == active_member["id"] else m["member_code"]}
+                            </span>
+                        </div>
+
+                        <div class="persona-role-line">
+                            <span class={"badge badge-officer" if m["is_officer"] else "badge"}>{m["role_label"]}</span>
+                            <span class="small muted">{m["department"]}</span>
+                        </div>
+
+                        <div class="persona-balances">
+                            <div>
+                                <span class="small muted">Share Capital (CBU)</span>
+                                <strong>{fmt_login_php(m["share_capital"])}</strong>
+                            </div>
+                            <div>
+                                <span class="small muted">Savings Balance</span>
+                                <strong>{fmt_login_php(m["savings_balance"])}</strong>
+                            </div>
+                        </div>
+
+                        <p class="small muted">
+                            {(
+                                "Full officer privileges: can approve/decline loans in Approvals Queue, manage personal savings, and apply for loans."
+                                if m["is_officer"]
+                                else
+                                "Regular member view: can deposit/withdraw savings, submit loan applications with co-makers, and view approvals read-only."
+                            )}
+                        </p>
+
+                        <button
+                            type="button"
+                            class={"btn btn-secondary btn-block" if m["id"] == active_member["id"] else "btn btn-primary btn-block"}
+                            disabled={switching_id == m["id"]}
+                            onClick={lambda: choose_persona(m["id"])}
+                        >
+                            {(
+                                "Switching..."
+                                if switching_id == m["id"]
+                                else (f"Open Dashboard as {m['name']}" if m["id"] == active_member["id"] else f"Switch to {m['name']}")
+                            )}
+                        </button>
+                    </article>
+                    for m in members
+                ]}
+            </section>
+        </div>
+    )

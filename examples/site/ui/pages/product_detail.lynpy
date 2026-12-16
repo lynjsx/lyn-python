@@ -1,0 +1,171 @@
+from site_store import SiteStore
+
+
+def site_detail_add_cart(sku: str, qty: int):
+    return SiteStore.add_to_cart(sku, qty)
+
+
+def fmt_detail_price(cents: int) -> str:
+    return f"${(int(cents) / 100):.2f}"
+
+
+@route("/products/{sku}")
+def ProductDetail(sku: str):
+    item = state(SiteStore.get_product(sku))
+    related = state(SiteStore.related_products(sku, limit=3))
+    cart = context("cart", SiteStore.cart_snapshot())
+    qty = state(1)
+    added_notice = state("")
+
+    if item is None:
+        Page.status(404)
+        Page.title("Product Not Found — Kumo Tea & Craft")
+        return (
+            <div class="site-container page-stack">
+                <section class="empty-panel">
+                    <span class="eyebrow">404</span>
+                    <h1>Product not found</h1>
+                    <p class="muted">We could not find SKU <code>{sku}</code> in our current seasonal catalog.</p>
+                    <a href="/products" class="btn btn-primary">Return to Catalog</a>
+                </section>
+            </div>
+        )
+
+    unit_cents = item["price_cents"]
+    line_total_cents = qty * unit_cents
+    in_cart_qty = cart["quantities"].get(item["sku"], 0)
+
+    Page.title(f"{item['name']} — Kumo Tea & Craft")
+
+    def dec_qty():
+        qty = max(1, qty - 1)
+
+    def inc_qty():
+        qty = min(20, qty + 1)
+
+    def add_selected():
+        cart = site_detail_add_cart(item["sku"], qty)
+        added_notice = f"Added {qty} x {item['name']} to your cart."
+
+    return (
+        <div class="site-container page-stack">
+            <nav class="breadcrumbs" aria-label="Breadcrumb">
+                <a href="/">Home</a>
+                <span>/</span>
+                <a href="/products">Catalog</a>
+                <span>/</span>
+                <span>{item["name"]}</span>
+            </nav>
+
+            <article class="detail-grid">
+                <div class={"detail-visual tea-art" if item["category"] == "Tea" else "detail-visual ceramic-art"} aria-hidden="true">
+                    {(
+                        <svg width="88" height="88" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                            <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                        </svg>
+                        if item["category"] == "Tea"
+                        else
+                        <svg width="88" height="88" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M17 8h1a4 4 0 1 1 0 8h-1" />
+                            <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                            <line x1="6" x2="6" y1="2" y2="4" />
+                            <line x1="10" x2="10" y1="2" y2="4" />
+                            <line x1="14" x2="14" y1="2" y2="4" />
+                        </svg>
+                    )}
+                    <span class="sku-label">SKU · {item["sku"]}</span>
+                </div>
+
+                <div class="detail-info">
+                    <div class="card-top">
+                        <span class={"badge" if item["category"] == "Tea" else "badge badge-warm"}>{item["badge"]}</span>
+                        <span class="origin-tag">{item["origin"]}</span>
+                    </div>
+                    <h1>{item["name"]}</h1>
+                    <p class="detail-price">{fmt_detail_price(unit_cents)}</p>
+                    <p class="detail-body">{item["description"]}</p>
+
+                    <dl class="spec-grid">
+                        <div>
+                            <dt>Category</dt>
+                            <dd>{item["category"]}</dd>
+                        </div>
+                        <div>
+                            <dt>Provenance</dt>
+                            <dd>{item["origin"]}</dd>
+                        </div>
+                        <div>
+                            <dt>Format</dt>
+                            <dd>{item["weight"]}</dd>
+                        </div>
+                        <div>
+                            <dt>Brewing / Care</dt>
+                            <dd>{item["steep"]}</dd>
+                        </div>
+                    </dl>
+
+                    <div class="purchase-bar">
+                        <div class="stepper stepper-lg">
+                            <button type="button" class="step-btn" aria-label="Decrease quantity" onClick={dec_qty}>
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                    <path d="M5 12h14" />
+                                </svg>
+                            </button>
+                            <span class="step-val">{qty}</span>
+                            <button type="button" class="step-btn" aria-label="Increase quantity" onClick={inc_qty}>
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                    <path d="M5 12h14" />
+                                    <path d="M12 5v14" />
+                                </svg>
+                            </button>
+                        </div>
+
+                        <button type="button" class="btn btn-primary btn-lg" onClick={add_selected}>
+                            Add to Cart · {fmt_detail_price(line_total_cents)}
+                        </button>
+                    </div>
+
+                    <div class="detail-meta-status">
+                        {(
+                            <span class="in-cart-pill">{in_cart_qty} currently in your bag</span>
+                            if in_cart_qty > 0
+                            else <span class="muted small">Ships within 24 hours in nitrogen-flushed tins or kiln-safe crates.</span>
+                        )}
+                    </div>
+
+                    {<div class="toast-inline">{added_notice}</div> if added_notice != "" else None}
+                </div>
+            </article>
+
+            <section class="section-block">
+                <div class="section-head">
+                    <div>
+                        <span class="eyebrow">Pairings</span>
+                        <h2>You May Also Enjoy</h2>
+                    </div>
+                    <a href="/products" class="text-link">Full catalog</a>
+                </div>
+
+                <div class="product-grid">
+                    {[
+                        <article key={rel["sku"]} class="product-card">
+                            <div class="card-top">
+                                <span class={"badge" if rel["category"] == "Tea" else "badge badge-warm"}>{rel["category"]}</span>
+                                <span class="origin-tag">{rel["origin"]}</span>
+                            </div>
+                            <h3>
+                                <a href={f"/products/{rel['sku']}"}>{rel["name"]}</a>
+                            </h3>
+                            <p class="card-desc">{rel["tagline"]}</p>
+                            <div class="card-foot">
+                                <strong class="price">{fmt_detail_price(rel["price_cents"])}</strong>
+                                <a href={f"/products/{rel['sku']}"} class="btn btn-secondary btn-sm">View Item</a>
+                            </div>
+                        </article>
+                        for rel in related
+                    ]}
+                </div>
+            </section>
+        </div>
+    )

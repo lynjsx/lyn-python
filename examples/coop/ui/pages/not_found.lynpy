@@ -1,0 +1,12 @@
+def NotFound():
+    Page.status(404)
+    Page.title("Not Found — BayaniCoop")
+    return (
+        <div class="page-stack">
+            <section class="card">
+                <h1>Page Not Found</h1>
+                <p class="muted">That BayaniCoop portal page could not be found.</p>
+                <a href="/" class="btn btn-primary">Return to Dashboard</a>
+            </section>
+        </div>
+    )

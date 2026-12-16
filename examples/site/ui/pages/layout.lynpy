@@ -1,0 +1,241 @@
+from site_store import SiteStore
+
+
+def site_set_theme(next_theme: str):
+    return SiteStore.set_theme(next_theme)
+
+
+def site_cart_qty(sku: str, delta: int):
+    return SiteStore.update_cart_qty(sku, delta)
+
+
+def site_cart_remove(sku: str):
+    return SiteStore.remove_from_cart(sku)
+
+
+def site_cart_checkout():
+    return SiteStore.checkout()
+
+
+def fmt_usd(cents: int) -> str:
+    return f"${(int(cents) / 100):.2f}"
+
+
+def Layout(children=None):
+    Page.head('<link rel="stylesheet" href="/site.css">')
+
+    theme = context("theme", SiteStore.get_theme())
+    cart = context("cart", SiteStore.cart_snapshot())
+    drawer_open = state(False)
+    checkout_err = state("")
+    cur_path = Page.path()
+
+    total_items = cart["total_items"]
+    subtotal_cents = cart["subtotal_cents"]
+    cart_items = cart["items"]
+    last_order = cart["last_order"]
+
+    def toggle_theme():
+        next_val = "light" if theme == "dark" else "dark"
+        theme = site_set_theme(next_val)
+
+    def adjust_qty(sku, delta):
+        checkout_err = ""
+        cart = site_cart_qty(sku, delta)
+
+    def remove_item(sku):
+        checkout_err = ""
+        cart = site_cart_remove(sku)
+
+    def do_checkout():
+        checkout_err = ""
+        try:
+            cart = site_cart_checkout()
+        except Exception as ex:
+            checkout_err = ex.message
+
+    return (
+        <div class={"site-shell dark" if theme == "dark" else "site-shell"} data-theme={theme}>
+            <header class="site-header">
+                <div class="site-container header-inner">
+                    <a class="brand" href="/">
+                        <span class="brand-emblem">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                                <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                            </svg>
+                        </span>
+                        <span class="brand-text">
+                            <strong>Kumo Tea &amp; Craft</strong>
+                            <span>Kyoto Leaf &amp; Kiln Goods</span>
+                        </span>
+                    </a>
+
+                    <nav class="site-nav" aria-label="Primary">
+                        <a href="/" class={"nav-link active" if cur_path == "/" else "nav-link"}>Home</a>
+                        <a href="/products" class={"nav-link active" if cur_path.startswith("/products") else "nav-link"}>Catalog</a>
+                        <a href="/about" class={"nav-link active" if cur_path == "/about" else "nav-link"}>About</a>
+                    </nav>
+
+                    <div class="header-actions">
+                        <button
+                            type="button"
+                            class="icon-btn"
+                            aria-label="Toggle color theme"
+                            onClick={toggle_theme}
+                        >
+                            {(
+                                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <circle cx="12" cy="12" r="4" />
+                                    <path d="M12 2v2" />
+                                    <path d="M12 20v2" />
+                                    <path d="m4.93 4.93 1.41 1.41" />
+                                    <path d="m17.66 17.66 1.41 1.41" />
+                                    <path d="M2 12h2" />
+                                    <path d="M20 12h2" />
+                                    <path d="m6.34 17.66-1.41 1.41" />
+                                    <path d="m19.07 4.93-1.41 1.41" />
+                                </svg>
+                                if theme == "dark"
+                                else
+                                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                                </svg>
+                            )}
+                            <span>{"Light" if theme == "dark" else "Dark"}</span>
+                        </button>
+
+                        <button
+                            type="button"
+                            class={"cart-trigger active" if drawer_open else "cart-trigger"}
+                            onClick={lambda: (drawer_open := not drawer_open)}
+                        >
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z" />
+                                <path d="M3 6h18" />
+                                <path d="M16 10a4 4 0 0 1-8 0" />
+                            </svg>
+                            <span>Cart</span>
+                            <span class="cart-count">{total_items}</span>
+                        </button>
+                    </div>
+                </div>
+            </header>
+
+            {(
+                <div class="cart-backdrop" onClick={lambda: (drawer_open := False)}>
+                    <aside class="cart-drawer" role="dialog" aria-label="Shopping cart" onClick={lambda e: e.stopPropagation()}>
+                        <div class="cart-head">
+                            <div>
+                                <h2>Your Tea Bag</h2>
+                                <p class="muted small">{total_items} item(s) selected</p>
+                            </div>
+                            <button type="button" class="icon-btn" aria-label="Close cart" onClick={lambda: (drawer_open := False)}>
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M18 6 6 18" />
+                                    <path d="m6 6 12 12" />
+                                </svg>
+                            </button>
+                        </div>
+
+                        {(
+                            <div class="order-banner">
+                                <strong>Order {last_order["order_id"]} Confirmed</strong>
+                                <span>
+                                    {last_order["total_items"]} item(s) totaling {fmt_usd(last_order["subtotal_cents"])} queued for packing ({last_order["placed_at"]}).
+                                </span>
+                            </div>
+                            if last_order is not None
+                            else None
+                        )}
+
+                        {<p class="alert-err">{checkout_err}</p> if checkout_err != "" else None}
+
+                        <div class="cart-body">
+                            {(
+                                <div class="cart-empty">
+                                    <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z" />
+                                        <path d="M3 6h18" />
+                                        <path d="M16 10a4 4 0 0 1-8 0" />
+                                    </svg>
+                                    <p>Your bag is currently empty.</p>
+                                    <a href="/products" class="btn btn-secondary" onClick={lambda: (drawer_open := False)}>Browse Catalog</a>
+                                </div>
+                                if len(cart_items) == 0
+                                else
+                                <ul class="cart-list">
+                                    {[
+                                        <li key={item["sku"]} class="cart-line">
+                                            <div class="cart-line-main">
+                                                <a href={f"/products/{item['sku']}"} class="cart-line-name" onClick={lambda: (drawer_open := False)}>
+                                                    {item["name"]}
+                                                </a>
+                                                <span class="muted small">{item["category"]} · {fmt_usd(item["price_cents"])} each</span>
+                                            </div>
+                                            <div class="cart-line-ctrl">
+                                                <div class="stepper">
+                                                    <button type="button" class="step-btn" aria-label="Decrease quantity" onClick={lambda: adjust_qty(item["sku"], -1)}>
+                                                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                                            <path d="M5 12h14" />
+                                                        </svg>
+                                                    </button>
+                                                    <span class="step-val">{item["qty"]}</span>
+                                                    <button type="button" class="step-btn" aria-label="Increase quantity" onClick={lambda: adjust_qty(item["sku"], 1)}>
+                                                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                                            <path d="M5 12h14" />
+                                                            <path d="M12 5v14" />
+                                                        </svg>
+                                                    </button>
+                                                </div>
+                                                <span class="cart-line-total">{fmt_usd(item["line_cents"])}</span>
+                                                <button type="button" class="remove-btn" aria-label="Remove item" onClick={lambda: remove_item(item["sku"])}>
+                                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                        <path d="M3 6h18" />
+                                                        <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+                                                        <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+                                                    </svg>
+                                                </button>
+                                            </div>
+                                        </li>
+                                        for item in cart_items
+                                    ]}
+                                </ul>
+                            )}
+                        </div>
+
+                        <div class="cart-foot">
+                            <div class="cart-summary-row">
+                                <span>Subtotal</span>
+                                <strong>{fmt_usd(subtotal_cents)}</strong>
+                            </div>
+                            <p class="muted small">Complimentary carbon-neutral shipping on orders over $60.</p>
+                            <button
+                                type="button"
+                                class="btn btn-primary btn-block"
+                                disabled={len(cart_items) == 0}
+                                onClick={do_checkout}
+                            >
+                                Place Demo Order
+                            </button>
+                        </div>
+                    </aside>
+                </div>
+                if drawer_open
+                else None
+            )}
+
+            <main class="site-main">{children}</main>
+
+            <footer class="site-footer">
+                <div class="site-container footer-inner">
+                    <span>Kumo Tea &amp; Craft — Built in Lyn Python (`.lynpy`, zero custom JS)</span>
+                    <div class="footer-links">
+                        <a href="/">Home</a>
+                        <a href="/products">Catalog</a>
+                        <a href="/about">About</a>
+                    </div>
+                </div>
+            </footer>
+        </div>
+    )

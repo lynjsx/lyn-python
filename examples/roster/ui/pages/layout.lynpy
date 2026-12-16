@@ -1,0 +1,161 @@
+from roster_store import RosterStore
+
+
+def roster_set_theme(next_theme: str):
+    return RosterStore.set_theme(next_theme)
+
+
+def roster_switch_role(staff_id: int):
+    return RosterStore.switch_role(int(staff_id))
+
+
+def initials(name: str) -> str:
+    parts = [p for p in str(name).replace("Dr.", "").strip().split(" ") if p]
+    if len(parts) >= 2:
+        return (parts[0][0] + parts[1][0]).upper()
+    if len(parts) == 1:
+        return parts[0][:2].upper()
+    return "SG"
+
+
+def Layout(children=None):
+    Page.head('<link rel="stylesheet" href="/style.css">')
+
+    theme = context("roster_theme", RosterStore.get_theme())
+    active_user = context("roster_user", RosterStore.get_active_user())
+    pending_count = context("roster_pending", RosterStore.pending_count())
+    role_opts = state(RosterStore.role_options())
+    switcher_open = state(False)
+    cur_path = Page.path()
+
+    def toggle_theme():
+        next_val = "light" if theme == "dark" else "dark"
+        theme = roster_set_theme(next_val)
+
+    def choose_role(staff_id):
+        active_user = roster_switch_role(staff_id)
+        switcher_open = False
+
+    return (
+        <div class={"app-shell dark" if theme == "dark" else "app-shell"} data-theme={theme}>
+            <aside class="sidebar">
+                <a href="/" class="brand">
+                    <span class="brand-mark" aria-hidden="true">
+                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="3" y="4" width="18" height="18" rx="2" />
+                            <line x1="16" y1="2" x2="16" y2="6" />
+                            <line x1="8" y1="2" x2="8" y2="6" />
+                            <line x1="3" y1="10" x2="21" y2="10" />
+                            <path d="M12 14v4" />
+                            <path d="M10 16h4" />
+                        </svg>
+                    </span>
+                    <span class="brand-copy">
+                        <strong>ShiftGrid</strong>
+                        <span>Hospital Roster</span>
+                    </span>
+                </a>
+
+                <nav class="nav-list" aria-label="Roster navigation">
+                    <a href="/" class={"nav-item active" if cur_path == "/" else "nav-item"}>
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="3" y="4" width="18" height="18" rx="2" />
+                            <line x1="16" y1="2" x2="16" y2="6" />
+                            <line x1="8" y1="2" x2="8" y2="6" />
+                            <line x1="3" y1="10" x2="21" y2="10" />
+                        </svg>
+                        <span>Weekly Schedule</span>
+                    </a>
+
+                    <a href="/requests" class={"nav-item active" if cur_path == "/requests" else "nav-item"}>
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="m16 3 4 4-4 4" />
+                            <path d="M20 7H4" />
+                            <path d="m8 21-4-4 4-4" />
+                            <path d="M4 17h16" />
+                        </svg>
+                        <span>Swaps &amp; Approvals</span>
+                        {(<span class="nav-badge">{pending_count}</span> if pending_count > 0 else None)}
+                    </a>
+
+                    <a href="/staff" class={"nav-item active" if cur_path == "/staff" else "nav-item"}>
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                            <circle cx="9" cy="7" r="4" />
+                            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                        </svg>
+                        <span>Staff Directory</span>
+                    </a>
+                </nav>
+
+                <div class="sidebar-spacer"></div>
+
+                <div class="sidebar-tools">
+                    <button type="button" class="btn btn-ghost btn-block" onClick={toggle_theme}>
+                        {(
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <circle cx="12" cy="12" r="4" />
+                                <path d="M12 2v2" />
+                                <path d="M12 20v2" />
+                                <path d="m4.93 4.93 1.41 1.41" />
+                                <path d="m17.66 17.66 1.41 1.41" />
+                                <path d="M2 12h2" />
+                                <path d="M20 12h2" />
+                                <path d="m6.34 17.66-1.41 1.41" />
+                                <path d="m19.07 4.93-1.41 1.41" />
+                            </svg>
+                            if theme == "dark"
+                            else
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                            </svg>
+                        )}
+                        <span>{"Light Mode" if theme == "dark" else "Dark Mode"}</span>
+                    </button>
+                </div>
+
+                <div class="persona-box">
+                    <div class="persona-row">
+                        <span class="avatar" style={f"background: {active_user['dept_color']}"}>{initials(active_user["name"])}</span>
+                        <div class="persona-meta">
+                            <div class="persona-name">{active_user["name"]}</div>
+                            <div class="persona-role">{active_user["role"].upper()} · {active_user["dept_code"]}</div>
+                        </div>
+                    </div>
+
+                    <button
+                        type="button"
+                        class="btn btn-ghost btn-sm btn-block"
+                        onClick={lambda: (switcher_open := not switcher_open)}
+                    >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" />
+                        </svg>
+                        <span>{"Hide Role Switcher" if switcher_open else "Switch Clinical Role"}</span>
+                    </button>
+
+                    {(
+                        <div class="persona-list">
+                            {[
+                                <button
+                                    key={opt["id"]}
+                                    type="button"
+                                    class={"persona-opt current" if opt["id"] == active_user["id"] else "persona-opt"}
+                                    onClick={lambda: choose_role(opt["id"])}
+                                >
+                                    <span class="persona-opt-name">{opt["name"]}</span>
+                                    <span class="pill pill-subtle">{opt["role"]}</span>
+                                </button>
+                                for opt in role_opts
+                            ]}
+                        </div>
+                        if switcher_open
+                        else None
+                    )}
+                </div>
+            </aside>
+
+            <main class="main-area">{children}</main>
+        </div>
+    )

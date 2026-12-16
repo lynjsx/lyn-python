@@ -1,0 +1,183 @@
+from coop_store import CoopStore
+
+
+def coop_dash_switch_persona(member_id: int):
+    return CoopStore.switch_persona(int(member_id))
+
+
+def fmt_php(amount: float) -> str:
+    return f"PHP {float(amount):,.2f}"
+
+
+def fmt_signed_php(amount: float) -> str:
+    val = float(amount)
+    if val >= 0:
+        return f"+PHP {val:,.2f}"
+    return f"-PHP {abs(val):,.2f}"
+
+
+def Index():
+    dash = state(CoopStore.dashboard_snapshot())
+    active_member = context("coop_member", CoopStore.get_active_member())
+    pending = context("coop_pending", CoopStore.pending_approvals_count())
+    switched_note = state("")
+
+    member = dash["member"]
+    recent_ledger = dash["recent_ledger"]
+    my_loans = dash["my_loans"]
+    personas = dash["personas"]
+
+    Page.title(f"BayaniCoop Dashboard — {member['name']}")
+
+    def quick_switch(member_id):
+        dash = coop_dash_switch_persona(member_id)
+        active_member = dash["member"]
+        pending = dash["pending_approvals"]
+        switched_note = f"Switched active session to {dash['member']['name']} ({dash['member']['role_label']})."
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <span class="eyebrow">Multi-Purpose Cooperative</span>
+                    <h1>Welcome back, {member["name"]}</h1>
+                    <p class="muted">
+                        Member ID <code>{member["member_code"]}</code> · {member["role_label"]} ({member["department"]})
+                    </p>
+                </div>
+                <div class="head-actions">
+                    <a href="/savings" class="btn btn-primary">Deposit / Withdraw</a>
+                    <a href="/loans" class="btn btn-secondary">Apply for Loan</a>
+                </div>
+            </header>
+
+            <section class="kpi-grid">
+                <div class="kpi-card">
+                    <span class="kpi-label">Share Capital (CBU)</span>
+                    <strong class="kpi-value">{fmt_php(member["share_capital"])}</strong>
+                    <span class="kpi-note">Paid-up cooperative equity</span>
+                </div>
+
+                <div class="kpi-card">
+                    <span class="kpi-label">Savings Balance</span>
+                    <strong class="kpi-value">{fmt_php(member["savings_balance"])}</strong>
+                    <span class="kpi-note">Liquid withdrawable deposit</span>
+                </div>
+
+                <div class="kpi-card">
+                    <span class="kpi-label">Active Loans ({dash["active_loans_count"]})</span>
+                    <strong class="kpi-value">{fmt_php(dash["active_loan_balance"])}</strong>
+                    <span class="kpi-note">Remaining principal balance</span>
+                </div>
+
+                <div class="kpi-card kpi-highlight">
+                    <span class="kpi-label">Estimated Dividend</span>
+                    <strong class="kpi-value">{fmt_php(member["estimated_dividend"])}</strong>
+                    <span class="kpi-note">8.5% CBU + 2.5% savings yield</span>
+                </div>
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <div>
+                        <h2>Quick Demo Persona Switcher</h2>
+                        <p class="muted small">Experience member savings, loan applications, and officer approvals across roles.</p>
+                    </div>
+                    <a href="/login" class="btn btn-ghost btn-sm">Full Persona Picker</a>
+                </div>
+
+                <div class="persona-strip">
+                    {[
+                        <button
+                            key={p["id"]}
+                            type="button"
+                            class={"persona-pill active" if p["id"] == member["id"] else "persona-pill"}
+                            onClick={lambda: quick_switch(p["id"])}
+                        >
+                            <strong>{p["name"]}</strong>
+                            <span>{p["role_label"]}</span>
+                        </button>
+                        for p in personas
+                    ]}
+                </div>
+                {(<div class="alert alert-ok">{switched_note}</div> if switched_note != "" else None)}
+            </section>
+
+            <div class="two-col">
+                <section class="card">
+                    <div class="card-head">
+                        <div>
+                            <h2>Recent Account Ledger</h2>
+                            <p class="muted small">Latest savings, share capital, and loan movements</p>
+                        </div>
+                        <a href="/savings" class="btn btn-ghost btn-sm">Manage Savings</a>
+                    </div>
+
+                    {(
+                        <p class="muted">No ledger transactions recorded yet.</p>
+                        if len(recent_ledger) == 0
+                        else
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Ref</th>
+                                        <th>Account</th>
+                                        <th>Description</th>
+                                        <th class="num">Amount</th>
+                                        <th class="num">Balance</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {[
+                                        <tr key={tx["id"]}>
+                                            <td class="mono">{tx["reference"]}</td>
+                                            <td><span class="badge">{tx["account_type"]}</span></td>
+                                            <td>{tx["note"]}</td>
+                                            <td class={"num text-ok" if tx["amount"] >= 0 else "num text-danger"}>{fmt_signed_php(tx["amount"])}</td>
+                                            <td class="num">{fmt_php(tx["balance_after"])}</td>
+                                        </tr>
+                                        for tx in recent_ledger
+                                    ]}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </section>
+
+                <section class="card">
+                    <div class="card-head">
+                        <div>
+                            <h2>My Loan Summary</h2>
+                            <p class="muted small">Active amortizations and pending requests</p>
+                        </div>
+                        <a href="/loans" class="btn btn-ghost btn-sm">Loans Portal</a>
+                    </div>
+
+                    {(
+                        <p class="muted">No loans on file for {member["name"]}.</p>
+                        if len(my_loans) == 0
+                        else
+                        <div class="loan-mini-list">
+                            {[
+                                <div key={ln["id"]} class="loan-mini">
+                                    <div class="row-between">
+                                        <strong>{ln["product_name"]}</strong>
+                                        <span class={f"badge badge-{ln['status']}"}>{ln["status"].upper()}</span>
+                                    </div>
+                                    <div class="small muted">
+                                        <span class="mono">{ln["loan_number"]}</span> · Co-Maker: {ln["co_maker_name"]} · {ln["term_months"]} mos
+                                    </div>
+                                    <div class="row-between small">
+                                        <span>Principal: {fmt_php(ln["principal"])}</span>
+                                        <strong>Remaining: {fmt_php(ln["remaining_balance"])}</strong>
+                                    </div>
+                                </div>
+                                for ln in my_loans
+                            ]}
+                        </div>
+                    )}
+                </section>
+            </div>
+        </div>
+    )

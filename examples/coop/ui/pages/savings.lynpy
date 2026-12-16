@@ -1,0 +1,213 @@
+from coop_store import CoopStore
+
+
+def coop_record_savings_tx(account_type: str, tx_type: str, amount: float, note: str):
+    return CoopStore.record_savings_tx(str(account_type), str(tx_type), float(amount), str(note))
+
+
+def fmt_sav_php(amount: float) -> str:
+    return f"PHP {float(amount):,.2f}"
+
+
+def fmt_sav_signed(amount: float) -> str:
+    val = float(amount)
+    if val >= 0:
+        return f"+PHP {val:,.2f}"
+    return f"-PHP {abs(val):,.2f}"
+
+
+@route("/savings")
+def Savings():
+    data = state(CoopStore.savings_snapshot())
+    active_member = context("coop_member", CoopStore.get_active_member())
+
+    tx_type = state("deposit")
+    account_type = state("Savings")
+    amount_str = state("2500")
+    note = state("")
+    notice = state("")
+    err_msg = state("")
+
+    member = data["member"]
+    ledger = data["ledger"]
+
+    Page.title(f"Savings & Share Capital — BayaniCoop")
+
+    def set_preset(val_str):
+        amount_str = val_str
+
+    def submit_tx(e):
+        e.preventDefault()
+        err_msg = ""
+        notice = ""
+        try:
+            amt = float(amount_str or 0)
+            data = coop_record_savings_tx(account_type, tx_type, amt, note)
+            active_member = data["member"]
+            note = ""
+            notice = f"Recorded {tx_type} of PHP {amt:,.2f} on {account_type}."
+        except Exception as ex:
+            err_msg = ex.message
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <span class="eyebrow">Member Accounts</span>
+                    <h1>Savings &amp; Share Capital</h1>
+                    <p class="muted">
+                        Live deposit and withdrawal posting for <strong>{member["name"]}</strong> ({member["member_code"]})
+                    </p>
+                </div>
+                <a href="/" class="btn btn-ghost">Back to Dashboard</a>
+            </header>
+
+            <section class="kpi-grid">
+                <div class="kpi-card">
+                    <span class="kpi-label">Regular Savings</span>
+                    <strong class="kpi-value">{fmt_sav_php(member["savings_balance"])}</strong>
+                    <span class="kpi-note">Available for withdrawal</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">Share Capital (CBU)</span>
+                    <strong class="kpi-value">{fmt_sav_php(member["share_capital"])}</strong>
+                    <span class="kpi-note">Locked dividend-bearing equity</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">Total Member Equity</span>
+                    <strong class="kpi-value">{fmt_sav_php(member["total_equity"])}</strong>
+                    <span class="kpi-note">Savings + CBU combined</span>
+                </div>
+                <div class="kpi-card kpi-highlight">
+                    <span class="kpi-label">Est. Annual Dividend</span>
+                    <strong class="kpi-value">{fmt_sav_php(member["estimated_dividend"])}</strong>
+                    <span class="kpi-note">Updated automatically on CBU growth</span>
+                </div>
+            </section>
+
+            {(<div class="alert alert-ok">{notice}</div> if notice != "" else None)}
+            {(<div class="alert alert-danger">{err_msg}</div> if err_msg != "" else None)}
+
+            <div class="two-col">
+                <section class="card">
+                    <div class="card-head">
+                        <div>
+                            <h2>Post Deposit or Withdrawal</h2>
+                            <p class="muted small">Updates balances and appends to your SQLite account ledger immediately.</p>
+                        </div>
+                    </div>
+
+                    <form class="stack" onSubmit={submit_tx}>
+                        <div class="seg-row">
+                            <button
+                                type="button"
+                                class={"seg-choice active" if tx_type == "deposit" else "seg-choice"}
+                                onClick={lambda: (tx_type := "deposit")}
+                            >
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                    <path d="M12 5v14" />
+                                    <path d="m19 12-7 7-7-7" />
+                                </svg>
+                                <span>Deposit</span>
+                            </button>
+                            <button
+                                type="button"
+                                class={"seg-choice active" if tx_type == "withdrawal" else "seg-choice"}
+                                onClick={lambda: ((tx_type := "withdrawal"), (account_type := "Savings"))}
+                            >
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                    <path d="M12 19V5" />
+                                    <path d="m5 12 7-7 7 7" />
+                                </svg>
+                                <span>Withdrawal</span>
+                            </button>
+                        </div>
+
+                        <label class="field">
+                            <span>Target Account</span>
+                            <select value={account_type} onChange={lambda e: (account_type := e.target.value)}>
+                                <option value="Savings">Regular Savings ({fmt_sav_php(member["savings_balance"])})</option>
+                                {(
+                                    <option value="Share Capital">Share Capital / CBU ({fmt_sav_php(member["share_capital"])})</option>
+                                    if tx_type == "deposit"
+                                    else None
+                                )}
+                            </select>
+                        </label>
+
+                        <label class="field">
+                            <span>Amount (PHP)</span>
+                            <input
+                                type="number"
+                                min="1"
+                                max="500000"
+                                step="50"
+                                value={amount_str}
+                                onInput={lambda e: (amount_str := e.target.value)}
+                                required
+                            />
+                        </label>
+
+                        <div class="preset-row">
+                            <button type="button" class="chip" onClick={lambda: set_preset("500")}>PHP 500</button>
+                            <button type="button" class="chip" onClick={lambda: set_preset("1000")}>PHP 1,000</button>
+                            <button type="button" class="chip" onClick={lambda: set_preset("2500")}>PHP 2,500</button>
+                            <button type="button" class="chip" onClick={lambda: set_preset("5000")}>PHP 5,000</button>
+                        </div>
+
+                        <label class="field">
+                            <span>Reference Note</span>
+                            <input
+                                type="text"
+                                value={note}
+                                onInput={lambda e: (note := e.target.value)}
+                                placeholder="e.g. Monthly savings allotment or counter withdrawal"
+                            />
+                        </label>
+
+                        <button type="submit" class="btn btn-primary btn-block">
+                            {"Post Deposit" if tx_type == "deposit" else "Post Withdrawal"}
+                        </button>
+                    </form>
+                </section>
+
+                <section class="card">
+                    <div class="card-head">
+                        <div>
+                            <h2>Account Ledger ({len(ledger)})</h2>
+                            <p class="muted small">Complete transaction history for {member["name"]}</p>
+                        </div>
+                    </div>
+
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Ref</th>
+                                    <th>Account</th>
+                                    <th>Note</th>
+                                    <th class="num">Amount</th>
+                                    <th class="num">Balance</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {[
+                                    <tr key={tx["id"]}>
+                                        <td class="mono">{tx["reference"]}</td>
+                                        <td><span class="badge">{tx["account_type"]}</span></td>
+                                        <td>
+                                            <div>{tx["note"]}</div>
+                                            <div class="small muted">{tx["created_at"]}</div>
+                                        </td>
+                                        <td class={"num text-ok" if tx["amount"] >= 0 else "num text-danger"}>{fmt_sav_signed(tx["amount"])}</td>
+                                        <td class="num">{fmt_sav_php(tx["balance_after"])}</td>
+                                    </tr>
+                                    for tx in ledger
+                                ]}
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+            </div>
+        </div>
+    )

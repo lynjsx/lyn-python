@@ -1,0 +1,235 @@
+from coop_store import CoopStore
+
+
+def coop_apply_loan(product_code: str, principal: float, term_months: int, co_maker_id: int, purpose: str):
+    return CoopStore.apply_loan(str(product_code), float(principal), int(term_months), int(co_maker_id), str(purpose))
+
+
+def coop_make_loan_payment(loan_id: int):
+    return CoopStore.make_loan_payment(int(loan_id))
+
+
+def fmt_loan_php(amount: float) -> str:
+    return f"PHP {float(amount):,.2f}"
+
+
+def estimate_monthly(product_code: str, principal_str: str, term_str: str) -> float:
+    amt = float(principal_str or 0)
+    months = max(1, int(term_str or 12))
+    rate = 0.01
+    if product_code == "emergency":
+        rate = 0.0075
+    elif product_code == "livelihood":
+        rate = 0.0125
+    if amt <= 0:
+        return 0.0
+    return round((amt * (1.0 + rate * months)) / months, 2)
+
+
+@route("/loans")
+def Loans():
+    data = state(CoopStore.loans_snapshot())
+    active_member = context("coop_member", CoopStore.get_active_member())
+    pending = context("coop_pending", CoopStore.pending_approvals_count())
+
+    default_cm = str(data["co_makers"][0]["id"]) if len(data["co_makers"]) > 0 else "0"
+    product_code = state("regular")
+    principal_str = state("20000")
+    term_str = state("12")
+    co_maker_id = state(default_cm)
+    purpose = state("")
+    notice = state("")
+    err_msg = state("")
+
+    member = data["member"]
+    loans = data["loans"]
+    products = data["products"]
+    co_makers = data["co_makers"]
+    est_monthly = estimate_monthly(product_code, principal_str, term_str)
+
+    Page.title("Loans & Co-Maker Applications — BayaniCoop")
+
+    def submit_loan(e):
+        e.preventDefault()
+        err_msg = ""
+        notice = ""
+        try:
+            data = coop_apply_loan(
+                product_code,
+                float(principal_str or 0),
+                int(term_str or 12),
+                int(co_maker_id or 0),
+                purpose,
+            )
+            pending = data["pending_approvals"]
+            purpose = ""
+            notice = "Loan application submitted to the Officer Approvals Queue."
+        except Exception as ex:
+            err_msg = ex.message
+
+    def pay_installment(loan_id):
+        err_msg = ""
+        notice = ""
+        try:
+            data = coop_make_loan_payment(loan_id)
+            active_member = data["member"]
+            notice = "Monthly loan installment posted from Regular Savings."
+        except Exception as ex:
+            err_msg = ex.message
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <span class="eyebrow">Credit Facility</span>
+                    <h1>Loans &amp; Co-Maker Applications</h1>
+                    <p class="muted">
+                        Active credit facilities and new loan calculator for <strong>{member["name"]}</strong> · Available Savings: <strong>{fmt_loan_php(member["savings_balance"])}</strong>
+                    </p>
+                </div>
+                <a href="/approvals" class="btn btn-secondary">Approvals Queue ({pending})</a>
+            </header>
+
+            {(<div class="alert alert-ok">{notice}</div> if notice != "" else None)}
+            {(<div class="alert alert-danger">{err_msg}</div> if err_msg != "" else None)}
+
+            <div class="two-col">
+                <section class="card">
+                    <div class="card-head">
+                        <div>
+                            <h2>Your Loans ({len(loans)})</h2>
+                            <p class="muted small">Active amortizations, pending reviews, and settled balances</p>
+                        </div>
+                    </div>
+
+                    {(
+                        <p class="muted">You do not have any loans yet. Submit an application on the right.</p>
+                        if len(loans) == 0
+                        else
+                        <div class="loan-cards">
+                            {[
+                                <article key={ln["id"]} class="loan-item">
+                                    <div class="row-between">
+                                        <div>
+                                            <span class="mono small muted">{ln["loan_number"]}</span>
+                                            <h3>{ln["product_name"]}</h3>
+                                        </div>
+                                        <span class={f"badge badge-{ln['status']}"}>{ln["status"].upper()}</span>
+                                    </div>
+
+                                    <p class="small muted">{ln["purpose"]}</p>
+
+                                    <div class="loan-metrics">
+                                        <div>
+                                            <span class="small muted">Principal</span>
+                                            <strong>{fmt_loan_php(ln["principal"])}</strong>
+                                        </div>
+                                        <div>
+                                            <span class="small muted">Monthly</span>
+                                            <strong>{fmt_loan_php(ln["monthly_payment"])}</strong>
+                                        </div>
+                                        <div>
+                                            <span class="small muted">Remaining</span>
+                                            <strong>{fmt_loan_php(ln["remaining_balance"])}</strong>
+                                        </div>
+                                    </div>
+
+                                    <div class="row-between small muted">
+                                        <span>Co-Maker: <strong>{ln["co_maker_name"]}</strong> · {ln["term_months"]} mos</span>
+                                        {(
+                                            <button type="button" class="btn btn-primary btn-sm" onClick={lambda: pay_installment(ln["id"])}>
+                                                Pay Installment
+                                            </button>
+                                            if ln["status"] == "active"
+                                            else (
+                                                <span>Reviewed by {ln["reviewed_by"]}</span>
+                                                if ln["reviewed_by"]
+                                                else <span>Pending officer approval</span>
+                                            )
+                                        )}
+                                    </div>
+                                </article>
+                                for ln in loans
+                            ]}
+                        </div>
+                    )}
+                </section>
+
+                <section class="card">
+                    <div class="card-head">
+                        <div>
+                            <h2>Apply for a Cooperative Loan</h2>
+                            <p class="muted small">Select a loan product and co-maker guarantee.</p>
+                        </div>
+                    </div>
+
+                    <form class="stack" onSubmit={submit_loan}>
+                        <label class="field">
+                            <span>Loan Product</span>
+                            <select value={product_code} onChange={lambda e: (product_code := e.target.value)}>
+                                {[
+                                    <option key={p["code"]} value={p["code"]}>{p["name"]} ({p["rate_label"]})</option>
+                                    for p in products
+                                ]}
+                            </select>
+                        </label>
+
+                        <div class="form-row-2">
+                            <label class="field">
+                                <span>Principal Amount (PHP)</span>
+                                <input
+                                    type="number"
+                                    min="2000"
+                                    max="150000"
+                                    step="1000"
+                                    value={principal_str}
+                                    onInput={lambda e: (principal_str := e.target.value)}
+                                    required
+                                />
+                            </label>
+
+                            <label class="field">
+                                <span>Repayment Term</span>
+                                <select value={term_str} onChange={lambda e: (term_str := e.target.value)}>
+                                    <option value="6">6 Months</option>
+                                    <option value="12">12 Months</option>
+                                    <option value="18">18 Months</option>
+                                    <option value="24">24 Months</option>
+                                </select>
+                            </label>
+                        </div>
+
+                        <label class="field">
+                            <span>Co-Maker Guarantee</span>
+                            <select value={co_maker_id} onChange={lambda e: (co_maker_id := e.target.value)}>
+                                {[
+                                    <option key={cm["id"]} value={str(cm["id"])}>
+                                        {cm["name"]} ({cm["role_label"]} · CBU {fmt_loan_php(cm["share_capital"])})
+                                    </option>
+                                    for cm in co_makers
+                                ]}
+                            </select>
+                        </label>
+
+                        <label class="field">
+                            <span>Loan Purpose</span>
+                            <input
+                                type="text"
+                                value={purpose}
+                                onInput={lambda e: (purpose := e.target.value)}
+                                placeholder="e.g. Equipment upgrade, tuition, medical reserve..."
+                                required
+                            />
+                        </label>
+
+                        <div class="quote-box">
+                            <span>Estimated Monthly Payment</span>
+                            <strong>{fmt_loan_php(est_monthly)} / mo</strong>
+                        </div>
+
+                        <button type="submit" class="btn btn-primary btn-block">Submit Loan Application</button>
+                    </form>
+                </section>
+            </div>
+        </div>
+    )

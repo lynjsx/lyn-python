@@ -1,0 +1,65 @@
+def About():
+    Page.title("About Kumo Tea & Craft — Static Zero-JS Page")
+    Page.meta("description", "Our sourcing philosophy and zero-JS static SSR page in Lyn Python.")
+
+    return (
+        <div class="site-container page-stack">
+            <section class="editorial-card">
+                <span class="eyebrow">Zero-JS Static Page</span>
+                <h1>Crafted in Kyoto, Rendered on the Server</h1>
+                <p class="hero-lead">
+                    Kumo Tea &amp; Craft partners directly with family-run tea gardens in Uji, Wazuka, and Chiayi
+                    alongside independent ceramicists in Bizen, Tokoname, and Morioka.
+                </p>
+
+                <div class="about-grid">
+                    <div class="about-pillar">
+                        <span class="pillar-icon" aria-hidden="true">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                                <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                            </svg>
+                        </span>
+                        <h3>Single-Harvest Provenance</h3>
+                        <p class="muted">
+                            Every lot is traced to a single spring harvest and sealed within 48 hours of finishing to
+                            preserve delicate aroma and sweetness.
+                        </p>
+                    </div>
+
+                    <div class="about-pillar">
+                        <span class="pillar-icon" aria-hidden="true">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" />
+                                <path d="m9 12 2 2 4-4" />
+                            </svg>
+                        </span>
+                        <h3>Small-Kiln Teaware</h3>
+                        <p class="muted">
+                            Wood-fired stoneware and mineral-rich red clay pots are thrown in batches under fifty
+                            vessels per firing.
+                        </p>
+                    </div>
+
+                    <div class="about-pillar">
+                        <span class="pillar-icon" aria-hidden="true">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="16 18 22 12 16 6" />
+                                <polyline points="8 6 2 12 8 18" />
+                            </svg>
+                        </span>
+                        <h3>Zero-JS Component Output</h3>
+                        <p class="muted">
+                            This <code>About</code> component declares no reactive state or event handlers, so Lyn
+                            Python compiles it to pure HTML with <strong>0 bytes</strong> of page component JavaScript.
+                        </p>
+                    </div>
+                </div>
+
+                <div class="about-actions">
+                    <a href="/products" class="btn btn-primary">Explore the Catalog</a>
+                    <a href="/" class="btn btn-secondary">Return Home</a>
+                </div>
+            </section>
+        </div>
+    )

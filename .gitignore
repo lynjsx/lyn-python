@@ -4,6 +4,8 @@ __pycache__/
 *.egg-info/
 .lyn-cache/
 .pytest_cache/
+data/*.sqlite*
+examples/*/data/*.sqlite*
 /dist/
 /build/
 .venv/

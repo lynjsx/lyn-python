@@ -1,0 +1,412 @@
+from roster_store import RosterStore
+
+
+def roster_claim_shift(shift_id: int):
+    return RosterStore.claim_open_shift(int(shift_id))
+
+
+def roster_add_shift(
+    staff_id: int,
+    department_id: int,
+    day_index: int,
+    start_time: str,
+    end_time: str,
+    shift_type: str,
+    notes: str,
+):
+    return RosterStore.add_shift(
+        int(staff_id),
+        int(department_id),
+        int(day_index),
+        str(start_time),
+        str(end_time),
+        str(shift_type),
+        str(notes),
+    )
+
+
+def roster_unassign_shift(shift_id: int):
+    return RosterStore.unassign_shift(int(shift_id))
+
+
+def roster_delete_shift(shift_id: int):
+    return RosterStore.delete_shift(int(shift_id))
+
+
+def filter_roster_staff(staff_list: list, dept_filter: str, query: str) -> list:
+    needle = str(query).strip().lower()
+    return [
+        st
+        for st in staff_list
+        if (dept_filter == "ALL" or st["dept_code"] == dept_filter)
+        and (
+            needle == ""
+            or needle in st["name"].lower()
+            or needle in st["title"].lower()
+            or needle in st["dept_code"].lower()
+            or needle in st["skills"].lower()
+        )
+    ]
+
+
+def Index():
+    roster = state(RosterStore.schedule_snapshot())
+    active_user = context("roster_user", RosterStore.get_active_user())
+    pending_count = context("roster_pending", RosterStore.pending_count())
+
+    dept_filter = state("ALL")
+    search = state("")
+    show_add = state(False)
+    notice = state("")
+    err_msg = state("")
+
+    form_staff_id = state("0")
+    form_dept_id = state("1")
+    form_day = state("0")
+    form_start = state("07:00")
+    form_end = state("15:00")
+    form_type = state("day")
+    form_notes = state("")
+
+    days = roster["days"]
+    departments = roster["departments"]
+    summary = roster["summary"]
+    open_by_day = roster["open_by_day"]
+    visible_staff = filter_roster_staff(roster["staff"], dept_filter, search)
+    is_manager = active_user["role"] in ("manager", "lead")
+
+    Page.title(f"ShiftGrid Roster ({summary['open_shifts']} open shifts)")
+
+    def do_claim(shift_id):
+        err_msg = ""
+        try:
+            roster = roster_claim_shift(shift_id)
+            notice = f"Open shift assigned to {active_user['name']}."
+        except Exception as ex:
+            err_msg = ex.message
+
+    def do_unassign(shift_id):
+        err_msg = ""
+        try:
+            roster = roster_unassign_shift(shift_id)
+            notice = "Shift moved back to Open Shift pool."
+        except Exception as ex:
+            err_msg = ex.message
+
+    def do_delete(shift_id):
+        err_msg = ""
+        try:
+            roster = roster_delete_shift(shift_id)
+            notice = "Shift deleted from schedule."
+        except Exception as ex:
+            err_msg = ex.message
+
+    def submit_new_shift(e):
+        e.preventDefault()
+        err_msg = ""
+        try:
+            roster = roster_add_shift(
+                int(form_staff_id or 0),
+                int(form_dept_id or 1),
+                int(form_day or 0),
+                form_start,
+                form_end,
+                form_type,
+                form_notes,
+            )
+            form_notes = ""
+            show_add = False
+            notice = "New shift saved to SQLite roster."
+        except Exception as ex:
+            err_msg = ex.message
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <h1>Weekly Hospital Shift Schedule</h1>
+                    <p class="muted">
+                        ER, ICU, Pediatrics, and Surgery coverage (Mon-Sun) · Active as <strong>{active_user["name"]}</strong> ({active_user["role"].upper()})
+                    </p>
+                </div>
+                <div class="head-actions">
+                    <a href="/requests" class="btn btn-ghost">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="m16 3 4 4-4 4" />
+                            <path d="M20 7H4" />
+                            <path d="m8 21-4-4 4-4" />
+                            <path d="M4 17h16" />
+                        </svg>
+                        <span>Approvals ({pending_count})</span>
+                    </a>
+                    <button type="button" class="btn btn-primary" onClick={lambda: (show_add := not show_add)}>
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M5 12h14" />
+                            <path d="M12 5v14" />
+                        </svg>
+                        <span>{"Close Shift Form" if show_add else "Add Shift"}</span>
+                    </button>
+                </div>
+            </header>
+
+            <section class="kpi-strip">
+                <div class="kpi-card">
+                    <div class="kpi-label">Assigned Shifts</div>
+                    <div class="kpi-val">{summary["assigned_shifts"]}</div>
+                    <div class="kpi-sub">Published across 4 departments</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Open Shifts</div>
+                    <div class={"kpi-val text-warn" if summary["open_shifts"] > 0 else "kpi-val"}>{summary["open_shifts"]}</div>
+                    <div class="kpi-sub">Available for immediate claim</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Total Weekly Hours</div>
+                    <div class="kpi-val">{summary["total_hours"]}h</div>
+                    <div class="kpi-sub">Mon-Sun clinical staffing</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Overtime (&gt;40h)</div>
+                    <div class={"kpi-val text-danger" if summary["overtime_staff"] > 0 else "kpi-val text-ok"}>{summary["overtime_staff"]}</div>
+                    <div class="kpi-sub">{"Clinician(s) above 40h threshold" if summary["overtime_staff"] > 0 else "All staff within 40h limit"}</div>
+                </div>
+            </section>
+
+            {(
+                <section class="panel">
+                    <div class="panel-head">
+                        <h2>Schedule New Shift</h2>
+                        <span class="muted small">Assign directly to a clinician or leave unassigned to publish as an Open Shift.</span>
+                    </div>
+                    <form class="shift-form" onSubmit={submit_new_shift}>
+                        <div class="form-grid">
+                            <label class="field">
+                                <span>Clinician</span>
+                                <select value={form_staff_id} onChange={lambda e: (form_staff_id := e.target.value)}>
+                                    <option value="0">-- Open / Unassigned Shift --</option>
+                                    {[
+                                        <option key={st["id"]} value={str(st["id"])}>{st["name"]} ({st["dept_code"]} · {st["week_hours"]}h)</option>
+                                        for st in roster["staff"]
+                                    ]}
+                                </select>
+                            </label>
+
+                            <label class="field">
+                                <span>Department</span>
+                                <select value={form_dept_id} onChange={lambda e: (form_dept_id := e.target.value)}>
+                                    {[
+                                        <option key={d["id"]} value={str(d["id"])}>{d["code"]} - {d["name"]}</option>
+                                        for d in departments
+                                    ]}
+                                </select>
+                            </label>
+
+                            <label class="field">
+                                <span>Day of Week</span>
+                                <select value={form_day} onChange={lambda e: (form_day := e.target.value)}>
+                                    {[
+                                        <option key={d["index"]} value={str(d["index"])}>{d["label"]}</option>
+                                        for d in days
+                                    ]}
+                                </select>
+                            </label>
+
+                            <label class="field">
+                                <span>Shift Type</span>
+                                <select value={form_type} onChange={lambda e: (form_type := e.target.value)}>
+                                    <option value="day">Day</option>
+                                    <option value="evening">Evening</option>
+                                    <option value="night">Night</option>
+                                </select>
+                            </label>
+
+                            <label class="field">
+                                <span>Start Time</span>
+                                <input type="time" value={form_start} onInput={lambda e: (form_start := e.target.value)} required />
+                            </label>
+
+                            <label class="field">
+                                <span>End Time</span>
+                                <input type="time" value={form_end} onInput={lambda e: (form_end := e.target.value)} required />
+                            </label>
+
+                            <label class="field field-wide">
+                                <span>Unit / Notes</span>
+                                <input
+                                    type="text"
+                                    value={form_notes}
+                                    onInput={lambda e: (form_notes := e.target.value)}
+                                    placeholder="e.g. Trauma Bay 2, Night Float, OR Suite 1"
+                                />
+                            </label>
+                        </div>
+
+                        <div class="form-foot">
+                            <button type="button" class="btn btn-ghost" onClick={lambda: (show_add := False)}>Cancel</button>
+                            <button type="submit" class="btn btn-primary">Save Shift</button>
+                        </div>
+                    </form>
+                </section>
+                if show_add
+                else None
+            )}
+
+            {(<div class="alert alert-ok">{notice}</div> if notice != "" else None)}
+            {(<div class="alert alert-danger">{err_msg}</div> if err_msg != "" else None)}
+
+            <section class="toolbar">
+                <div class="dept-pills" role="group" aria-label="Department filter">
+                    <button type="button" class={"chip active" if dept_filter == "ALL" else "chip"} onClick={lambda: (dept_filter := "ALL")}>
+                        All Depts
+                    </button>
+                    {[
+                        <button
+                            key={d["code"]}
+                            type="button"
+                            class={"chip active" if dept_filter == d["code"] else "chip"}
+                            onClick={lambda: (dept_filter := d["code"])}
+                        >
+                            <span class="dot" style={f"background: {d['color']}"}></span>
+                            <span>{d["code"]} · {d["name"]}</span>
+                        </button>
+                        for d in departments
+                    ]}
+                </div>
+
+                <div class="search-wrap">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="11" cy="11" r="8" />
+                        <path d="m21 21-4.3-4.3" />
+                    </svg>
+                    <input
+                        type="search"
+                        value={search}
+                        onInput={lambda e: (search := e.target.value)}
+                        placeholder="Search clinician, title, or skill..."
+                        aria-label="Search staff"
+                    />
+                </div>
+            </section>
+
+            <div class="roster-wrap">
+                <table class="roster-table">
+                    <thead>
+                        <tr>
+                            <th class="col-emp">Clinician ({len(visible_staff)})</th>
+                            {[
+                                <th key={d["index"]} class={"col-day weekend" if d["index"] >= 5 else "col-day"}>
+                                    <span class="day-short">{d["short"]}</span>
+                                    <span class="day-full">{d["label"]}</span>
+                                </th>
+                                for d in days
+                            ]}
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr class="open-row">
+                            <td class="emp-cell">
+                                <div class="emp-top">
+                                    <span class="pill pill-warn">OPEN POOL</span>
+                                    <strong>Unassigned Shifts</strong>
+                                </div>
+                                <div class="small muted">Claim directly as {active_user["name"]}</div>
+                            </td>
+                            {[
+                                <td key={d["index"]} class={"shift-cell weekend" if d["index"] >= 5 else "shift-cell"}>
+                                    {[
+                                        <div
+                                            key={sh["id"]}
+                                            class="shift-card shift-open"
+                                            style={f"border-left-color: {sh['dept_color']}"}
+                                        >
+                                            <div class="shift-top">
+                                                <span class="shift-time">{sh["start_time"]}-{sh["end_time"]}</span>
+                                                <span class="shift-dept">{sh["dept_code"]}</span>
+                                            </div>
+                                            <div class="shift-meta">{sh["hours"]}h · {sh["notes"] if sh["notes"] != "" else "Open Shift"}</div>
+                                            <div class="shift-actions">
+                                                <button type="button" class="mini-btn mini-claim" onClick={lambda: do_claim(sh["id"])}>
+                                                    Claim Shift
+                                                </button>
+                                                <button type="button" class="mini-btn mini-del" aria-label="Delete open shift" onClick={lambda: do_delete(sh["id"])}>
+                                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                                                        <path d="M3 6h18" />
+                                                        <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+                                                    </svg>
+                                                </button>
+                                            </div>
+                                        </div>
+                                        for sh in open_by_day.get(str(d["index"]), [])
+                                        if dept_filter == "ALL" or sh["dept_code"] == dept_filter
+                                    ]}
+                                </td>
+                                for d in days
+                            ]}
+                        </tr>
+
+                        {[
+                            <tr key={st["id"]}>
+                                <td class="emp-cell">
+                                    <div class="emp-top">
+                                        <span class="dot" style={f"background: {st['dept_color']}"}></span>
+                                        <strong>{st["name"]}</strong>
+                                    </div>
+                                    <div class="small muted">{st["dept_code"]} · {st["title"]}</div>
+                                    <div class="util-row">
+                                        <div class="util-bar">
+                                            <div
+                                                class={"util-fill over" if st["is_overtime"] else "util-fill"}
+                                                style={f"width: {min(100, st['util_pct'])}%"}
+                                            ></div>
+                                        </div>
+                                        <span class="small muted">{st["week_hours"]}h</span>
+                                    </div>
+                                    {(
+                                        <span class="pill pill-danger">OT +{st["overtime_hours"]}h (&gt;40h)</span>
+                                        if st["is_overtime"]
+                                        else None
+                                    )}
+                                </td>
+
+                                {[
+                                    <td key={d["index"]} class={"shift-cell weekend" if d["index"] >= 5 else "shift-cell"}>
+                                        {[
+                                            <div
+                                                key={sh["id"]}
+                                                class={f"shift-card shift-{sh['shift_type']}"}
+                                                style={f"border-left-color: {sh['dept_color']}"}
+                                            >
+                                                <div class="shift-top">
+                                                    <span class="shift-time">{sh["start_time"]}-{sh["end_time"]}</span>
+                                                    <span class="shift-dept">{sh["dept_code"]}</span>
+                                                </div>
+                                                <div class="shift-meta">{sh["hours"]}h · {sh["notes"] if sh["notes"] != "" else sh["shift_type"]}</div>
+                                                <div class="shift-actions">
+                                                    <button type="button" class="mini-btn" onClick={lambda: do_unassign(sh["id"])}>
+                                                        Unassign
+                                                    </button>
+                                                    {(
+                                                        <button type="button" class="mini-btn mini-del" aria-label="Delete shift" onClick={lambda: do_delete(sh["id"])}>
+                                                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                                                                <path d="M3 6h18" />
+                                                                <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+                                                            </svg>
+                                                        </button>
+                                                        if is_manager
+                                                        else None
+                                                    )}
+                                                </div>
+                                            </div>
+                                            for sh in st["shifts_by_day"].get(str(d["index"]), [])
+                                        ]}
+                                    </td>
+                                    for d in days
+                                ]}
+                            </tr>
+                            for st in visible_staff
+                        ]}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    )
