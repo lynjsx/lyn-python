@@ -203,6 +203,46 @@ console.log(JSON.stringify(out));
         self.assertEqual(data["sortedDesc"], [3, 2, 1])
         self.assertEqual(data["afterClickQty"], 4)
 
+    def test_list_comp_loop_var_does_not_shadow_handler_params(self) -> None:
+        src = """
+def Demo():
+    items = state([{"id": 10, "name": "Sencha"}, {"id": 20, "name": "Matcha"}])
+    picked = state(0)
+    def pick(item_id):
+        picked = item_id
+    return (
+        <div>
+            {[
+                <button key={p["id"]} onClick={lambda: pick(p["id"])}>{p["name"]}</button>
+                for p in items
+            ]}
+            <span>{picked}</span>
+        </div>
+    )
+"""
+        cf = FileCompiler.compile_source(src, file="shadow_demo.lynpy")
+        self.assertIn("const __lv_p of", cf.js_code)
+        self.assertIn("__pe.py.getitem(__lv_p", cf.js_code)
+        script = f"""
+const __pe = {{
+  py: {{
+    list: (x) => Array.isArray(x) ? x : Array.from(x || []),
+    getitem: (o, k) => o[k],
+  }},
+  h: (tag, props, ...children) => ({{ tag, props, children }}),
+}};
+let reg = null;
+const __lyn = {{ register: (name, def) => {{ reg = def; }} }};
+{cf.js_code}
+const s = {{ items: [{{id: 10, name: "Sencha"}}, {{id: 20, name: "Matcha"}}], picked: 0 }};
+const p = {{}};
+const nodes = reg.blocks["0"](s, p);
+nodes[1].props.onClick(s, p, {{}});
+console.log(JSON.stringify({{ picked: s.picked }}));
+"""
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(res.stdout)["picked"], 20)
+
 
 if __name__ == "__main__":
     unittest.main()

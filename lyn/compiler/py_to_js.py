@@ -165,6 +165,7 @@ class PyToJs:
         self._browser_fns = set(browser_fns or ())
         self._component_names = set(component_names or ())
         self.locals: set[str] = set(locals_set or ())
+        self._local_aliases: dict[str, str] = {}
         self._dom_vars: set[str] = set(dom_vars or ())
         self.used_py: set[str] = set()
         self.used_modules: set[str] = set()
@@ -520,6 +521,8 @@ class PyToJs:
         return name
 
     def _emit_var_read(self, name: str) -> str:
+        if name in self._local_aliases:
+            return self._local_aliases[name]
         if name in self.locals:
             return name
         if name in self._state_vars:
@@ -732,12 +735,25 @@ class PyToJs:
         self.locals = saved
         return f"{'async ' if was_async else ''}({', '.join(params)}) => ({body})"
 
+    _RESERVED_LOOP_NAMES = frozenset({"s", "p", "e", "__r"})
+
+    def _bind_comprehension_vars(self, generators: list[ast.comprehension]) -> None:
+        for gen in generators:
+            for n in ast.walk(gen.target):
+                if isinstance(n, ast.Name):
+                    self.locals.add(n.id)
+                    if n.id in self._RESERVED_LOOP_NAMES:
+                        self._local_aliases[n.id] = f"__lv_{n.id}"
+
     def _emit_list_comp(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp) -> str:
         saved = set(self.locals)
+        saved_aliases = dict(self._local_aliases)
         self._use_py("list")
+        outer_iters = self._eval_comp_iters_and_bind(node.generators)
         inner = f"__r.push({self.emit_expr(node.elt)});"
-        code = self._wrap_comprehensions(node.generators, inner)
+        code = self._wrap_comprehensions(node.generators, inner, outer_iters)
         self.locals = saved
+        self._local_aliases = saved_aliases
         if isinstance(node, ast.SetComp):
             self._use_py("set")
             return f"__pe.py.set((() => {{ const __r = []; {code} return __r; }})())"
@@ -745,35 +761,52 @@ class PyToJs:
 
     def _emit_dict_comp(self, node: ast.DictComp) -> str:
         saved = set(self.locals)
+        saved_aliases = dict(self._local_aliases)
         self._use_py("list")
+        outer_iters = self._eval_comp_iters_and_bind(node.generators)
         k_js = self.emit_expr(node.key)
         v_js = self.emit_expr(node.value)
         inner = f"__r[{k_js}] = {v_js};"
-        code = self._wrap_comprehensions(node.generators, inner)
+        code = self._wrap_comprehensions(node.generators, inner, outer_iters)
         self.locals = saved
+        self._local_aliases = saved_aliases
         return f"(() => {{ const __r = {{}}; {code} return __r; }})()"
 
-    def _wrap_comprehensions(self, generators: list[ast.comprehension], inner_body: str) -> str:
-        # First bind comprehension loop variables in lexical scope so inner expressions see them as locals
+    def _eval_comp_iters_and_bind(self, generators: list[ast.comprehension]) -> list[tuple[str, str, list[str]]]:
+        """Evaluate each generator's iterable before binding its target, matching Python scope rules."""
+        compiled: list[tuple[str, str, list[str]]] = []
         for gen in generators:
-            for n in ast.walk(gen.target):
-                if isinstance(n, ast.Name):
-                    self.locals.add(n.id)
-
-        # Build from innermost generator outward
-        body = inner_body
-        for gen in reversed(generators):
-            for cond in reversed(gen.ifs):
+            it_js = self.emit_expr(gen.iter)
+            tgt_js = self._emit_loop_target(gen.target)
+            ifs_js: list[str] = []
+            for cond in gen.ifs:
                 self._use_py("bool")
-                body = f"if (__pe.py.bool({self.emit_expr(cond)})) {{ {body} }}"
-            tgt = self._emit_loop_target(gen.target)
-            it = self.emit_expr(gen.iter)
+                ifs_js.append(self.emit_expr(cond))
+            compiled.append((tgt_js, it_js, ifs_js))
+        return compiled
+
+    def _wrap_comprehensions(
+        self,
+        generators: list[ast.comprehension],
+        inner_body: str,
+        compiled: list[tuple[str, str, list[str]]] | None = None,
+    ) -> str:
+        if compiled is None:
+            compiled = self._eval_comp_iters_and_bind(generators)
+        body = inner_body
+        for tgt, it, ifs_js in reversed(compiled):
+            for cond_js in reversed(ifs_js):
+                body = f"if (__pe.py.bool({cond_js})) {{ {body} }}"
             body = f"for (const {tgt} of __pe.py.list({it})) {{ {body} }}"
         return body
 
     def _emit_loop_target(self, target: ast.AST) -> str:
         if isinstance(target, ast.Name):
             self.locals.add(target.id)
+            if target.id in self._RESERVED_LOOP_NAMES:
+                alias = f"__lv_{target.id}"
+                self._local_aliases[target.id] = alias
+                return alias
             return target.id
         if isinstance(target, (ast.Tuple, ast.List)):
             parts = [self._emit_loop_target(el) for el in target.elts]
@@ -795,10 +828,12 @@ class PyToJs:
     def _emit_for_stmt(self, node: ast.For) -> str:
         self._use_py("list")
         saved = set(self.locals)
+        saved_aliases = dict(self._local_aliases)
         tgt = self._emit_loop_target(node.target)
         it = self.emit_expr(node.iter)
         body = self.emit_statements(node.body)
         self.locals = saved
+        self._local_aliases = saved_aliases
         return f"for (const {tgt} of __pe.py.list({it})) {{ {body} }}"
 
     def _emit_try_stmt(self, node: ast.Try, as_return: bool = False) -> str:
