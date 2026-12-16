@@ -3,7 +3,7 @@
  * __lyn.serverValue(), for the server functions markup calls. A page
  * brings it with its components when one of them calls one (see Lyn\Runtime\BrowserRuntime).
  */
-__lyn.extend('server', ({ lyn, rpcUrl, report }) => {
+__lyn.extend('server', ({ lyn, php, rpcUrl, report }) => {
   function serverError(message, status, fn, cause, data) {
     const err = new Error(message);
     err.name = 'LynServerError';
@@ -47,7 +47,7 @@ __lyn.extend('server', ({ lyn, rpcUrl, report }) => {
           'Accept': 'application/json',
           'X-Lyn-Rpc': '1'
         }, csrfHeaders()),
-        body: JSON.stringify(body)
+        body: php.json(body) // maps' keys in their PHP order
       });
     } catch (err) {
       throw serverError('Could not reach the server to call ' + name + '()', 0, name, err);
@@ -55,7 +55,7 @@ __lyn.extend('server', ({ lyn, rpcUrl, report }) => {
     let data = null;
     try {
       const text = await res.text();
-      data = text ? JSON.parse(text) : null;
+      data = text ? php.parseJson(text) : null;
     } catch (_) {
       data = null;
     }

@@ -80,6 +80,7 @@ BROWSER_SAFE_BUILTINS: frozenset[str] = frozenset(
         "max",
         "min",
         "range",
+        "repr",
         "reversed",
         "round",
         "set",

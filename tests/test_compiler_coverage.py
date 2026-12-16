@@ -52,7 +52,7 @@ class PyToJsCoverageTest(unittest.TestCase):
             ("a % b", "__pe.py.mod(a, b)"),
             ("a ** b", "((a) ** (b))"),
             ("a & b", "((a) & (b))"),
-            ("a | b", "((a) | (b))"),
+            ("a | b", "__pe.py.bitor(a, b)"),  # dict | dict merges, in order
             ("a ^ b", "((a) ^ (b))"),
             ("a << b", "((a) << (b))"),
             ("a >> b", "((a) >> (b))"),
@@ -78,7 +78,7 @@ class PyToJsCoverageTest(unittest.TestCase):
         self.assertIn("__pe.py.set(", js)
         self.assertIn("set", pt.used_py)
         js, _ = self._eval("{k: v for k, v in pairs}", locals_set={"pairs"})
-        self.assertIn("__r[k] = v;", js)
+        self.assertIn("__pe.py.setitem(__r, k, v);", js)  # keys in the order they come
 
         # Empty f-strings
         self.assertEqual(t.emit_expr(ast.JoinedStr(values=[])), '""')

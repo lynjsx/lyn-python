@@ -18,6 +18,35 @@ from typing import Any
 from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode, TextNode
 
 EVENT_ATTR_RE = re.compile(r"^on[A-Z]")
+# A key a JS object files among its integer keys, ahead of the others, in ascending order
+_JS_INDEX_KEY_RE = re.compile(r"^(0|[1-9][0-9]*)$")
+
+
+def _is_js_index_key(k: str) -> bool:
+    return bool(_JS_INDEX_KEY_RE.match(k)) and int(k) < 4294967295
+
+
+def _literal_dict_keys(node: ast.Dict) -> list[str] | None:
+    """The keys of a dict display, as the strings they are in the browser, when a JS object literal keeps them in
+    their Python order: every key a str or int constant, none twice, and any integer-like ones first, ascending.
+    None otherwise (computed keys, **spread, True/1.5 keys, or keys JS would reorder)."""
+    keys: list[str] = []
+    last_index = -1
+    seen_other = False
+    for k in node.keys:
+        if not isinstance(k, ast.Constant) or isinstance(k.value, bool) or not isinstance(k.value, (str, int)):
+            return None
+        key = str(k.value)
+        if key in keys:
+            return None
+        if _is_js_index_key(key):
+            if seen_other or int(key) <= last_index:
+                return None
+            last_index = int(key)
+        else:
+            seen_other = True
+        keys.append(key)
+    return keys
 
 METHOD_MAP: dict[str, str] = {
     "upper": "upper",
@@ -47,6 +76,7 @@ METHOD_MAP: dict[str, str] = {
     "values": "values",
     "items": "items",
     "update": "update",
+    "setdefault": "setdefault",
     "pop": "pop",
     "append": "append",
     "extend": "extend",
@@ -82,6 +112,7 @@ BUILTIN_MAP: dict[str, str] = {
     "map": "map",
     "filter": "filter",
     "format": "fmt",
+    "repr": "repr",
     "z_index": "z_index",
     "z_index_next": "z_index_next",
     "z_index_release": "z_index_release",
@@ -215,15 +246,7 @@ class PyToJs:
             return f"[{', '.join(items)}]"
 
         if isinstance(node, ast.Dict):
-            pairs: list[str] = []
-            for k, v in zip(node.keys, node.values):
-                if k is None:
-                    pairs.append(f"...{self.emit_expr(v)}")
-                elif isinstance(k, ast.Constant) and isinstance(k.value, str):
-                    pairs.append(f"{json.dumps(k.value)}: {self.emit_expr(v)}")
-                else:
-                    pairs.append(f"[{self.emit_expr(k)}]: {self.emit_expr(v)}")
-            return f"({{ {', '.join(pairs)} }})"
+            return self._emit_dict(node)
 
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             return self._emit_list_comp(node)
@@ -317,6 +340,14 @@ class PyToJs:
 
         if isinstance(node, ast.AugAssign):
             return self._emit_aug_assign(node)
+
+        if isinstance(node, ast.Delete):
+            parts = []
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Subscript) and not isinstance(tgt.slice, ast.Slice):
+                    self._use_py("delitem")
+                    parts.append(f"__pe.py.delitem({self.emit_expr(tgt.value)}, {self.emit_expr(tgt.slice)});")
+            return " ".join(parts)
 
         if isinstance(node, ast.If):
             return self._emit_if_stmt(node, as_return=as_return)
@@ -558,6 +589,12 @@ class PyToJs:
             return f"(...__a) => s.__call({self._call_runners[name]}, ...__a)"
         if name in BROWSER_GLOBALS:
             return name
+        # A builtin or a file function passed as a value (sorted(xs, key=len), map(str, xs))
+        if name in BUILTIN_MAP:
+            self._use_py(BUILTIN_MAP[name])
+            return f"__pe.py.{BUILTIN_MAP[name]}"
+        if name in self._browser_fns:
+            return f"__pe.fn.{name}"
         return name
 
     def _emit_named_expr(self, node: ast.NamedExpr) -> str:
@@ -624,6 +661,9 @@ class PyToJs:
             return f"{ref} = __pe.py.mod({ref}, {val_js});"
         if isinstance(node.op, ast.Pow):
             return f"{ref} = ({ref}) ** ({val_js});"
+        if isinstance(node.op, ast.BitOr):
+            self._use_py("bitor")
+            return f"{ref} = __pe.py.bitor({ref}, {val_js});"
         return f"{ref} = ({ref}) + ({val_js});"
 
     def _emit_fstring(self, node: ast.JoinedStr) -> str:
@@ -684,7 +724,8 @@ class PyToJs:
         if isinstance(node.op, ast.BitAnd):
             return f"(({l}) & ({r}))"
         if isinstance(node.op, ast.BitOr):
-            return f"(({l}) | ({r}))"
+            self._use_py("bitor")  # dict | dict merges
+            return f"__pe.py.bitor({l}, {r})"
         if isinstance(node.op, ast.BitXor):
             return f"(({l}) ^ ({r}))"
         if isinstance(node.op, ast.LShift):
@@ -791,6 +832,23 @@ class PyToJs:
             return f"__pe.py.set((() => {{ const __r = []; {code} return __r; }})())"
         return f"(() => {{ const __r = []; {code} return __r; }})()"
 
+    def _emit_dict(self, node: ast.Dict) -> str:
+        """A dict display. A JS object literal lists integer-like keys first ({"b": 1, 10: 2} would loop as 10, b),
+        so one whose keys aren't all known and already in JS's order is built in order by __pe.py.dict_lit()."""
+        keys = _literal_dict_keys(node)
+        if keys is not None:
+            pairs = [f"{json.dumps(k)}: {self.emit_expr(v)}" for k, v in zip(keys, node.values)]
+            return f"({{ {', '.join(pairs)} }})"
+        self._use_py("dict_lit")
+        parts: list[str] = []
+        for k, v in zip(node.keys, node.values):
+            if k is None:
+                self._use_py("items")
+                parts.append(f"...__pe.py.items({self.emit_expr(v)})")
+            else:
+                parts.append(f"[{self.emit_expr(k)}, {self.emit_expr(v)}]")
+        return f"__pe.py.dict_lit([{', '.join(parts)}])"
+
     def _emit_dict_comp(self, node: ast.DictComp) -> str:
         saved = set(self.locals)
         saved_aliases = dict(self._local_aliases)
@@ -798,7 +856,8 @@ class PyToJs:
         outer_iters = self._eval_comp_iters_and_bind(node.generators)
         k_js = self.emit_expr(node.key)
         v_js = self.emit_expr(node.value)
-        inner = f"__r[{k_js}] = {v_js};"
+        self._use_py("setitem")
+        inner = f"__pe.py.setitem(__r, {k_js}, {v_js});"
         code = self._wrap_comprehensions(node.generators, inner, outer_iters)
         self.locals = saved
         self._local_aliases = saved_aliases

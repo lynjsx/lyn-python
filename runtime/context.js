@@ -3,7 +3,7 @@
  * names it. It lives as long as the document, so it survives navigating in place. A page brings it with its
  * components when one of them uses context() (see Lyn\Runtime\BrowserRuntime).
  */
-__lyn.extend('context', ({ lyn, reactive }) => {
+__lyn.extend('context', ({ lyn, php, reactive }) => {
   const contexts = {
     values: Object.create(null),
     proxies: Object.create(null), // name => { raw, proxy }
@@ -39,7 +39,7 @@ __lyn.extend('context', ({ lyn, reactive }) => {
       const name = names[varName];
       if (!(name in contexts.values)) {
         contexts.values[name] = target[varName];
-      } else if (JSON.stringify(contexts.values[name]) !== JSON.stringify(target[varName])) {
+      } else if (php.json(contexts.values[name]) !== php.json(target[varName])) {
         schedule(); // the server rendered its value; show the page's (changed since it loaded)
       }
       delete target[varName];

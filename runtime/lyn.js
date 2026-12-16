@@ -143,7 +143,7 @@
   /** class={['a', 'b' => $on]} and any other attribute given an array: the values, and the keys whose value is truthy. */
   function tokenList(val) {
     if (Array.isArray(val)) return val.filter((v) => php.bool(v)).map(php.strval).join(' ');
-    return Object.entries(val).filter(([, v]) => php.bool(v)).map(([k, v]) => (/^\d+$/.test(k) ? php.strval(v) : k)).join(' ');
+    return ownKeys(raw(val)).map((k) => [k, raw(val)[k]]).filter(([, v]) => php.bool(v)).map(([k, v]) => (/^\d+$/.test(k) ? php.strval(v) : k)).join(' ');
   }
 
   // Renders as Lyn\Runtime\Html::attribute() does on the server: what one says about a value, the other does too
@@ -196,7 +196,7 @@
 
     if (attrName === 'style') {
       if (val && typeof val === 'object') {
-        el.setAttribute('style', Object.entries(val)
+        el.setAttribute('style', ownKeys(raw(val)).map((k) => [k, raw(val)[k]])
           .filter(([, v]) => v !== null && v !== undefined && v !== false)
           .map(([k, v]) => cssEscape(k) + ':' + cssEscape(php.strval(v))).join(';'));
       } else if (val === null || val === undefined || val === false) {
@@ -335,10 +335,171 @@
   // pollution: $a[$k1][$k2] = $v with $k1 '__proto__' from data), so keys are read and written as own keys only.
   const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
+  // Key order. A PHP array (and a Ruby hash, a Python dict...) keeps its keys in the order they were added, but a
+  // JS object lists its integer-like keys ('0', '10') first, in ascending order, then its other keys in the order
+  // they were added: ['b' => 1, 10 => 2, 2 => 3] would loop as 2, 10, b. A map given an integer key out of that
+  // order carries its real order in ORDER, a Map of its keys (as strings) kept by setKey() and delKey(), and
+  // ownKeys() lists them by it. ORDER is a non-enumerable symbol: JSON.stringify, Object.keys and spreads don't see
+  // it, which is why maps are read, copied and serialized here, with ownKeys(), copy() and toJson().
+  const ORDER = Symbol('lyn.order');
+  // The next key $a[] = ... takes, when unset() left it above what the keys say: PHP doesn't reuse a key it gave
+  // out ([1, 2, 3] without key 2, then $a[] = 4, has keys 0, 1, 3)
+  const NEXT = Symbol('lyn.next');
+  const INDEX_KEY = /^(0|[1-9]\d*)$/;
+  /** Whether JS files key k (a string) among an object's integer keys, ahead of the others. */
+  const isIndexKey = (k) => INDEX_KEY.test(k) && (k.length < 10 || Number(k) < 4294967295);
+  const hide = (obj, sym, value) => Object.defineProperty(obj, sym, { value, writable: true, configurable: true, enumerable: false });
+
+  /** An object's own keys (strings), in the order they were added. */
+  function ownKeys(obj) {
+    const order = obj[ORDER];
+    if (!order) return Object.keys(obj);
+    const out = [];
+    for (const k of order.keys()) if (hasOwn(obj, k)) out.push(k);
+    const all = Object.keys(obj);
+    if (all.length !== out.length) {
+      for (const k of all) if (!order.has(k)) out.push(k); // keys written past setKey() go last
+    }
+    return out;
+  }
+
+  /** Before obj gets the new key k: records where it goes, when JS would put it elsewhere. */
+  function track(obj, k) {
+    let order = obj[ORDER];
+    if (order) {
+      order.delete(k); // one deleted past delKey(): added again, it goes last
+      order.set(k, 1);
+      return;
+    }
+    if (!isIndexKey(k)) return; // a string key goes last in JS too
+    const keys = Object.keys(obj);
+    if (keys.length === 0 || (isIndexKey(keys[keys.length - 1]) && Number(keys[keys.length - 1]) < Number(k))) {
+      if (keys.length < 8) return; // still in JS's order; past a few keys, record the order from now on (it's cheaper than looking each time)
+    }
+    order = new Map();
+    for (const x of keys) order.set(x, 1);
+    order.set(k, 1);
+    hide(obj, ORDER, order);
+  }
+
   /** obj[key] = value for a PHP array: '__proto__' is a key like any other, as JSON.parse makes it. */
   function setKey(obj, key, value) {
+    if (typeof key !== 'symbol' && !Array.isArray(obj) && !hasOwn(obj, key)) track(obj, String(key));
     if (key === '__proto__') Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
     else obj[key] = value;
+  }
+
+  /** delete obj[key], for a PHP array: the key leaves its place in the order too. */
+  function delKey(obj, key) {
+    const order = obj[ORDER];
+    if (order) order.delete(String(key));
+    return delete obj[key];
+  }
+
+  /** A new object with [key, value] pairs, in their order (a key given twice keeps its first place). */
+  function orderedObject(pairs) {
+    const out = {};
+    for (const [k, v] of pairs) setKey(out, k, v);
+    return out;
+  }
+
+  /** The key $arr[] = ... gives: one past the largest integer key (0 with none), or more after an unset(). */
+  function nextIndex(arr) {
+    const r = raw(arr);
+    let next = Array.isArray(r) ? r.length : 0;
+    if (!Array.isArray(r)) {
+      let any = false;
+      for (const k of Object.keys(r)) {
+        if (/^(0|-?[1-9]\d*)$/.test(k)) {
+          const n = Number(k) + 1;
+          if (!any || n > next) next = n;
+          any = true;
+        }
+      }
+    }
+    return r[NEXT] !== undefined && r[NEXT] > next ? r[NEXT] : next;
+  }
+
+  /** v as JSON, objects' keys in their PHP order (see ORDER). replacer as JSON.stringify's, applied first. */
+  function toJson(v, space, replacer) {
+    return JSON.stringify(v, function (k, x) {
+      if (replacer) x = replacer.call(this, k, x);
+      if (x === null || typeof x !== 'object' || Array.isArray(x)) return x;
+      const r = raw(x);
+      // JSON.stringify lists a proxy's keys from its ownKeys trap
+      return r[ORDER] ? new Proxy(r, { ownKeys: () => ownKeys(r) }) : x;
+    }, space);
+  }
+
+  // JSON.parse files an object's integer keys first, losing the order the server wrote them in. When there may be
+  // such keys, they are marked first (a \u0000 in front, which keeps them strings, so in their place; keys that
+  // already start with \u0000 get one more), then the objects that had them are rebuilt in that order.
+  const INDEX_KEY_IN_JSON = /"(?:0|[1-9]\d*)"\s*:/;
+  /** JSON.parse(text), keeping each object's keys in the order the text has them. */
+  function parseJson(text) {
+    if (typeof text !== 'string' || !INDEX_KEY_IN_JSON.test(text)) return JSON.parse(text);
+    return unmark(JSON.parse(markKeys(text)));
+  }
+
+  /** text with a \u0000 in front of each key that is an integer or starts with \u0000 (a scan: strings are skipped whole). */
+  function markKeys(text) {
+    let out = '';
+    let last = 0;
+    let i = text.indexOf('"');
+    while (i !== -1) {
+      let j = i;
+      for (;;) {
+        j = text.indexOf('"', j + 1);
+        if (j === -1) return text; // not JSON: JSON.parse says so
+        let b = j - 1;
+        while (text.charCodeAt(b) === 92) b--;
+        if ((j - 1 - b) % 2 === 0) break; // after an even number of backslashes: the string's end
+      }
+      let k = j + 1;
+      let c = text.charCodeAt(k);
+      while (c === 32 || c === 10 || c === 13 || c === 9) c = text.charCodeAt(++k);
+      if (c === 58) { // a key
+        const f = text.charCodeAt(i + 1);
+        let mark = false;
+        if (f >= 48 && f <= 57) {
+          mark = f !== 48 || j === i + 2; // digits, without a leading 0
+          for (let p = i + 2; mark && p < j; p++) {
+            const d = text.charCodeAt(p);
+            mark = d >= 48 && d <= 57;
+          }
+        } else if (f === 92) {
+          mark = text.startsWith('\\u0000', i + 1);
+        }
+        if (mark) {
+          out += text.slice(last, i + 1) + '\\u0000';
+          last = i + 1;
+        }
+      }
+      i = text.indexOf('"', j + 1);
+    }
+    return last === 0 ? text : out + text.slice(last);
+  }
+
+  /** parseJson()'s second step: v with its objects' marked keys unmarked, in their order. */
+  function unmark(v) {
+    if (v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        const x = v[i];
+        if (x !== null && typeof x === 'object') v[i] = unmark(x);
+      }
+      return v;
+    }
+    let marks = false;
+    for (const k in v) {
+      if (k.charCodeAt(0) === 0) marks = true;
+      const x = v[k];
+      if (x !== null && typeof x === 'object') v[k] = unmark(x);
+    }
+    if (!marks) return v;
+    const out = {};
+    for (const k of Object.keys(v)) setKey(out, k.charCodeAt(0) === 0 ? k.slice(1) : k, v[k]);
+    return out;
   }
 
   function isPlainObject(v) {
@@ -352,10 +513,13 @@
     return Array.isArray(v) || isPlainObject(v);
   }
 
+  /** Whether a number can be a PHP int: a float it must be when it has a fraction, is -0 or is past PHP_INT_MAX. */
+  const isIntNumber = (v) => Number.isInteger(v) && !Object.is(v, -0) && Math.abs(v) < 9223372036854775808;
+
   function typeName(v) {
     if (v === null || v === undefined) return 'null';
     if (typeof v === 'boolean') return 'bool';
-    if (typeof v === 'number') return Number.isInteger(v) ? 'int' : 'float';
+    if (typeof v === 'number') return isIntNumber(v) ? 'int' : 'float';
     if (typeof v === 'string') return 'string';
     if (isArrayLike(v)) return 'array';
     return typeof v;
@@ -368,13 +532,17 @@
     return typeof s === 'string' && NUMERIC_RE.test(s);
   }
 
+  /** PHP's key for a JS one: '10' and '-3' are the integers 10 and -3; '010', '1.5' and 'a' stay strings. */
+  const phpKey = (k) => (/^(0|-?[1-9]\d*)$/.test(k) && Number.isSafeInteger(Number(k)) ? Number(k) : k);
+
   function keysOf(v) {
-    if (Array.isArray(v)) {
+    const r = raw(v);
+    if (Array.isArray(r)) {
       const keys = [];
-      v.forEach((_, i) => keys.push(i));
+      r.forEach((_, i) => keys.push(i));
       return keys;
     }
-    return Object.keys(v).map((k) => (/^(0|-?[1-9]\d*)$/.test(k) ? Number(k) : k));
+    return ownKeys(r).map(phpKey);
   }
 
   function valuesOf(v) {
@@ -383,7 +551,7 @@
     if (Array.isArray(r)) {
       return r.length === Object.keys(r).length ? r.slice() : Object.values(r);
     }
-    if (isPlainObject(r)) return Object.values(r);
+    if (isPlainObject(r)) return r[ORDER] ? ownKeys(r).map((k) => r[k]) : Object.values(r);
     return [];
   }
 
@@ -396,7 +564,7 @@
       return out;
     }
     if (isPlainObject(r)) {
-      return Object.keys(r).map((k) => [/^(0|-?[1-9]\d*)$/.test(k) ? Number(k) : k, r[k]]);
+      return ownKeys(r).map((k) => [phpKey(k), r[k]]);
     }
     return [];
   }
@@ -405,17 +573,26 @@
     if (!preserveKeys) return entries.map(([, v]) => v);
     const isList = entries.every(([k], i) => k === i);
     if (isList) return entries.map(([, v]) => v);
-    const out = {};
-    for (const [k, v] of entries) setKey(out, k, v);
-    return out;
+    return orderedObject(entries);
+  }
+
+  /** PHP's array key for a value: true is 1, false 0, null '', a float its integer part, '10' the integer 10. */
+  function castKey(k) {
+    if (k === true) return 1;
+    if (k === false) return 0;
+    if (k === null || k === undefined) return '';
+    if (typeof k === 'number') return Number.isFinite(k) ? Math.trunc(k) : 0;
+    return phpKey(String(k));
   }
 
   function formatFloat(v) {
     if (Number.isNaN(v)) return 'NAN';
     if (v === Infinity) return 'INF';
     if (v === -Infinity) return '-INF';
-    // A whole number is written as an int: JSON gives the browser the same number for PHP's 2 and 2.0
-    if (Number.isInteger(v) && Math.abs(v) < 1e21) return String(v);
+    // A whole number is written as an int: JSON gives the browser the same number for PHP's 2 and 2.0. One no int
+    // can be (-0, or past PHP_INT_MAX) is a float, written as PHP writes one.
+    if (Number.isInteger(v) && Math.abs(v) < 9223372036854775808 && !Object.is(v, -0)) return String(v);
+    if (Object.is(v, -0)) return '-0';
     // Other numbers as PHP writes a float (its precision setting, 14): 14 significant digits, so 0.1 + 0.2 is
     // "0.3", in exponent form below 0.0001 and from 1e14 on ("1.5E-7")
     const [mant, e] = v.toExponential(13).split('e');
@@ -508,7 +685,8 @@
     add(a, b) {
       if (typeof a === 'number' && typeof b === 'number') return a + b;
       if (isArrayLike(a) && isArrayLike(b)) {
-        const out = Array.isArray(a) && Array.isArray(b) ? a.slice() : { ...a };
+        if (Array.isArray(a) && Array.isArray(b)) return a.length >= b.length ? a.slice() : a.concat(b.slice(a.length));
+        const out = orderedObject(entriesOf(a));
         for (const [k, v] of entriesOf(b)) {
           if (!hasOwn(out, k)) setKey(out, k, v);
         }
@@ -594,6 +772,7 @@
     at(o, k, opt) {
       if (o === null || o === undefined) return opt ? undefined : o[k]; // o[k] throws, as reading into null did
       if (typeof o !== 'object') return o[k]; // a string's characters
+      if (typeof k !== 'string' && !Number.isInteger(k)) k = castKey(k); // $a[true], $a[1.5] and $a[null] read keys 1, 1 and ''
       return hasOwn(o, k) && !(k === 'length' && Array.isArray(o)) ? o[k] : undefined;
     },
     // PHP arrays are values: assigning one copies it, so changing the copy leaves the original alone
@@ -611,10 +790,14 @@
       }
       if (isPlainObject(v)) {
         const out = {};
-        for (const k of Object.keys(v)) {
+        const keys = ownKeys(v);
+        if (v[ORDER]) hide(out, ORDER, new Map(keys.map((k) => [k, 1])));
+        for (const k of keys) {
           const x = v[k];
-          setKey(out, k, x !== null && typeof x === 'object' ? php.copy(x) : x);
+          if (k === '__proto__') setKey(out, k, x !== null && typeof x === 'object' ? php.copy(x) : x);
+          else out[k] = x !== null && typeof x === 'object' ? php.copy(x) : x;
         }
+        if (v[NEXT] !== undefined) hide(out, NEXT, v[NEXT]);
         return out;
       }
       return v;
@@ -629,11 +812,12 @@
     },
     append(arr, value) {
       if (arr === null || arr === undefined) return [value];
-      if (Array.isArray(arr)) return arr.concat([value]);
-      if (isPlainObject(arr)) {
-        const ints = Object.keys(arr).filter((k) => /^(0|-?[1-9]\d*)$/.test(k)).map(Number);
-        const next = ints.length ? Math.max(...ints) + 1 : 0;
-        return { ...arr, [next]: value };
+      const r = raw(arr);
+      if (Array.isArray(r)) return r.concat([value]);
+      if (isPlainObject(r)) {
+        const out = php.copy(r);
+        setKey(out, nextIndex(r), value);
+        return out;
       }
       throw new TypeError('Cannot use [] on a value of type ' + typeName(arr));
     },
@@ -644,8 +828,8 @@
       const set = (obj, i) => {
         if (obj === null || obj === undefined) obj = [];
         if (typeof obj !== 'object') throw new TypeError('Cannot use a scalar value as an array');
-        // PHP's keys: true is 1, false is 0, null is ''
-        const key = keys[i] === true ? 1 : keys[i] === false ? 0 : (keys[i] === null || keys[i] === undefined ? '' : keys[i]);
+        // PHP's keys: true is 1, false is 0, null is '', 1.5 is 1
+        const key = typeof keys[i] === 'string' || Number.isInteger(keys[i]) ? keys[i] : castKey(keys[i]);
         const last = i === keys.length - 1;
         const cur = hasOwn(obj, key) ? obj[key] : undefined;
         if (last && onlyIfNull && cur !== null && cur !== undefined) return obj;
@@ -665,23 +849,61 @@
       };
       return set(root, 0);
     },
-    // The array without obj[key]. A list stays a list when its last item goes; otherwise it becomes a map
-    // with its other keys, as in PHP ([2, 1] without key 0 is [1 => 1], not [null, 1])
+    // The array without obj[key]: a map is changed in place (it may be state's), a list gives a new map
     unset(obj, key) {
       if (obj === null || typeof obj !== 'object') return obj;
-      if (Array.isArray(obj)) {
-        const k = String(key);
-        if (!INDEX.test(k) || Number(k) >= obj.length) return obj;
-        if (Number(k) === obj.length - 1) return obj.slice(0, -1);
-        const map = {};
-        obj.forEach((v, i) => { if (i !== Number(k)) map[i] = v; });
-        return map;
+      const r = raw(obj);
+      const k = String(castKey(key));
+      if (Array.isArray(r)) {
+        if (!INDEX.test(k) || Number(k) >= r.length) return obj;
+        // A map with the other keys, as in PHP: [2, 1] without key 0 is [1 => 1], not [null, 1]. Without its last
+        // item too, as the key it gave out isn't given again: $a[] = ... next takes key 3 in [1, 2] left by [1, 2, 3].
+        const out = {};
+        r.forEach((v, i) => { if (i !== Number(k)) out[i] = v; });
+        hide(out, NEXT, r.length);
+        return out;
       }
-      delete obj[key];
+      if (!hasOwn(r, k)) return obj;
+      if (/^(0|-?[1-9]\d*)$/.test(k)) hide(r, NEXT, nextIndex(r));
+      if (r !== obj) delete obj[k]; // through state's proxy, which re-renders
+      else delKey(r, k);
       return obj;
+    },
+    /**
+     * An array literal with keys: [[key, value], ...] in order, a null key meaning the next integer one (as
+     * ['a', 'k' => 'b', 'c']). Keys are cast as PHP casts them; a later duplicate key keeps the first one's place.
+     */
+    lit(pairs) {
+      const out = {};
+      let next = 0;
+      let anyInt = false;
+      for (const [key, v] of pairs) {
+        const k = key === null ? next : castKey(key);
+        if (typeof k === 'number' && (!anyInt || k >= next)) next = k + 1; // after [-5 => 'a'] comes -4 (PHP 8.3)
+        if (typeof k === 'number') anyInt = true;
+        setKey(out, k, v);
+      }
+      // keys 0, 1, 2... in that order: a list
+      return keysOf(out).every((k, j) => k === j) ? valuesOf(out) : out;
+    },
+    /** ...$array inside an array literal: its pairs, with integer keys renumbered and string keys kept (PHP 8.1). */
+    spread(arr) {
+      if (!isArrayLike(arr)) throw new TypeError('Only arrays and Traversables can be unpacked');
+      return entriesOf(arr).map(([k, v]) => [typeof k === 'number' ? null : k, v]);
     },
     entries: entriesOf,
     values: valuesOf,
+    keys: keysOf,
+    // For the other modules and languages' runtimes: maps in insertion order (see ORDER)
+    ownKeys: (obj) => ownKeys(raw(obj)),
+    // (through state's proxy, whose traps keep the order, so the change re-renders)
+    setKey: (obj, key, value) => { if (raw(obj) !== obj) obj[key] = value; else setKey(obj, key, value); },
+    delKey: (obj, key) => (raw(obj) !== obj ? delete obj[key] : delKey(obj, key)),
+    object: orderedObject,
+    nextIndex,
+    castKey,
+    json: toJson,
+    parseJson,
     raise(error) { throw error; },
     unhandledMatch(v) {
       const err = new Error('Unhandled match case ' + JSON.stringify(v));
@@ -694,7 +916,7 @@
   // from runtime/php.js, by calling php.extend() before its components (see Lyn\Runtime\BrowserFunctions).
   // Functions already defined are kept, so pages, hot reloads and navigations can bring them again.
   php.extend = (factory) => {
-    const defs = factory({ php, global, entriesOf, fromEntries, isArrayLike, isNumericString, isPlainObject, keysOf, raw, setKey, toNumber, typeName, utf8Length, valuesOf });
+    const defs = factory({ php, global, entriesOf, fromEntries, isArrayLike, isNumericString, isPlainObject, keysOf, raw, setKey, toNumber, typeName, utf8Length, valuesOf, ownKeys, delKey, orderedObject, nextIndex, castKey, toJson, parseJson, isIntNumber, ORDER, NEXT, hide });
     for (const name of Object.keys(defs)) if (!(name in php)) php[name] = defs[name];
   };
 
@@ -780,7 +1002,7 @@
         },
         deleteProperty(t, key) {
           if (!Object.prototype.hasOwnProperty.call(t, key)) return true;
-          const ok = Reflect.deleteProperty(t, key);
+          const ok = Array.isArray(t) ? Reflect.deleteProperty(t, key) : delKey(t, key);
           stamp(t, proxies);
           onChange();
           return ok;
@@ -829,7 +1051,7 @@
     let initial = { state: {}, props: {} };
     if (stateScript) {
       try {
-        initial = JSON.parse(stateScript.textContent);
+        initial = parseJson(stateScript.textContent);
       } catch (err) {
         report(err, compName, 'reading the server state (the island stays static)');
         return;
