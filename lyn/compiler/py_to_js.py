@@ -637,7 +637,30 @@ class PyToJs:
             return f"[{', '.join(names)}] = {val_js};"
         return f"{self.emit_expr(tgt)} = {val_js};"
 
+    def _emit_aug_item(self, tgt: ast.Subscript, op: ast.operator, value: ast.expr) -> str:
+        """d[k] += v: reads the item and sets it. Python evaluates d, k and v once each, so when d or k is more
+        than a name, an attribute or a literal they go in as arguments."""
+        self._use_py("setitem")
+
+        def plain(n: ast.expr) -> bool:
+            return isinstance(n, (ast.Name, ast.Constant)) or (isinstance(n, ast.Attribute) and plain(n.value))
+
+        if plain(tgt.value) and plain(tgt.slice):
+            item = ast.Subscript(value=tgt.value, slice=tgt.slice, ctx=ast.Load())
+            obj_js, key_js = self.emit_expr(tgt.value), self.emit_expr(tgt.slice)
+            new_js = self._emit_bin_op(ast.BinOp(left=item, op=op, right=value))
+            return f"__pe.py.setitem({obj_js}, {key_js}, {new_js});"
+        args = ", ".join(self.emit_expr(n) for n in (tgt.value, tgt.slice, value))
+        saved_locals = set(self.locals)
+        self.locals |= {"__o", "__k", "__v"}
+        item = ast.Subscript(value=ast.Name("__o", ast.Load()), slice=ast.Name("__k", ast.Load()), ctx=ast.Load())
+        new_js = self._emit_bin_op(ast.BinOp(left=item, op=op, right=ast.Name("__v", ast.Load())))
+        self.locals = saved_locals
+        return f"((__o, __k, __v) => __pe.py.setitem(__o, __k, {new_js}))({args});"
+
     def _emit_aug_assign(self, node: ast.AugAssign) -> str:
+        if isinstance(node.target, ast.Subscript) and not isinstance(node.target.slice, ast.Slice):
+            return self._emit_aug_item(node.target, node.op, node.value)
         val_js = self.emit_expr(node.value)
         if isinstance(node.target, ast.Name):
             ref = self._emit_var_ref(node.target.id)

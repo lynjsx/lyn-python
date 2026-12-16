@@ -117,6 +117,13 @@ CASES: list[str] = [
     'return [repr("it\'s"), repr("a"), repr([1, "b"]), repr({"b": 1, "2": [None]})]',
     'return ["%s-%d" % ("a", 3), "%.2f" % 2.5, "ab" * 3, [0] * 3, "a" + "b", [1] + [2]]',
     'return [float("inf") > 10 ** 300, -float("inf") < 0, float("nan") == float("nan")]',
+    # an item read and written: d[k] += v, each part evaluated once
+    'd = {"b": 1, "10": 2}\nd["b"] += 5\nd["10"] *= 3\nk = "b"\nd[k] -= 2\nreturn d',
+    'd = {"a": {"n": 7}, "l": [1, 2, 3]}\nd["a"]["n"] //= 2\nd["l"][-1] += 10\nd["l"][0] **= 3\nreturn d',
+    'd = {"s": "a", "l": [1], "m": {"x": 1}}\nd["s"] += "b"\nd["l"] += [2]\nd["m"] |= {"y": 2}\nd["s"] *= 2\nreturn d',
+    'xs = [5, 6, 7]\ni = 1\nxs[i] += 1\nxs[i + 1] %= 4\nxs[i - 1] /= 2\nxs[-1] -= 1\nreturn xs',
+    'ks = ["a", "b", "c"]\nd = {"a": 1, "b": 1, "c": 1}\nd[ks.pop()] += 5\nreturn [d, ks]',
+    'counts = {}\nfor w in ["x", "10", "x", "2"]:\n    if w not in counts:\n        counts[w] = 0\n    counts[w] += 1\nreturn counts',
     'return [bool(float("nan")), str(float("inf")), str(float("-inf")), str(float("nan"))]',
     'return [len("héllo"), "héllo".upper(), "a,b,,c".split(","), "  x ".strip(), "x".zfill(3)]',
 ]
