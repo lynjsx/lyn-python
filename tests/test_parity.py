@@ -12,6 +12,7 @@ KNOWN_DIFFERENCES pins down what that leaves different, with what the browser gi
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import unittest
 from typing import Any
 
 from lyn.compiler.file_compiler import FileCompiler
+from lyn.compiler.py_to_js import PyToJs
 from lyn.runtime.browser_runtime import DIST_DIR, BrowserRuntime
 
 NODE = shutil.which("node")
@@ -323,6 +325,10 @@ class ParityTest(unittest.TestCase):
         self.assertGreater(checks, len(CASES))
         if failures:
             self.fail(f"{len(failures)} parity mismatch(es) between Python and the browser:\n  - " + "\n  - ".join(failures))
+
+    def test_a_proto_key_is_a_key_not_the_prototype(self) -> None:
+        js = PyToJs().emit_expr(ast.parse('{"__proto__": 1, "a": 2}', mode="eval").body)
+        self.assertEqual(js, '__pe.py.dict_lit([["__proto__", 1], ["a", 2]])')
 
     def test_dict_displays_in_js_order_stay_object_literals(self) -> None:
         js = FileCompiler.compile_source(

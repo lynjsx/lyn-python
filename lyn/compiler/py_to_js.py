@@ -37,7 +37,7 @@ def _literal_dict_keys(node: ast.Dict) -> list[str] | None:
         if not isinstance(k, ast.Constant) or isinstance(k.value, bool) or not isinstance(k.value, (str, int)):
             return None
         key = str(k.value)
-        if key in keys:
+        if key in keys or key == "__proto__":  # (in a JS object literal, __proto__ sets the prototype)
             return None
         if _is_js_index_key(key):
             if seen_other or int(key) <= last_index:
