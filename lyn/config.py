@@ -141,6 +141,10 @@ class Config:
             return False
         return bool(self.hot_reload) if self.studio is None else bool(self.studio)
 
+    def hmr_enabled(self) -> bool:
+        """Hot Module Replacement is never on in production (`LYN_ENV` / `APP_ENV` = production)."""
+        return bool(self.hot_reload and not Env.is_production())
+
     def debug_enabled(self) -> bool:
         """Real exception messages in 500 answers: never in production, whatever lyn.json says."""
         if Env.is_production():

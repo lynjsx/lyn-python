@@ -49,7 +49,7 @@ pip install lyn-python
 lynpy new my-app
 cd my-app
 
-# Start the dev server with hot reload, Lyn Studio (/_lyn/studio) & Lyn Admin (/_lyn/admin)
+# Start the dev server with state-preserving HMR (SSE push + CSS hot-swap + error overlay), Lyn Studio (/_lyn/studio) & Lyn Admin (/_lyn/admin)
 lynpy serve
 ```
 
@@ -69,7 +69,7 @@ lynpy serve
 | **Auth & Security** | `lyn.Auth`, `lyn.Permissions` | `hashlib.pbkdf2_hmac` passwords, HMAC-SHA256 signed sessions, CSRF, OAuth 2.0 PKCE S256, session/CORS/security middlewares, granular RBAC (`Auth.can` delegation) |
 | **Admin Console & RBAC** | `lyn.Admin`, `lyn.Permissions` | Built-in `/_lyn/admin` (9 typed renderers, CSV Import/Export, Login + Localhost Admin Picker, SVG-only icons, fixed 9-guide Docs dock, Access Control tab) & Permission Objects (`<div permission="key">`, `isAllowed`/`is_allowed`, Roles & User Groups) |
 | **Realtime & Mesh** | `LiveHub`, `Events`, `Service` | Multiplexed ETag 304 + SSE `live()`, Domain Events, HMAC-signed microservice RPCs & `--split` |
-| **DX & Frameworks** | `Studio`, `LspServer`, `AppTester` | Unified Lyn Studio (`/_lyn/studio`) with topbar `Admin` link, LSP 3.17 (`lynpy lsp`), `AppTester`, native **WSGI**, **ASGI**, **FastAPI**, **Flask**, and **Django** |
+| **DX & Frameworks** | `Studio`, `HMR`, `LspServer`, `AppTester` | State-preserving HMR (`/_lyn/hmr` SSE push + JSON poll fallback, CSS hot-swap, compile error overlay, off in prod), Lyn Studio (`/_lyn/studio`), LSP 3.17 (`lynpy lsp`), `AppTester`, native **WSGI**, **ASGI**, **FastAPI**, **Flask**, and **Django** |
 
 ## Application Admin Console (`/_lyn/admin`) & Granular RBAC
 
@@ -115,6 +115,6 @@ For AI coding assistants and LLMs, see [llms.txt](llms.txt).
 - [WSGI, ASGI, FastAPI, Flask & Django Guide](docs/wsgi-asgi-frameworks.md)
 
 ### Developer Experience
-- [Lyn Studio, LSP 3.17 & `AppTester`](docs/studio-lsp-testing.md)
+- [Lyn Studio, HMR, LSP 3.17 & `AppTester`](docs/studio-lsp-testing.md)
 
 Lyn Python is MIT licensed.

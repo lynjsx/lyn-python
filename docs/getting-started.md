@@ -23,8 +23,11 @@ lynpy serve
 ```
 
 Open:
-- App: `http://127.0.0.1:8080/`
+- App: `http://127.0.0.1:8080/` (with state-preserving HMR over SSE push, CSS hot-swap, and compile-error overlay — pass `--no-hot` to disable)
 - Lyn Studio: `http://127.0.0.1:8080/_lyn/studio`
+- Lyn Admin: `http://127.0.0.1:8080/_lyn/admin`
+
+> **Production safety:** Hot Module Replacement (`/_lyn/hmr`, `<meta name="lyn-hmr">`, `hmr.js`), Lyn Studio, and debug error messages are automatically disabled whenever `LYN_ENV=production` or `APP_ENV=production` (or when `hot_reload=False`). Static pages in production continue to ship **0 bytes of JavaScript**.
 
 ## Project Layout
 

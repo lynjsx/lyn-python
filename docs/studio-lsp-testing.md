@@ -1,4 +1,27 @@
-# Lyn Studio, LSP 3.17 & `AppTester`
+# Lyn Studio, HMR, LSP 3.17 & `AppTester`
+
+## Hot Module Replacement (`/_lyn/hmr`)
+
+Enabled automatically by `lynpy serve` (disable with `--no-hot`) or programmatically in development via `app.hot()` / `App.from_config(..., hot=True)`.
+
+### How it works
+
+1. **Page metadata & runtime scripts:** in dev mode, rendered HTML emits `<meta name="lyn-hmr" content="/_lyn/hmr">` in `<head>`, loads `lyn.js`, `nav.js`, and `hmr.js` in order with `data-lyn-runtime`, and tags the inline component/helper bundle with `data-lyn-components`.
+2. **State-preserving swaps:** when `.lynpy` files (or `lyn.json`, `bootstrap.py`, and `.py` files under project root, `ui/`, or `app/`) change, `hmr.js` fetches the updated page, matches interactive islands by component and position, preserves existing `state()` values (whenever the value's type/shape matches), keeps shared `context()` and scroll position, re-registers updated components from `script[data-lyn-components]`, and re-hydrates in place.
+3. **CSS-only hot-swap:** when only `.css` files under `public/` change, `hmr.js` cache-busts same-origin `<link rel="stylesheet">` tags (`?lyn-hmr=<timestamp>`) without reloading the page or touching island state.
+4. **Compile error overlay & instant recovery:** `/_lyn/hmr` computes a stat-only fingerprint (`(relpath, mtime_ns, size)` via SHA-1, skipping `.lyn-cache`, `__pycache__`, `data`, and `.git`) and **never compiles** `.lynpy` files. If you save a file with a JSX or Python syntax error:
+   - `/_lyn/hmr` still returns HTTP `200` with a new `code` hash.
+   - `GET /` returns HTTP `500` HTML (`<title>Lyn error</title><pre>Compile error: ...</pre>`) and leaves cached file timestamps unpoisoned.
+   - `hmr.js` displays the error banner over the live page; the moment you save the fix, the page recompiles, dismisses the overlay, and hot-swaps automatically.
+5. **SSE push + JSON poll fallback:**
+   - Under `DevServer` (`lynpy serve`), `GET /_lyn/hmr` with `Accept: text/event-stream` streams Server-Sent Events (`data: {"code":"...","css":"...","version":"..."}\n\n`), pushing immediately on connect and within ~150 ms of any file change.
+   - Under WSGI/ASGI servers (Gunicorn, Uvicorn, Flask, FastAPI, Django) or any client without `Accept: text/event-stream`, `GET /_lyn/hmr` returns JSON `{"code": "...", "css": "...", "version": "..."}` with `Cache-Control: no-store`, and `hmr.js` falls back seamlessly to polling every 500 ms.
+   - Inspect the active mode in the browser console with `window.__lyn.hmrMode()` (`'push'` or `'poll'`) or listen to `document.addEventListener('lyn:hot', (e) => console.log(e.detail))`.
+
+### Production disablement & loopback security
+
+- **Always off in production:** when `LYN_ENV=production` or `APP_ENV=production` (or `Config.hot_reload` is `False`), `<meta name="lyn-hmr">` and `hmr.js` are omitted, `GET /_lyn/hmr` returns `404`, and static MPA pages ship **0 bytes of JavaScript**.
+- **Loopback-only guard:** `/_lyn/hmr` enforces the same loopback, `Host`, no-proxy-header, and same-origin checks as Lyn Studio (and strips any app-wide `Access-Control-*` headers), returning `404` to non-loopback or cross-site callers.
 
 ## Lyn Studio (`/_lyn/studio`)
 

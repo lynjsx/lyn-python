@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import linecache
 import os
 import re
 import shutil
@@ -26,6 +27,8 @@ from .runtime.page import Page
 from .runtime.raw_html import RawHtml
 from .runtime.server_registry import ServerRegistry
 from .runtime.z_index import ZIndex
+
+_HMR_SKIP_DIRS = frozenset({".lyn-cache", "__pycache__", "data", ".git", "node_modules", ".venv", "venv"})
 
 
 @dataclass
@@ -65,7 +68,7 @@ class Project:
 
         self.compiled_files: dict[str, CompiledFile] = {}
         self._modules: dict[str, types.ModuleType] = {}
-        self._mtimes: dict[str, float] = {}
+        self._mtimes: dict[str, tuple[int, int]] = {}
         self.components: dict[str, dict[str, Any]] = {}
         self.page_routes: list[PageRoute] = []
         self.endpoint_routes: list[EndpointRoute] = []
@@ -99,33 +102,121 @@ class Project:
         raw = "|".join(f"{k}:{v}" for k, v in sorted(self._mtimes.items()))
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
+    def hmr_fingerprint(self) -> dict[str, str]:
+        """Stat-only fingerprint of project code & CSS for dev HMR (`/_lyn/hmr`).
+
+        Never compiles `.lynpy` files, so editing a file with a syntax/compile error still
+        returns a fresh `code` hash — letting `hmr.js` fetch the error overlay and recover
+        as soon as the fix is saved.
+        """
+        root = self.config.root
+        cache_path = self.config.cache_path
+        code_entries: list[str] = []
+        seen_code: set[str] = set()
+
+        def stat_into(path: str, bucket: list[str], seen: set[str]) -> None:
+            abs_p = os.path.abspath(path)
+            if abs_p in seen:
+                return
+            seen.add(abs_p)
+            try:
+                st = os.stat(abs_p)
+            except OSError:
+                return
+            rel = self.rel_path(abs_p).replace(os.sep, "/")
+            bucket.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+
+        def scan_dir(base_dir: str, exts: tuple[str, ...], bucket: list[str], seen: set[str]) -> None:
+            if not os.path.isdir(base_dir):
+                return
+            for dirpath, dirnames, filenames in os.walk(base_dir):
+                dirnames[:] = [
+                    d
+                    for d in sorted(dirnames)
+                    if d not in _HMR_SKIP_DIRS and os.path.abspath(os.path.join(dirpath, d)) != cache_path
+                ]
+                for fn in sorted(filenames):
+                    low = fn.lower()
+                    if any(low.endswith(ext) for ext in exts):
+                        stat_into(os.path.join(dirpath, fn), bucket, seen)
+
+        for name in ("lyn.json", "bootstrap.py"):
+            candidate = os.path.join(root, name)
+            if os.path.isfile(candidate):
+                stat_into(candidate, code_entries, seen_code)
+        if self.config.bootstrap_path and os.path.isfile(self.config.bootstrap_path):
+            stat_into(self.config.bootstrap_path, code_entries, seen_code)
+        if os.path.isdir(root):
+            try:
+                for fn in sorted(os.listdir(root)):
+                    if fn.lower().endswith((".lynpy", ".py")):
+                        full = os.path.join(root, fn)
+                        if os.path.isfile(full):
+                            stat_into(full, code_entries, seen_code)
+            except OSError:
+                pass
+
+        code_dirs: list[str] = list(self.config.source_paths)
+        if self.config.pages_path:
+            code_dirs.append(self.config.pages_path)
+        for extra in ("ui", "app"):
+            code_dirs.append(os.path.abspath(os.path.join(root, extra)))
+
+        scanned_dirs: set[str] = set()
+        for d in code_dirs:
+            abs_d = os.path.abspath(d)
+            if abs_d in scanned_dirs or abs_d == cache_path:
+                continue
+            scanned_dirs.add(abs_d)
+            scan_dir(abs_d, (".lynpy", ".py"), code_entries, seen_code)
+
+        css_entries: list[str] = []
+        seen_css: set[str] = set()
+        scan_dir(self.config.public_path, (".css",), css_entries, seen_css)
+
+        code_entries.sort()
+        css_entries.sort()
+        code_hash = hashlib.sha1("\n".join(code_entries).encode("utf-8")).hexdigest()[:16]
+        css_hash = hashlib.sha1("\n".join(css_entries).encode("utf-8")).hexdigest()[:16]
+        return {"code": code_hash, "css": css_hash, "version": code_hash}
+
+    @staticmethod
+    def _file_stamp(path: str) -> tuple[int, int]:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+
     def refresh(self, force: bool = False) -> bool:
         with self._lock:
             self._load_bootstrap()
             files = self._discover_files()
+            stamps: dict[str, tuple[int, int]] = {f: self._file_stamp(f) for f in files}
             changed = (
                 force
                 or sorted(files) != sorted(self._mtimes.keys())
-                or any(os.path.getmtime(f) != self._mtimes.get(f) for f in files)
+                or any(stamps[f] != self._mtimes.get(f) for f in files)
             )
             if not changed:
                 return False
 
-            new_mtimes: dict[str, float] = {}
+            # Stage compilations before committing so a CompileError never poisons self._mtimes
+            # or leaves partial modules/tables behind.
+            new_compiled = dict(self.compiled_files)
+            new_modules = dict(self._modules)
             for f in files:
-                mt = os.path.getmtime(f)
-                new_mtimes[f] = mt
-                if force or self._mtimes.get(f) != mt or f not in self.compiled_files:
+                if force or self._mtimes.get(f) != stamps[f] or f not in new_compiled:
+                    linecache.checkcache(f)
                     cf = FileCompiler.compile_file(f)
-                    self.compiled_files[f] = cf
-                    self._modules[f] = self._load_compiled_module(cf)
+                    new_compiled[f] = cf
+                    new_modules[f] = self._load_compiled_module(cf)
 
-            for removed in list(self.compiled_files.keys()):
-                if removed not in new_mtimes:
-                    self.compiled_files.pop(removed, None)
-                    self._modules.pop(removed, None)
+            for removed in list(new_compiled.keys()):
+                if removed not in stamps:
+                    new_compiled.pop(removed, None)
+                    new_modules.pop(removed, None)
 
-            self._mtimes = new_mtimes
+            self.compiled_files = new_compiled
+            self._modules = new_modules
+            self._mtimes = stamps
             self._rebuild_tables()
             return True
 
@@ -158,7 +249,7 @@ class Project:
             shutil.rmtree(self.config.cache_path)
 
     def render_component(self, name: str, props: dict[str, Any] | None = None) -> RawHtml:
-        if self.config.hot_reload:
+        if self.config.hmr_enabled():
             self.refresh()
         resolved = self.resolve_component(name)
         if resolved is None:
@@ -188,7 +279,7 @@ class Project:
                 islands=islands,
                 assets_path=self.config.assets_path,
                 spa=False,
-                hot=self.config.hot_reload,
+                hot=self.config.hmr_enabled(),
             )
         return (html + scripts, {"islands": islands, "scripts": scripts})
 
@@ -228,7 +319,7 @@ class Project:
             islands=islands,
             assets_path=self.config.assets_path,
             spa=(self.config.navigation == "spa"),
-            hot=self.config.hot_reload,
+            hot=self.config.hmr_enabled(),
         )
         html = self._wrap_document(str(content), page_snap, scripts, csrf_token=csrf_token)
         return {"html": html, "status": page_snap["status"], "islands": islands}
@@ -278,11 +369,16 @@ class Project:
 
     def _discover_files(self) -> list[str]:
         found: list[str] = []
+        cache_path = self.config.cache_path
         for src_dir in self.config.source_paths:
             if not os.path.isdir(src_dir):
                 continue
             for dirpath, dirnames, filenames in os.walk(src_dir):
-                dirnames.sort()
+                dirnames[:] = [
+                    d
+                    for d in sorted(dirnames)
+                    if d not in _HMR_SKIP_DIRS and os.path.abspath(os.path.join(dirpath, d)) != cache_path
+                ]
                 for fn in sorted(filenames):
                     if fn.endswith(".lynpy"):
                         found.append(os.path.abspath(os.path.join(dirpath, fn)))
@@ -483,12 +579,13 @@ class Project:
             else ""
         )
         nav_meta = '<meta name="lyn-navigation" content="spa">' if self.config.navigation == "spa" else ""
+        hmr_meta = '<meta name="lyn-hmr" content="/_lyn/hmr">' if self.config.hmr_enabled() else ""
         perms_meta = ""
         if Permissions.is_active():
             perms_json = json.dumps(Permissions.effective_permissions(), separators=(",", ":"))
             perms_meta = f'<meta name="lyn-permissions" content="{RawHtml.escape(perms_json)}">'
 
-        head_extras = "\n".join(x for x in (nav_meta, csrf_meta, rpc_meta, perms_meta, head_tags) if x)
+        head_extras = "\n".join(x for x in (nav_meta, hmr_meta, csrf_meta, rpc_meta, perms_meta, head_tags) if x)
         return (
             "<!DOCTYPE html>\n"
             '<html lang="en">\n'

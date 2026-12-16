@@ -113,11 +113,11 @@ class BrowserRuntime:
                     if cf.js_code.strip():
                         island_scripts.append(cf.js_code)
 
-        parts.append(f'<script src="{assets_path}/lyn.js"></script>')
-        if spa or "nav" in used_mods:
-            parts.append(f'<script src="{assets_path}/nav.js"></script>')
+        parts.append(f'<script data-lyn-runtime src="{assets_path}/lyn.js"></script>')
+        if spa or "nav" in used_mods or hot:
+            parts.append(f'<script data-lyn-runtime src="{assets_path}/nav.js"></script>')
         if hot:
-            parts.append(f'<script src="{assets_path}/hmr.js"></script>')
+            parts.append(f'<script data-lyn-runtime src="{assets_path}/hmr.js"></script>')
 
         inline: list[str] = []
         for mod in INLINE_MODULES:
@@ -131,6 +131,6 @@ class BrowserRuntime:
 
         if inline:
             safe_js = "\n".join(inline).replace("</script", "<\\/script")
-            parts.append(f"<script>{safe_js}</script>")
+            parts.append(f"<script data-lyn-components>{safe_js}</script>")
 
         return "\n".join(parts)

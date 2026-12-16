@@ -17,11 +17,12 @@ from urllib.parse import urlsplit
 from ..auth import Auth
 from ..config import Config
 from ..env import Env
-from ..errors import AuthError, LynError, RateLimitError, RpcError, ValidationError
+from ..errors import AuthError, CompileError, LynError, RateLimitError, RpcError, ValidationError
 from ..permissions import Permissions
 from ..project import EndpointRoute, PageRoute, Project
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
+from ..runtime.raw_html import RawHtml
 from ..runtime.server_registry import check_auth, check_permissions, public_error
 from ..service import SIG_HEADER, Service
 from ..studio import RequestProfiler, Studio
@@ -262,8 +263,10 @@ class App:
     def _add_security_headers(self, req: Request, res: Response) -> None:
         """Default security headers (Config.security_headers, HSTS on HTTPS); a response's own headers win."""
         cfg = self.project.config
-        if cfg.studio_enabled() and (req.path == cfg.studio_path or req.path.startswith(cfg.studio_path + "/")):
-            # An app-wide CORS middleware must never open Studio to other origins.
+        if (
+            cfg.studio_enabled() and (req.path == cfg.studio_path or req.path.startswith(cfg.studio_path + "/"))
+        ) or req.path == "/_lyn/hmr":
+            # An app-wide CORS middleware must never open Studio or dev HMR to other origins.
             for name in [k for k in res.headers if k.startswith("access-control-")]:
                 del res.headers[name]
         for name, value in (cfg.security_headers or {}).items():
@@ -287,8 +290,54 @@ class App:
             # A header holding CR/LF/NUL (say, a redirect built from user input) would split the response.
             res.header_items()
         except Exception as exc:
-            res = self._error_json(exc)
+            res = self._error_response(req, exc)
         return res
+
+    def _wants_html_error(self, req: Request, exc: BaseException) -> bool:
+        """True when a 500 error should render as an HTML `<pre>` page (for browsers and `hmr.js`'s overlay)."""
+        if isinstance(exc, (ValidationError, RpcError)):
+            return False
+        if req.method not in ("GET", "HEAD") or req.is_json:
+            return False
+        cfg = self.project.config
+        if req.path in (cfg.rpc_path, cfg.live_path, "/_lyn/hmr") or req.path.startswith("/api/"):
+            return False
+        accept = req.header("accept").lower()
+        if "application/json" in accept and "text/html" not in accept:
+            return False
+        if isinstance(exc, CompileError):
+            return True
+        return "text/html" in accept or req.header("x-lyn-navigate") == "1"
+
+    def _error_html(self, exc: BaseException) -> Response:
+        """HTML 500 error page formatted for browsers and `hmr.js`'s compile-error overlay."""
+        log.error("Lyn request failed", exc_info=exc)
+        if self.project.config.debug_enabled():
+            kind = "Compile error" if isinstance(exc, CompileError) else type(exc).__name__
+            detail = f"{kind}: {exc}"
+        else:
+            detail = "Internal Server Error"
+        body = (
+            "<!DOCTYPE html>\n"
+            '<html lang="en">\n'
+            "<head>\n"
+            '<meta charset="utf-8">\n'
+            "<title>Lyn error</title>\n"
+            "</head>\n"
+            "<body>\n"
+            '<pre style="white-space:pre-wrap;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;'
+            'padding:1.5rem;color:#b91c1c">'
+            f"{RawHtml.escape(detail)}"
+            "</pre>\n"
+            "</body>\n"
+            "</html>\n"
+        )
+        return Response.html(body, status=500, headers={"cache-control": "no-store"})
+
+    def _error_response(self, req: Request, exc: BaseException) -> Response:
+        if self._wants_html_error(req, exc):
+            return self._error_html(exc)
+        return self._error_json(exc)
 
     def _error_json(self, exc: BaseException) -> Response:
         """The JSON answer for an exception: its own message for errors meant for the client, a generic one else."""
@@ -303,10 +352,22 @@ class App:
 
     def _route_request(self, req: Request) -> Response:
         try:
-            if self.project.config.hot_reload:
-                self.project.refresh()
             cfg = self.project.config
             path = req.path
+
+            # 0a. Dev hot-reload fingerprint (`GET /_lyn/hmr`) — served BEFORE project.refresh()
+            # so a broken .lynpy file still returns a fresh `code` hash for hmr.js's overlay & recovery.
+            if path == "/_lyn/hmr" and req.method == "GET":
+                if not cfg.hmr_enabled() or not self._studio.allows(req):
+                    return Response.text("Not Found", status=404)
+                return Response.json(
+                    self.project.hmr_fingerprint(),
+                    status=200,
+                    headers={"cache-control": "no-store"},
+                )
+
+            if cfg.hmr_enabled():
+                self.project.refresh()
 
             if req.is_json and cfg.max_json_bytes is not None and len(req.body) > cfg.max_json_bytes:
                 return self._error_json(PayloadTooLarge(cfg.max_json_bytes))
@@ -343,11 +404,7 @@ class App:
             if path == cfg.live_path and req.method == "GET":
                 return self._handle_live(req)
 
-            # 4. Dev hot-reload poll (`GET /_lyn/hmr`)
-            if path == "/_lyn/hmr" and req.method == "GET" and cfg.hot_reload and not Env.is_production():
-                return Response.json({"version": self.project.version_token()})
-
-            # 5. Static files in `public/`
+            # 4. Static files in `public/`
             if req.method in ("GET", "HEAD"):
                 static_res = self._try_static(path)
                 if static_res is not None:
@@ -369,7 +426,7 @@ class App:
 
             return Response.html("<h1>404 Not Found</h1>", status=404)
         except Exception as exc:
-            return self._error_json(exc)
+            return self._error_response(req, exc)
 
     def _resolve_user(self, req: Request) -> Any:
         user = req.user
