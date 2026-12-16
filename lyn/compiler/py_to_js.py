@@ -368,30 +368,52 @@ class PyToJs:
 
         if isinstance(node, ast.FunctionDef):
             params = [a.arg for a in node.args.args]
-            p_name = params[0] if params else default_param
             saved_locals = set(self.locals)
+            saved_aliases = dict(self._local_aliases)
             saved_dom = set(self._dom_vars)
+            js_params: list[str] = []
             for pn in params:
                 self.locals.add(pn)
-            self._dom_vars.add(p_name)
+                if pn in ("s", "p"):
+                    alias = f"__hp_{pn}"
+                    self._local_aliases[pn] = alias
+                    js_params.append(alias)
+                else:
+                    self._local_aliases.pop(pn, None)
+                    js_params.append(pn)
+            if not js_params:
+                js_params.append(default_param)
+            self._dom_vars.add(js_params[0])
             body_js = self.emit_statements(node.body, return_last=(default_param == "el"))
             self.locals = saved_locals
+            self._local_aliases = saved_aliases
             self._dom_vars = saved_dom
             prefix = "async " if self.needs_async else ""
-            code = f"{prefix}(s, p, {p_name}) => {{ {body_js} }}"
+            code = f"{prefix}(s, p, {', '.join(js_params)}) => {{ {body_js} }}"
         elif isinstance(node, ast.Lambda):
             params = [a.arg for a in node.args.args]
-            p_name = params[0] if params else default_param
             saved_locals = set(self.locals)
+            saved_aliases = dict(self._local_aliases)
             saved_dom = set(self._dom_vars)
+            js_params = []
             for pn in params:
                 self.locals.add(pn)
-            self._dom_vars.add(p_name)
+                if pn in ("s", "p"):
+                    alias = f"__hp_{pn}"
+                    self._local_aliases[pn] = alias
+                    js_params.append(alias)
+                else:
+                    self._local_aliases.pop(pn, None)
+                    js_params.append(pn)
+            if not js_params:
+                js_params.append(default_param)
+            self._dom_vars.add(js_params[0])
             body_js = self._emit_lambda_handler_body(node.body, as_return=(default_param == "el"))
             self.locals = saved_locals
+            self._local_aliases = saved_aliases
             self._dom_vars = saved_dom
             prefix = "async " if self.needs_async else ""
-            code = f"{prefix}(s, p, {p_name}) => {{ {body_js} }}"
+            code = f"{prefix}(s, p, {', '.join(js_params)}) => {{ {body_js} }}"
         else:
             body_js = self._emit_lambda_handler_body(node, as_return=(default_param == "el"))
             prefix = "async " if self.needs_async else ""
@@ -725,15 +747,25 @@ class PyToJs:
     def _emit_lambda(self, node: ast.Lambda) -> str:
         params = [a.arg for a in node.args.args]
         saved = set(self.locals)
+        saved_aliases = dict(self._local_aliases)
+        js_params: list[str] = []
         for pn in params:
             self.locals.add(pn)
+            if pn in self._RESERVED_LOOP_NAMES:
+                alias = f"__lv_{pn}"
+                self._local_aliases[pn] = alias
+                js_params.append(alias)
+            else:
+                self._local_aliases.pop(pn, None)
+                js_params.append(pn)
         prev_async = self.needs_async
         self.needs_async = False
         body = self.emit_expr(node.body)
         was_async = self.needs_async
         self.needs_async = prev_async
         self.locals = saved
-        return f"{'async ' if was_async else ''}({', '.join(params)}) => ({body})"
+        self._local_aliases = saved_aliases
+        return f"{'async ' if was_async else ''}({', '.join(js_params)}) => ({body})"
 
     _RESERVED_LOOP_NAMES = frozenset({"s", "p", "e", "__r"})
 

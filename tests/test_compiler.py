@@ -243,6 +243,23 @@ console.log(JSON.stringify({{ picked: s.picked }}));
         res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(res.stdout)["picked"], 20)
 
+    def test_lambda_loop_and_multi_param_handler_no_shadow(self) -> None:
+        src = """
+def HandlerDemo():
+    val = state(0)
+    def multi(p, extra):
+        val = p + extra
+    return (
+        <div>
+            <button onClick={multi}>Run</button>
+            <button onClick={lambda p, extra: multi(p, extra)}>Run2</button>
+            <span>{val}</span>
+        </div>
+    )
+"""
+        cf = FileCompiler.compile_source(src, file="handler_demo.lynpy")
+        self.assertIn("(s, p, __hp_p, extra) =>", cf.js_code)
+
 
 if __name__ == "__main__":
     unittest.main()
