@@ -81,3 +81,14 @@ All HTML5 DnD events (`onDragStart`, `onDragOver`, `onDragEnter`, `onDragLeave`,
 
 - `<div html={rendered_markdown} />` injects trusted HTML (cannot also have children; isolated with `data-pe-html=""` so island hydration never touches its inner DOM).
 - `<canvas onMount={init_chart} />` runs once when mounted; returning a cleanup function runs it when unmounted.
+
+## Attributes that are escaped, sanitized or refused
+
+- Every attribute value is HTML-escaped. URL attributes (`href`, `src`, `action`, `formaction`, `poster`,
+  `cite`, `xlink:href`, `<object data>`, `codebase`) become `about:blank` when their scheme could run script
+  (`javascript:`, `data:text/html`, ...), both in server rendering and when the browser updates them.
+- `html={...}` and `srcdoc={...}` are HTML: never pass user data. `srcdoc` accepts only `raw_html(...)`, and the
+  browser runtime never sets it from data.
+- Event handlers are camelCase (`onClick={handler}`). A lowercase `onclick={expr}` is a compile error, because
+  it would put the value in the page as script. A lowercase string literal you write yourself
+  (`onclick="track()"`) stays as it is.

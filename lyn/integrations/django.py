@@ -51,6 +51,7 @@ class DjangoAdapter:
             headers=headers,
             body=getattr(django_request, "body", b"") or b"",
             remote_ip=str(meta.get("REMOTE_ADDR", "127.0.0.1")),
+            scheme=str(getattr(django_request, "scheme", None) or "http"),
         )
         res = self.lyn_app.handle(req)
         return res.status, dict(res.headers), res.body_bytes

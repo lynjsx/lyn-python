@@ -21,8 +21,10 @@ BOOL_ATTRS: frozenset[str] = frozenset(
 )
 
 URL_ATTRS: frozenset[str] = frozenset(
-    {"href", "xlink:href", "src", "action", "formaction", "poster", "cite"}
+    {"href", "xlink:href", "src", "action", "formaction", "poster", "cite", "data", "codebase"}
 )
+# Attributes whose value is parsed as a whole HTML document: escaping can't make an untrusted value safe.
+HTML_ATTRS: frozenset[str] = frozenset({"srcdoc"})
 
 SAFE_SCHEMES: frozenset[str] = frozenset({"http", "https", "mailto", "tel", "sms", "blob"})
 STRING_BOOLEANS: frozenset[str] = frozenset({"draggable", "spellcheck", "contenteditable"})
@@ -129,6 +131,13 @@ class RawHtml:
 
         if val is True:
             return f" {name}"
+
+        if lower in HTML_ATTRS:
+            if not isinstance(val, cls):
+                from ..errors import LynError
+
+                raise LynError(f"{name}= is HTML: pass raw_html(...) for trusted markup, never user data")
+            return f' {name}="{cls.escape(val.html)}"'
 
         val_str = str(val)
         if lower in URL_ATTRS:

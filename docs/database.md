@@ -53,6 +53,7 @@ from lyn import Db, Live
 class Note(Db.Model):
     table_name = "notes"
     live_channel = "notes"
+    fillable = ("body",)   # the columns create() / update_by_id() may write (see Mass assignment below)
 
 Live.channel("notes", lambda _user=None: True)
 
@@ -63,6 +64,20 @@ Note.destroy(note["id"])
 ```
 
 Reads inside `live(Note.all())` automatically record the channel `"notes"` for zero-config realtime subscriptions!
+
+### Mass assignment (`fillable` / `guarded`)
+
+`create()` and `update_by_id()` write only the columns a model allows, so `User.create(request.params)` can't set
+`is_admin` or `id`:
+
+- `fillable = ("body", "done")`: only these columns. Any other key raises `Db.Error`.
+- `guarded = ("is_admin",)`: every column but these. Set `guarded = ()` to allow every column.
+- With neither set (the default is `guarded = ("*",)`), `create()` and `update_by_id()` raise `Db.Error`
+  naming the model.
+
+Keys are compared by the column they actually write, after the same clean-up identifier quoting applies, so
+`" is_admin"` and `"is-admin"` count as `is_admin`. The query builder (`Db.table(...).insert(...)`) is not
+affected: it writes what you give it.
 
 ## Schema Migrations (`Db.Migrator`)
 

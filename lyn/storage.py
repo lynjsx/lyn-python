@@ -17,8 +17,16 @@ class LocalDisk:
     def __init__(self, *, root: str, public_prefix: str = "/uploads", secret: str | None = None) -> None:
         self.root = os.path.abspath(str(root))
         self.public_prefix = str(public_prefix).rstrip("/")
-        self._secret = secret or os.environ.get("LYN_APP_SECRET") or "lyn-dev-storage-secret"
+        # None: a key derived from the app secret (Auth.derived_key("storage")), looked up when a URL is signed.
+        self._secret = secret or None
         os.makedirs(self.root, exist_ok=True)
+
+    def _signing_key(self) -> bytes:
+        from .auth import Auth
+
+        if self._secret:
+            return hmac.new(self._secret.encode("utf-8"), b"lyn:storage", hashlib.sha256).digest()
+        return Auth.derived_key("storage")
 
     def put(self, key: str, content: bytes | str | Any) -> str:
         path = self._safe_path(key)
@@ -68,7 +76,7 @@ class LocalDisk:
     def signed_url(self, key: str, *, expires: int = 3600) -> str:
         exp = int(time.time()) + int(expires)
         clean = str(key).lstrip("/")
-        sig = hmac.new(self._secret.encode("utf-8"), f"{clean}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+        sig = hmac.new(self._signing_key(), f"{clean}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{self.url(clean)}?expires={exp}&sig={sig}"
 
     def verify_signed_url(self, key: str, expires: int | str, sig: str) -> bool:
@@ -79,7 +87,7 @@ class LocalDisk:
         if time.time() > exp:
             return False
         clean = str(key).lstrip("/")
-        expected = hmac.new(self._secret.encode("utf-8"), f"{clean}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+        expected = hmac.new(self._signing_key(), f"{clean}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, str(sig))
 
     def _safe_path(self, key: str) -> str:

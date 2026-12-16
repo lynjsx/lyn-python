@@ -21,9 +21,11 @@ from lyn import Service, Env
 Service.register(
     "billing",
     Env.get("BILLING_SERVICE_URL", "http://127.0.0.1:8081"),
-    secret=Env.get("LYN_SERVICE_SECRET", "shared-hmac-secret"),
+    secret=Env.require("LYN_SERVICE_SECRET"),  # never a fallback: anyone who knows it can call the node
 )
 ```
+
+Set the same `LYN_SERVICE_SECRET` on every node (or call `Service.set_secret(...)` on the receiving one).
 
 Start split workers via CLI:
 
@@ -35,7 +37,17 @@ lynpy serve --port 8080
 lynpy serve --port 8081 --split=billing
 ```
 
-Every cross-service call is signed with HMAC-SHA256 (`X-Lyn-Service-Sig`) and verified via `Service.verify_signature(body, sig, secret)`.
+### How mesh calls are secured
+
+- The calling node checks `@auth`, `@rate_limit` and the RPC guard as usual, then sends the function, its
+  arguments, the calling user, a timestamp and a nonce, signed with HMAC-SHA256 (`X-Lyn-Service-Sig`).
+- The service node checks the signature, refuses calls more than 60 seconds old or whose nonce it has already
+  seen (replays), and runs the function as the forwarded user, so `@auth("ability")` works on the node too.
+  A user that isn't a dict is forwarded as `user.to_dict()`, or `{"id": user.id}`.
+- On a node started with `--split=billing`, the `@service("billing")` functions refuse direct calls from
+  browsers (403): only signed mesh calls reach them. Without `LYN_SERVICE_SECRET` the node accepts no mesh
+  calls (503), and `Service.call` refuses to send unsigned ones.
+- Still keep service nodes on a private network: the signature proves who called, but the node is an RPC server.
 
 ## Domain Event Bus (`lyn.Events`)
 

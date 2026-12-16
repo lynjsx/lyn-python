@@ -17,16 +17,28 @@ def upload_attachment(file):
         allowed_types=["image/*", "application/pdf", "text/plain"],
         extensions=["png", "jpg", "jpeg", "webp", "pdf", "txt"],
     )
-    key = Storage.disk("local").put(f"attachments/{file.filename}", file)
-    return {"ok": True, "key": key, "url": Storage.disk("local").url(key)}
+    # Store under a random name: the client's file name is for display only.
+    key = Storage.disk("local").put(f"attachments/{file.safe_name()}", file)
+    return {"ok": True, "key": key, "name": file.filename, "url": Storage.disk("local").url(key)}
 ```
+
+`file.content_type` and `file.filename` are whatever the client sent. `validate()` doesn't rely on them alone:
+
+- `file.detected_type` reads the type from the content's first bytes (PNG, JPEG, GIF, WebP, PDF, ZIP, MP4,
+  SVG, HTML, plain text), or is `None` when it can't tell.
+- `allowed_types=` must match both the declared type and, when known, the detected one. A file declared as an
+  image whose bytes aren't a known image format is refused.
+- Content that would run script if served from your site (HTML, SVG, XML) is refused unless you allow that type
+  by its exact name (`"image/svg+xml"`), not through `"image/*"`.
+- `file.filename` is reduced to a bare name (no directories, either slash, and no leading dots or control
+  characters). `file.safe_name()` gives a random name with an extension that fits the detected content.
 
 ## Local Disk Storage (`Storage.LocalDisk`)
 
 ```python
 from lyn import Storage
 
-disk = Storage.LocalDisk(root="uploads", public_prefix="/uploads", secret="my-secret")
+disk = Storage.LocalDisk(root="uploads", public_prefix="/uploads")  # signs with Auth.derived_key("storage")
 Storage.register("local", disk)
 
 disk.put("docs/readme.txt", b"hello")
@@ -37,7 +49,8 @@ files = disk.list("docs")
 temp_url = disk.signed_url("docs/readme.txt", expires=600)
 ```
 
-`LocalDisk` rejects `..` traversal attempts automatically.
+`LocalDisk` rejects `..` traversal attempts automatically. Signed URLs use a key derived from the app secret
+(`LYN_APP_SECRET`, see [Auth](auth-and-middleware.md)), or from `secret=` when given. There is no built-in default.
 
 ## Pure-Python AWS SigV4 S3 / Cloudflare R2 / MinIO (`Storage.S3Disk`)
 

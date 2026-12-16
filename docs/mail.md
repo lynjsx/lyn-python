@@ -44,6 +44,21 @@ Mail.use(
 )
 ```
 
+`use_tls=True` (STARTTLS, port 587) and `use_ssl=True` (port 465) verify the server's certificate and host name
+with `ssl.create_default_context()`; pass `ssl_context=` to use your own (a private CA, say). If the server
+doesn't offer STARTTLS, sending fails rather than going on in plain text. The driver also refuses to send a
+username and password over an unencrypted connection unless the host is loopback (a local relay such as
+Mailpit), or you set `allow_plaintext_auth=True`.
+
+## Addresses with display names
+
+Build `"Name <email>"` strings with `Mail.address(name, email)`. It quotes the name, so a user-supplied name such
+as `Eve, <x@evil.com>` can't add a recipient:
+
+```python
+Mail.deliver(to=Mail.address(user["name"], user["email"]), subject="Welcome", text="Hi!")
+```
+
 ## Testing Emails (`Mail.fake()`)
 
 ```python

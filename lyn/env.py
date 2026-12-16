@@ -71,6 +71,12 @@ class Env:
         return str(val).strip().lower() in ("1", "true", "yes", "on")
 
     @classmethod
+    def is_production(cls) -> bool:
+        """True when `LYN_ENV` or `APP_ENV` is `production` / `prod`."""
+        val = (os.environ.get("LYN_ENV") or os.environ.get("APP_ENV") or "").strip().lower()
+        return val in ("production", "prod")
+
+    @classmethod
     def require(cls, key: str) -> str:
         val = cls.get(key)
         if val is None:

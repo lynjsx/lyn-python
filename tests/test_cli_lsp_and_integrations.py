@@ -75,7 +75,7 @@ class CliLspStudioIntegrationsTest(unittest.TestCase):
             cfg = Config.load_file(TASKBOARD_DIR)
             cfg.studio = True
             app = App(Project(cfg))
-            tester = AppTester(app)
+            tester = AppTester(app).with_header("X-Lyn-Studio", "1")
 
             tester.get("/_lyn/studio").assert_ok().assert_see("Lyn Studio")
             ov = tester.get("/_lyn/studio/api/overview").assert_ok()

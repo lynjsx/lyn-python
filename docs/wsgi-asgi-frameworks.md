@@ -22,6 +22,11 @@ app = AsgiApp(".")
 # uvicorn asgi:app --host 0.0.0.0 --port 8000
 ```
 
+Lyn's request handling is synchronous (no `async`/`await` in app code), so the ASGI app runs each request in a
+worker thread (`asyncio.to_thread`), and pulls `live()` SSE streams in threads too. A slow handler or an open
+SSE stream never blocks the event loop, and a stream stops when its client disconnects. Request bodies larger
+than `max_body_bytes` (16 MiB by default) get HTTP 413, under WSGI, ASGI and the dev server alike.
+
 ## 3. FastAPI & Starlette
 
 Mount Lyn's runtime endpoints (`/_lyn/assets`, `/_lyn/rpc`, `/_lyn/live`, `/_lyn/studio`) and embed `.lynpy` islands directly into FastAPI HTML responses:

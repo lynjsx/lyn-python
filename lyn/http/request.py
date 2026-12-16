@@ -7,7 +7,27 @@ import re
 from typing import Any
 from urllib.parse import parse_qs
 
+from ..errors import RpcError
 from .uploaded_file import UploadedFile
+
+DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
+
+
+class PayloadTooLarge(RpcError):
+    """The request body is bigger than `Config.max_body_bytes` (HTTP 413)."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"Request body exceeds {int(limit)} bytes", 413)
+
+
+def media_type(content_type: str) -> str:
+    """The MIME type essence of a Content-Type header: `text/plain; charset=json` -> `text/plain`."""
+    return str(content_type or "").split(";", 1)[0].strip().lower()
+
+
+def is_json_type(content_type: str) -> bool:
+    mt = media_type(content_type)
+    return mt == "application/json" or (mt.startswith("application/") and mt.endswith("+json"))
 
 _BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
 _CD_NAME_RE = re.compile(r'\bname="([^"]+)"')
@@ -24,8 +44,10 @@ class Request:
         headers: dict[str, str] | None = None,
         body: bytes = b"",
         remote_ip: str = "127.0.0.1",
+        scheme: str = "http",
     ) -> None:
         self.method: str = str(method).upper()
+        self.scheme: str = str(scheme or "http").lower()
         self.path: str = path or "/"
         self.query_string: str = query_string or ""
         self.headers: dict[str, str] = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -49,16 +71,20 @@ class Request:
         headers: dict[str, str] | None = None,
         body: bytes | str = b"",
         remote_ip: str = "127.0.0.1",
+        scheme: str = "http",
     ) -> Request:
         if "?" in path:
             p, qs = path.split("?", 1)
         else:
             p, qs = path, ""
         raw_body = body.encode("utf-8") if isinstance(body, str) else bytes(body)
-        return cls(method=method, path=p, query_string=qs, headers=headers, body=raw_body, remote_ip=remote_ip)
+        return cls(
+            method=method, path=p, query_string=qs, headers=headers, body=raw_body, remote_ip=remote_ip, scheme=scheme
+        )
 
     @classmethod
-    def from_wsgi(cls, environ: dict[str, Any]) -> Request:
+    def from_wsgi(cls, environ: dict[str, Any], *, max_body_bytes: int | None = DEFAULT_MAX_BODY_BYTES) -> Request:
+        """Builds a Request from a WSGI environ; raises PayloadTooLarge past `max_body_bytes` (None: no limit)."""
         headers: dict[str, str] = {}
         if environ.get("CONTENT_TYPE"):
             headers["content-type"] = str(environ["CONTENT_TYPE"])
@@ -72,11 +98,18 @@ class Request:
             length = int(environ.get("CONTENT_LENGTH") or 0)
         except ValueError:
             length = 0
+        if max_body_bytes is not None and length > max_body_bytes:
+            raise PayloadTooLarge(max_body_bytes)
         wsgi_in = environ.get("wsgi.input")
-        if wsgi_in is not None:
-            raw_body = wsgi_in.read(length) if length > 0 else wsgi_in.read()
-        else:
+        if wsgi_in is None:
             raw_body = b""
+        elif length > 0:
+            raw_body = wsgi_in.read(length)
+        else:
+            # No length given (chunked): read at most one byte past the limit, to tell a body that is too big.
+            raw_body = wsgi_in.read(max_body_bytes + 1) if max_body_bytes is not None else wsgi_in.read()
+        if max_body_bytes is not None and raw_body and len(raw_body) > max_body_bytes:
+            raise PayloadTooLarge(max_body_bytes)
 
         return cls(
             method=str(environ.get("REQUEST_METHOD", "GET")),
@@ -85,6 +118,7 @@ class Request:
             headers=headers,
             body=raw_body or b"",
             remote_ip=str(environ.get("REMOTE_ADDR", "127.0.0.1")),
+            scheme=str(environ.get("wsgi.url_scheme", "http")),
         )
 
     @classmethod
@@ -105,6 +139,7 @@ class Request:
             headers=headers,
             body=body,
             remote_ip=remote_ip,
+            scheme=str(scope.get("scheme") or "http"),
         )
 
     def header(self, name: str, default: str = "") -> str:
@@ -113,6 +148,21 @@ class Request:
     @property
     def content_type(self) -> str:
         return self.header("content-type", "")
+
+    @property
+    def media_type(self) -> str:
+        """The Content-Type's MIME type alone, lowercased (`application/json`)."""
+        return media_type(self.content_type)
+
+    @property
+    def is_json(self) -> bool:
+        return is_json_type(self.content_type)
+
+    @property
+    def is_secure(self) -> bool:
+        """True for HTTPS, also behind a proxy that sets `X-Forwarded-Proto: https`."""
+        fwd = self.header("x-forwarded-proto").split(",", 1)[0].strip().lower()
+        return self.scheme == "https" or fwd == "https"
 
     @property
     def query(self) -> dict[str, str]:
@@ -155,10 +205,10 @@ class Request:
     @property
     def params(self) -> dict[str, Any]:
         out: dict[str, Any] = dict(self.query)
-        ct = self.content_type.lower()
-        if "json" in ct and isinstance(self.json, dict):
+        ct = self.media_type
+        if self.is_json and isinstance(self.json, dict):
             out.update(self.json)
-        elif "multipart/form-data" in ct or "application/x-www-form-urlencoded" in ct:
+        elif ct in ("multipart/form-data", "application/x-www-form-urlencoded"):
             self._parse_form_if_needed()
             out.update(self._fields_cache)
         return out
@@ -168,15 +218,15 @@ class Request:
             return
         self._form_parsed = True
         ct = self.content_type
-        low_ct = ct.lower()
+        low_ct = self.media_type
 
-        if "application/x-www-form-urlencoded" in low_ct:
+        if low_ct == "application/x-www-form-urlencoded":
             parsed = parse_qs(self.body.decode("utf-8", errors="replace"), keep_blank_values=True)
             for k, vals in parsed.items():
                 self._fields_cache[k] = vals[-1]
             return
 
-        if "multipart/form-data" in low_ct:
+        if low_ct == "multipart/form-data":
             m = _BOUNDARY_RE.search(ct)
             if not m:
                 return

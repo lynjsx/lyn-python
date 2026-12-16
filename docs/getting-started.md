@@ -63,7 +63,11 @@ my-app/
 | `cache` | `".lyn-cache"` | Output directory for `lynpy cache` precompiled `.py`/`.js` |
 | `navigation` | `"spa"` | `"spa"` for in-place page swaps or `"mpa"` for full page loads |
 | `bootstrap` | `null` | Optional Python file executed once on startup |
-| `public` | `"public"` | Directory served as static assets |
+| `public` | `"public"` | Directory served as static assets (dotfiles such as `.env` are never served, except `/.well-known/`) |
+| `studio` | on with hot reload | Enable Lyn Studio at `studio_path`; it answers only loopback requests (see [Studio](studio-lsp-testing.md)) |
+| `studio_hosts` | `[]` | Extra `Host` names Studio answers on, besides `localhost`, `127.0.0.1` and `[::1]` |
+| `debug` | on with hot reload | Put real exception messages in 500 responses. Off: clients see `Internal Server Error` and the error is logged |
+| `max_body_bytes` | `16777216` | Largest request body read; bigger requests get HTTP 413 |
 
 ## Environment Variables (`lyn.Env`)
 

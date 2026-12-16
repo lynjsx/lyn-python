@@ -68,7 +68,7 @@ class QueueManager:
                     ):
                         return existing["id"]
 
-            jid = f"job_{secrets.token_hex(6)}"
+            jid = f"job_{secrets.token_hex(16)}"
             rec: dict[str, Any] = {
                 "id": jid,
                 "name": str(name),

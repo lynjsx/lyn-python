@@ -72,6 +72,7 @@ class Project:
         self.server_registry = ServerRegistry()
         self.server_registry.guard = self.config.rpc_guard
         self.server_registry.auth_resolver = self.config.auth_resolver
+        self.server_registry.config = self.config
         self._bootstrap_loaded = False
         self._lock = threading.RLock()
         self.refresh()
@@ -280,6 +281,7 @@ class Project:
         self.server_registry = ServerRegistry()
         self.server_registry.guard = self.config.rpc_guard
         self.server_registry.auth_resolver = self.config.auth_resolver
+        self.server_registry.config = self.config
 
         pages_dir = self.config.pages_path
         layouts_by_dir: dict[str, tuple[types.ModuleType, str]] = {}

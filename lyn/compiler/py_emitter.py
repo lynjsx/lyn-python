@@ -11,6 +11,7 @@ import textwrap
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..errors import CompileError
 from .analyzer import ComponentDef, FileAnalysis, FunctionDef
 from .jsx_ast import (
     VOID_TAGS,
@@ -433,6 +434,17 @@ class PyEmitter:
 
             if attr.name == "key":
                 continue
+
+            if attr.kind == "expr" and attr.name.lower().startswith("on"):
+                # `onclick={x}` isn't an event binding (that's `onClick`): it would put the value in the page as
+                # script to run.
+                raise CompileError(
+                    f"<{tag} {attr.name}={{...}}>: lowercase on* attributes run their value as script; "
+                    f"use on{attr.name[2:3].upper()}{attr.name[3:]}={{handler}}",
+                    self._analysis.file,
+                    attr.line,
+                    attr.col,
+                )
 
             html_name = "class" if attr.name == "className" else ("for" if attr.name == "htmlFor" else attr.name)
 

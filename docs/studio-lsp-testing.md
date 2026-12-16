@@ -2,9 +2,24 @@
 
 ## Lyn Studio (`/_lyn/studio`)
 
-Automatically enabled in development (`lynpy serve`) or via `Config.studio = True`. Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme support:
+Automatically enabled in development (`lynpy serve`) or via `Config.studio = True`.
 
-- **Overview & Redacted ENV**: Python runtime version, `.lynpy` file counts, static vs interactive component counts, and secret-redacted `LYN_*` / `PYTHON*` / `FLASK_*` / `DJANGO_*` environment variables.
+Studio answers only this machine. Any other request gets a 404, as if Studio were off:
+
+- The client must be loopback (`127.0.0.1` / `::1`), and the request must not have come through a proxy
+  (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` set).
+- The `Host` header must be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. That stops DNS rebinding,
+  where a page on another site gets its name pointed at your machine. Add other names with
+  `"studio_hosts": ["dev.internal"]` in `lyn.json`.
+- Studio's API calls must carry `X-Lyn-Studio: 1`, and POSTs must be JSON. Other websites can't send either
+  without a CORS preflight, which Studio never grants.
+
+So `lynpy serve --host 0.0.0.0` (in Docker, say) serves the app to the network but not Studio. Open Studio
+from the machine itself, or forward the port over SSH.
+
+Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme support:
+
+- **Overview & Redacted ENV**: Python runtime version, `.lynpy` file counts, static vs interactive component counts, and secret-redacted (any name containing `SECRET`, `TOKEN`, `PASS`, `KEY`, `AUTH`, `URL`, `SALT`, ...) `LYN_*` / `PYTHON*` / `FLASK_*` / `DJANGO_*` environment variables.
 - **Routes & Interactive RPC Playground**: Inspect pages, JSON endpoints, and invoke any registered Python Server Function with JSON arguments directly from the browser.
 - **Realtime Live Hub Monitor**: View authorized channel patterns, cursor position, recent events, and broadcast test notifications.
 - **Jobs & Queue Monitor**: Live counts of queued, running, completed, and failed jobs with percent progress.

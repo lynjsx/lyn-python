@@ -9,7 +9,9 @@ from lyn import Queue, Live
 
 # Optional: persist jobs as JSON files across restarts
 Queue.use_directory(".lyn-cache/jobs")
-Live.channel("job:*", lambda _user=None: True)
+# A job's progress (and result) goes to the channel "job:<id>". Job ids are 128-bit random, but authorize the
+# channel for the user who started the job rather than for everyone, e.g. by keeping job ids in their session:
+Live.channel("job:*", lambda user, ch: user is not None and ch[4:] in user.get("jobs", []))
 
 @Queue.define("export_csv", max_attempts=3)
 def export_csv(payload, job):

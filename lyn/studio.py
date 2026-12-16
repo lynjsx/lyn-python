@@ -7,6 +7,7 @@ live Request Profiler, and `lynpy check` Compiler Diagnostics.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import platform
@@ -21,7 +22,13 @@ from .queue import Queue
 from .runtime.live_hub import LiveHub
 from .version import VERSION
 
-SECRET_ENV_RE = re.compile(r"(?:SECRET|TOKEN|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|DATABASE_URL)", re.IGNORECASE)
+SECRET_ENV_RE = re.compile(
+    r"(?:SECRET|TOKEN|PASS|PWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|URL|URI|SALT|SIGNATURE|CERT|COOKIE|SESSION)",
+    re.IGNORECASE,
+)
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# Headers a reverse proxy adds: Studio is never served through one, even one on this machine.
+PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
 ENV_PREFIXES = ("LYN_", "PYTHON", "FLASK_", "DJANGO_", "FASTAPI_", "UVICORN_", "PORT", "HOST")
 
 
@@ -61,14 +68,57 @@ class Studio:
         self._project = project
         self._profiler = profiler
 
+    def allows(self, req: Request) -> bool:
+        """Studio answers only this machine: a loopback client, a loopback (or listed) Host, and no proxy.
+
+        The Host check stops DNS rebinding (a page on evil.example whose name now points at 127.0.0.1);
+        the proxy check stops a reverse proxy on this machine from passing on requests from anywhere.
+        """
+        cfg = self._project.config
+        try:
+            ip = ipaddress.ip_address(str(req.remote_ip).split("%", 1)[0])
+            mapped = getattr(ip, "ipv4_mapped", None)
+            loopback = ip.is_loopback or bool(mapped is not None and mapped.is_loopback)
+        except ValueError:
+            loopback = False
+        if not loopback:
+            return False
+        if any(req.header(h) for h in PROXY_HEADERS):
+            return False
+        host = req.header("host").strip().lower()
+        if not host:
+            return True
+        if host.startswith("["):
+            hostname = host[1 : host.find("]")] if "]" in host else host
+        else:
+            hostname = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+        allowed = LOOPBACK_HOSTS | {h.strip().lower() for h in cfg.studio_hosts}
+        return hostname in allowed or hostname.endswith(".localhost")
+
     def handle(self, req: Request) -> Response:
+        if not self.allows(req):
+            return Response.text("Not Found", status=404)
         base = self._project.config.studio_path.rstrip("/")
         sub = req.path[len(base) :] if req.path.startswith(base) else req.path
         if not sub:
             sub = "/"
+        if sub.startswith("/api/"):
+            # A custom header forces a CORS preflight, which other sites can't pass: no cross-site calls.
+            if req.header("x-lyn-studio") != "1":
+                return Response.json({"ok": False, "error": "Missing X-Lyn-Studio header"}, status=403)
+            if req.method == "POST" and not req.is_json:
+                return Response.json({"ok": False, "error": "Studio requires application/json"}, status=415)
 
         if req.method == "GET" and sub == "/":
-            return Response.html(self._render_html(base), headers={"cache-control": "no-store"})
+            return Response.html(
+                self._render_html(base),
+                headers={
+                    "cache-control": "no-store",
+                    "x-frame-options": "DENY",
+                    "content-security-policy": "frame-ancestors 'none'",
+                    "referrer-policy": "no-referrer",
+                },
+            )
         if req.method == "GET" and sub == "/api/overview":
             return Response.json(self._overview_payload())
         if req.method == "GET" and sub == "/api/routes":
@@ -76,7 +126,7 @@ class Studio:
         if req.method == "GET" and sub == "/api/live":
             return Response.json(self._live_payload())
         if req.method == "POST" and sub == "/api/live/notify":
-            data = req.json or {}
+            data = req.json if isinstance(req.json, dict) else {}
             ch = str(data.get("channel", "")).strip()
             if not ch:
                 return Response.json({"ok": False, "error": "Channel required"}, status=400)
@@ -432,7 +482,7 @@ async function renderProfiler(sub) {{
   const entries = d.entries || [];
   setSidebar(`<div class="side-group">Request Profiler</div><button class="nav active" onclick="renderProfiler('all')"><span>All Requests</span><span class="nav-count">${{entries.length}}</span></button>`);
   setMain(`<h1>Request Profiler <button class="btn sec" id="prof-clear">Clear Log</button></h1><div class="card"><table><thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Status</th><th>Duration</th></tr></thead><tbody>${{entries.map(e=>`<tr><td><code>${{esc(e.time)}}</code></td><td><span class="badge b-get">${{esc(e.method)}}</span></td><td><code>${{esc(e.path)}}</code></td><td><span class="badge ${{e.status<400?'b-get':'b-err'}}">${{e.status}}</span></td><td><code>${{e.durationMs}} ms</code></td></tr>`).join('')||'<tr><td colspan="5" class="muted">No requests recorded.</td></tr>'}}</tbody></table></div>`);
-  document.getElementById('prof-clear').onclick = async () => {{ await api('profiler/clear', {{method:'POST'}}); renderProfiler(sub); }};
+  document.getElementById('prof-clear').onclick = async () => {{ await api('profiler/clear', {{method:'POST', body:'{{}}'}}); renderProfiler(sub); }};
 }}
 async function renderDiagnostics(sub) {{
   activeSub = sub;

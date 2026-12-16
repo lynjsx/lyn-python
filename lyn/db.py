@@ -56,7 +56,8 @@ class Connection:
             if self.native is not None:
                 cur = self.native.cursor()
                 cur.execute(sql, tuple(params))
-                if hasattr(self.native, "commit"):
+                # Inside transaction() the commit waits for the end of the block, so the block stays atomic.
+                if not self._in_tx and hasattr(self.native, "commit"):
                     self.native.commit()
                 return int(getattr(cur, "lastrowid", 0) or 0)
 
@@ -86,14 +87,21 @@ class Connection:
     def transaction(self, *, immediate: bool = False) -> Iterator[Connection]:
         with self._lock:
             if self.native is not None:
+                if self._in_tx:
+                    # Nested block: part of the outer transaction, which commits or rolls back as a whole.
+                    yield self
+                    return
+                self._in_tx = True
                 try:
                     yield self
                     if hasattr(self.native, "commit"):
                         self.native.commit()
-                except Exception:
+                except BaseException:
                     if hasattr(self.native, "rollback"):
                         self.native.rollback()
                     raise
+                finally:
+                    self._in_tx = False
                 return
 
             conn = self._ensure_sqlite()
@@ -242,6 +250,42 @@ class Model:
     table_name: str = ""
     live_channel: str | None = None
     connection_name: str = "default"
+    # Columns create()/update_by_id() may write from a dict. Set this (or `guarded`) on every model.
+    fillable: tuple[str, ...] | list[str] | None = None
+    # Columns create()/update_by_id() never write from a dict. "*" (the default) refuses every column, so a
+    # model that sets neither list can't be written from a request by mistake; `guarded = ()` opens it fully.
+    guarded: tuple[str, ...] | list[str] = ("*",)
+
+    @classmethod
+    def _assignable(cls, attrs: dict[str, Any]) -> dict[str, Any]:
+        """`attrs` checked against `fillable` / `guarded`, by the column name each key really writes.
+
+        Keys are compared after the same clean-up `quote_ident` applies, so `" is_admin"` or `"is-admin"` count as
+        `is_admin`. A refused key raises DbError rather than being dropped without a word.
+        """
+        if not isinstance(attrs, dict):
+            raise DbError("Model attributes must be a dict")
+        guarded = {_IDENT_RE.sub("", str(c)).lower() if c != "*" else "*" for c in (cls.guarded or ())}
+        fillable = None if cls.fillable is None else {_IDENT_RE.sub("", str(c)).lower() for c in cls.fillable}
+        if fillable is None and "*" in guarded:
+            raise DbError(
+                f"{cls.__name__} sets neither `fillable` nor `guarded`: list the columns create()/update_by_id() "
+                "may write in `fillable` (or set `guarded = ()` to allow every column)"
+            )
+        out: dict[str, Any] = {}
+        seen: set[str] = set()
+        for key, val in attrs.items():
+            col = _IDENT_RE.sub("", str(key))
+            low = col.lower()
+            if not col:
+                raise DbError(f"Invalid column name {key!r}")
+            if low in seen:
+                raise DbError(f"Column '{col}' given twice")
+            if low in guarded or (fillable is not None and low not in fillable):
+                raise DbError(f"Column '{col}' is not mass-assignable on {cls.__name__}")
+            seen.add(low)
+            out[col] = val
+        return out
 
     @classmethod
     def _table(cls) -> str:
@@ -271,6 +315,7 @@ class Model:
 
     @classmethod
     def create(cls, attrs: dict[str, Any]) -> dict[str, Any]:
+        attrs = cls._assignable(attrs)
         row_id = cls.query().insert(attrs)
         cls._broadcast("create", row_id)
         found = cls.find(row_id) if row_id else None
@@ -278,6 +323,7 @@ class Model:
 
     @classmethod
     def update_by_id(cls, row_id: Any, attrs: dict[str, Any]) -> dict[str, Any] | None:
+        attrs = cls._assignable(attrs)
         cls.query().where("id", row_id).update(attrs)
         cls._broadcast("update", row_id)
         return cls.find(row_id)

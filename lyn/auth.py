@@ -8,15 +8,25 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
+import threading
 import time
 import urllib.parse
 from typing import Any, Callable
 
+from .env import Env
+from .errors import LynError
+
+log = logging.getLogger("lyn")
+
 
 class Auth:
+    PASSWORD_ITERATIONS = 600_000
     _secret: str | None = None
+    _generated: str | None = None
+    _gen_lock = threading.Lock()
 
     @classmethod
     def set_secret(cls, value: str) -> None:
@@ -24,10 +34,33 @@ class Auth:
 
     @classmethod
     def secret(cls) -> str:
-        return cls._secret or os.environ.get("LYN_APP_SECRET") or "lyn-dev-secret-change-in-production"
+        """The app secret: `Auth.set_secret()`, else `LYN_APP_SECRET`.
+
+        With neither, production (`LYN_ENV` / `APP_ENV` = production) raises; anywhere else a random secret is
+        made for this process, so nothing is ever signed with a key anyone could know.
+        """
+        configured = cls._secret or os.environ.get("LYN_APP_SECRET")
+        if configured:
+            return configured
+        if Env.is_production():
+            raise LynError("LYN_APP_SECRET is not set: refusing to sign sessions or URLs in production")
+        with cls._gen_lock:
+            if cls._generated is None:
+                cls._generated = secrets.token_hex(32)
+                log.warning(
+                    "LYN_APP_SECRET is not set: using a random secret for this process, "
+                    "so sessions and signed URLs end when it stops"
+                )
+            return cls._generated
 
     @classmethod
-    def hash_password(cls, password: str, *, iterations: int = 100_000) -> str:
+    def derived_key(cls, purpose: str) -> bytes:
+        """A key for one purpose (`session`, `storage`, ...), so a signature made for one is never valid for another."""
+        return hmac.new(cls.secret().encode("utf-8"), f"lyn:{purpose}".encode("utf-8"), hashlib.sha256).digest()
+
+    @classmethod
+    def hash_password(cls, password: str, *, iterations: int | None = None) -> str:
+        iterations = cls.PASSWORD_ITERATIONS if iterations is None else iterations
         salt = secrets.token_hex(16)
         dk = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt.encode("utf-8"), int(iterations), dklen=32)
         return f"pbkdf2${int(iterations)}${salt}${dk.hex()}"
@@ -47,12 +80,24 @@ class Auth:
             return False
 
     @classmethod
+    def needs_rehash(cls, stored: str, *, iterations: int | None = None) -> bool:
+        """True if `stored` was hashed with fewer iterations than today's default: hash the password again at login."""
+        target = cls.PASSWORD_ITERATIONS if iterations is None else int(iterations)
+        parts = str(stored).split("$")
+        if len(parts) != 4 or parts[0] != "pbkdf2":
+            return True
+        try:
+            return int(parts[1]) < target
+        except ValueError:
+            return True
+
+    @classmethod
     def encode_session(cls, payload: dict[str, Any], *, ttl: int = 86_400) -> str:
         data = dict(payload)
         data["_exp"] = int(time.time()) + int(ttl)
         raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
         b64 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-        sig = hmac.new(cls.secret().encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+        sig = hmac.new(cls.derived_key("session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{b64}.{sig}"
 
     @classmethod
@@ -63,16 +108,36 @@ class Auth:
             b64, sig = str(token).split(".", 1)
             if not b64 or not sig:
                 return None
-            expected = hmac.new(cls.secret().encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+            expected = hmac.new(cls.derived_key("session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
             if not hmac.compare_digest(sig, expected):
                 return None
             pad = "=" * (-len(b64) % 4)
             parsed = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
-            if parsed.get("_exp") and time.time() > float(parsed["_exp"]):
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("_exp"), (int, float)):
+                return None
+            if time.time() > float(parsed["_exp"]):
                 return None
             return parsed
+        except LynError:
+            raise
         except Exception:
             return None
+
+    @classmethod
+    def session_cookie(
+        cls,
+        token: str,
+        *,
+        name: str = "lyn_session",
+        ttl: int = 86_400,
+        secure: bool = True,
+        same_site: str = "Lax",
+    ) -> str:
+        """A `Set-Cookie` value for a session token: HttpOnly, SameSite=Lax and Secure by default."""
+        parts = [f"{name}={token}", "Path=/", f"Max-Age={int(ttl)}", "HttpOnly", f"SameSite={same_site}"]
+        if secure:
+            parts.append("Secure")
+        return "; ".join(parts)
 
     @classmethod
     def generate_csrf_token(cls) -> str:

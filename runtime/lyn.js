@@ -21,7 +21,9 @@
     'multiple', 'hidden', 'open', 'autofocus', 'novalidate'
   ]);
   // As Lyn\Runtime\Html: attributes holding a URL (see safeUrl), and those whose values are "true" and "false"
-  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite']);
+  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'data', 'codebase']);
+  // Attributes parsed as a whole HTML document (as lyn.runtime.raw_html.HTML_ATTRS): never set from data.
+  const HTML_ATTRS = new Set(['srcdoc']);
   const SAFE_SCHEMES = new Set(['http', 'https', 'mailto', 'tel', 'sms', 'blob']);
   const STRING_BOOLEANS = new Set(['draggable', 'spellcheck', 'contenteditable']);
 
@@ -196,6 +198,11 @@
       } else {
         el.setAttribute('class', cls);
       }
+      return;
+    }
+
+    if (HTML_ATTRS.has(lower)) {
+      report(new Error(attrName + '= is HTML and is never set from browser data'), null, 'attribute');
       return;
     }
 

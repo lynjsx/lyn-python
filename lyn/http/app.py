@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import math
 import os
 import queue
+import re
 import secrets
 import time
 from typing import Any, Callable, Iterable, Iterator
+from urllib.parse import urlsplit
 
 from ..config import Config
-from ..errors import RpcError, ValidationError
+from ..errors import RateLimitError, RpcError, ValidationError
 from ..project import EndpointRoute, PageRoute, Project
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
+from ..runtime.server_registry import check_auth, public_error
+from ..service import SIG_HEADER, Service
 from ..studio import RequestProfiler, Studio
-from .request import Request
+from .request import PayloadTooLarge, Request
 from .response import Response
+
+log = logging.getLogger("lyn")
 
 MIME_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -33,6 +42,43 @@ MIME_TYPES: dict[str, str] = {
     ".xml": "application/xml; charset=utf-8",
     ".woff2": "font/woff2",
 }
+
+UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# Content types a cross-site HTML form (or a fetch with no CORS preflight) can send.
+SIMPLE_BODY_TYPES = frozenset({"", "application/x-www-form-urlencoded", "multipart/form-data", "text/plain"})
+_CSRF_COOKIE_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def is_cross_site(req: Request) -> bool:
+    """True when a browser says this request came from another site.
+
+    Uses `Sec-Fetch-Site` when the browser sends it, else compares `Origin` with the request's host
+    (`Host`, or `X-Forwarded-Host` behind a proxy). Non-browser clients send neither, so they are not refused.
+    """
+    sfs = req.header("sec-fetch-site").strip().lower()
+    if sfs:
+        return sfs == "cross-site"
+    origin = req.header("origin").strip()
+    if not origin:
+        return False
+    if origin == "null":
+        return True
+    netloc = urlsplit(origin).netloc.lower()
+    hosts = {req.header("host").strip().lower()}
+    fwd = req.header("x-forwarded-host").split(",", 1)[0].strip().lower()
+    if fwd:
+        hosts.add(fwd)
+    return netloc not in hosts
+
+
+def _finite(raw: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return min(max(val, lo), hi)
 
 
 class App:
@@ -60,7 +106,10 @@ class App:
 
     # WSGI 1.0 entry point
     def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
-        req = Request.from_wsgi(environ)
+        try:
+            req = Request.from_wsgi(environ, max_body_bytes=self.project.config.max_body_bytes)
+        except PayloadTooLarge as exc:
+            return self._error_json(exc).to_wsgi(start_response)
         res = self._dispatch_with_middleware(req)
         return res.to_wsgi(start_response)
 
@@ -80,17 +129,38 @@ class App:
         if scope_type != "http":
             return
 
+        limit = self.project.config.max_body_bytes
+        for k, v in scope.get("headers") or []:
+            if bytes(k).lower() == b"content-length":
+                try:
+                    declared = int(bytes(v).decode("latin-1"))
+                except ValueError:
+                    declared = 0
+                if limit is not None and declared > limit:
+                    await self._error_json(PayloadTooLarge(limit)).to_asgi(send)
+                    return
+
         body_chunks: list[bytes] = []
+        total = 0
         while True:
             msg = await receive()
-            if msg.get("body"):
-                body_chunks.append(msg["body"])
+            if msg.get("type") == "http.disconnect":
+                return
+            chunk = msg.get("body") or b""
+            total += len(chunk)
+            if limit is not None and total > limit:
+                await self._error_json(PayloadTooLarge(limit)).to_asgi(send)
+                return
+            if chunk:
+                body_chunks.append(chunk)
             if not msg.get("more_body", False):
                 break
 
         req = Request.from_asgi(scope, b"".join(body_chunks))
-        res = self._dispatch_with_middleware(req)
-        await res.to_asgi(send)
+        # Request handling is synchronous (zero async/await in app code): run it in a worker thread so a slow
+        # handler or database call never stalls the event loop. contextvars are copied into the thread.
+        res = await asyncio.to_thread(self._dispatch_with_middleware, req)
+        await res.to_asgi(send, receive)
 
     def handle(self, req: Request) -> Response:
         return self._dispatch_with_middleware(req)
@@ -108,12 +178,28 @@ class App:
             next_fn = chain
             chain = lambda r, _mw=mw, _nxt=next_fn: _mw(r, _nxt)  # noqa: E731
 
-        res = chain(req)
+        try:
+            res = chain(req)
+            # A header holding CR/LF/NUL (say, a redirect built from user input) would split the response.
+            res.header_items()
+        except Exception as exc:
+            res = self._error_json(exc)
         cfg = self.project.config
         if cfg.studio_enabled() and not req.path.startswith(cfg.studio_path) and req.path != "/_lyn/hmr":
             ms = (time.perf_counter() - t0) * 1000.0
             self._profiler.record(method=req.method, path=req.path, status=res.status, duration_ms=ms)
         return res
+
+    def _error_json(self, exc: BaseException) -> Response:
+        """The JSON answer for an exception: its own message for errors meant for the client, a generic one else."""
+        if isinstance(exc, ValidationError):
+            return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=422)
+        if isinstance(exc, RpcError):
+            headers = {"retry-after": str(exc.retry_after)} if isinstance(exc, RateLimitError) else None
+            return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=exc.status, headers=headers)
+        log.error("Lyn request failed", exc_info=exc)
+        msg = public_error(exc, debug=self.project.config.debug_enabled())
+        return Response.json({"ok": False, "error": msg}, status=500)
 
     def _route_request(self, req: Request) -> Response:
         try:
@@ -138,6 +224,7 @@ class App:
                     headers={
                         "content-type": "application/javascript; charset=utf-8",
                         "cache-control": "public, max-age=3600",
+                        "x-content-type-options": "nosniff",
                     },
                 )
 
@@ -174,15 +261,17 @@ class App:
                     return Response.html(res["html"], status=404)
 
             return Response.html("<h1>404 Not Found</h1>", status=404)
-        except ValidationError as exc:
-            return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=422)
-        except RpcError as exc:
-            return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=exc.status)
         except Exception as exc:
-            return Response.json({"ok": False, "error": str(exc)}, status=500)
+            return self._error_json(exc)
+
+    def _resolve_user(self, req: Request) -> Any:
+        user = req.user
+        if user is None and self.project.config.auth_resolver is not None:
+            user = self.project.config.auth_resolver(req)
+        return user
 
     def _handle_rpc(self, req: Request) -> Response:
-        if "json" not in req.content_type.lower():
+        if not req.is_json:
             return Response.json({"ok": False, "error": "RPC requires application/json"}, status=415)
 
         if self.project.config.csrf_verifier is not None:
@@ -191,37 +280,44 @@ class App:
         elif req.header("x-lyn-rpc") != "1" and not req.header("x-csrf-token"):
             return Response.json({"ok": False, "error": "Missing X-Lyn-Rpc header"}, status=403)
 
+        # A signed call from another node of the service mesh: checked, then run as the user it forwards.
+        if req.header(SIG_HEADER):
+            payload = Service.verify_request(req.body, req.header(SIG_HEADER))
+            result = self.project.server_registry.dispatch(
+                payload, request=req, user=payload.get("user"), trusted=True
+            )
+            return Response.json(result, status=200)
+
         payload = req.json
         if not isinstance(payload, dict):
             return Response.json({"ok": False, "error": "Invalid JSON payload"}, status=400)
 
-        user = req.user
-        if user is None and self.project.config.auth_resolver is not None:
-            user = self.project.config.auth_resolver(req)
-        result = self.project.server_registry.dispatch(payload, request=req, user=user)
+        result = self.project.server_registry.dispatch(payload, request=req, user=self._resolve_user(req))
         return Response.json(result, status=200)
 
     def _handle_live(self, req: Request) -> Response:
         raw_ch = req.query.get("channels", "")
-        channels = [c.strip() for c in raw_ch.split(",") if c.strip()]
-        since = req.query.get("since") or req.header("last-event-id") or "0"
-        user = req.user
-        if user is None and self.project.config.auth_resolver is not None:
-            user = self.project.config.auth_resolver(req)
+        channels = list(dict.fromkeys(c.strip() for c in raw_ch.split(",") if c.strip()))[:100]
+        since = (req.query.get("since") or req.header("last-event-id") or "0").strip()
+        if not since.isdigit():
+            return Response.json({"ok": False, "error": "Invalid live cursor"}, status=400)
+        user = self._resolve_user(req)
 
         if req.query.get("stream") == "1":
             allowed = [c for c in channels if LiveHub.authorized(c, user=user)]
             allowed_set = set(allowed)
             initial = LiveHub.events_since(since, channels=allowed, user=user)
-            timeout_sec = float(req.query.get("timeout") or 25.0)
+            # A finite number of seconds, 0.05 to 30 (a NaN would make the stream never end).
+            timeout_sec = _finite(req.query.get("timeout"), 25.0, 0.05, 30.0)
 
             def sse_stream() -> Iterator[bytes]:
                 for ev in initial["events"]:
-                    yield f"id: {ev['id']}\ndata: {json.dumps(ev)}\n\n".encode("utf-8")
+                    yield f"id: {ev['id']}\ndata: {json.dumps(ev, default=str)}\n\n".encode("utf-8")
                 q: queue.Queue[LiveEvent] = queue.Queue()
                 LiveHub.register_sse_queue(q)
                 try:
-                    deadline = time.monotonic() + min(max(timeout_sec, 0.05), 30.0)
+                    deadline = time.monotonic() + timeout_sec
+                    last_ping = time.monotonic()
                     while True:
                         rem = deadline - time.monotonic()
                         if rem <= 0:
@@ -230,9 +326,16 @@ class App:
                             ev_obj = q.get(timeout=min(0.25, rem))
                             if ev_obj.channel in allowed_set:
                                 payload = ev_obj.to_dict()
-                                yield f"id: {ev_obj.id}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+                                yield f"id: {ev_obj.id}\ndata: {json.dumps(payload, default=str)}\n\n".encode("utf-8")
                         except queue.Empty:
-                            continue
+                            if time.monotonic() - last_ping >= 15.0:
+                                # A comment line: a write to a closed connection fails, ending the stream.
+                                last_ping = time.monotonic()
+                                yield b": ping\n\n"
+                            else:
+                                # Nothing to send (PEP 3333 allows an empty chunk): gives the server a chance
+                                # to notice a client that has gone (ASGI checks between chunks).
+                                yield b""
                     yield b": keepalive\n\n"
                 finally:
                     LiveHub.unregister_sse_queue(q)
@@ -254,11 +357,16 @@ class App:
         return Response.json(data, status=200, headers={"etag": etag_hdr, "cache-control": "no-cache"})
 
     def _handle_endpoint(self, route: EndpointRoute, path_params: dict[str, str], req: Request) -> Response:
-        user = req.user
-        if user is None and self.project.config.auth_resolver is not None:
-            user = self.project.config.auth_resolver(req)
-        if route.fn_def.auth is not None and user is None:
-            return Response.json({"ok": False, "error": "Authentication required"}, status=401)
+        # CSRF: a cross-site page can submit a form (or a fetch with no preflight) with the user's cookies.
+        # Refuse unsafe requests the browser marks as cross-site when their body is one a form could send.
+        if req.method in UNSAFE_METHODS and req.media_type in SIMPLE_BODY_TYPES and is_cross_site(req):
+            return Response.json({"ok": False, "error": "Cross-site request refused"}, status=403)
+
+        user = self._resolve_user(req)
+        check_auth(route.fn_def, user)
+        rl = getattr(route.fn_def, "rate_limit", None)
+        if rl is not None:
+            self.project.server_registry.rate_limiter.hit(f"route:{route.fn_def.name}", rl, req)
 
         all_inputs: dict[str, Any] = dict(req.params)
         all_inputs.update(path_params)
@@ -305,7 +413,10 @@ class App:
         return Response.json(result, status=200)
 
     def _handle_page(self, route: PageRoute, path_params: dict[str, str], req: Request) -> Response:
-        csrf = req.cookies.get("_lyn_csrf") or secrets.token_hex(16)
+        # Only a token this app made (32 hex chars) is reused; anything else a client sends is replaced.
+        cookie_csrf = req.cookies.get("_lyn_csrf", "")
+        fresh = not _CSRF_COOKIE_RE.match(cookie_csrf)
+        csrf = secrets.token_hex(16) if fresh else cookie_csrf
         rendered = self.project.render_page_route(
             route,
             params=path_params,
@@ -316,8 +427,10 @@ class App:
             return Response.redirect(rendered["redirect"], status=rendered["status"])
 
         headers = {"x-content-type-options": "nosniff"}
-        if "_lyn_csrf" not in req.cookies:
-            headers["set-cookie"] = f"_lyn_csrf={csrf}; Path=/; SameSite=Lax"
+        if fresh:
+            # The page reads the token from <meta name="csrf-token">, so the cookie can be HttpOnly.
+            secure = "; Secure" if req.is_secure else ""
+            headers["set-cookie"] = f"_lyn_csrf={csrf}; Path=/; SameSite=Lax; HttpOnly{secure}"
         return Response.html(rendered["html"], status=rendered["status"], headers=headers)
 
     def _try_static(self, path: str) -> Response | None:
@@ -325,7 +438,13 @@ class App:
         if not os.path.isdir(pub):
             return None
         clean = path.lstrip("/")
-        if not clean or ".." in clean.split("/"):
+        if not clean or "\x00" in clean or "\\" in clean:
+            return None
+        segs = clean.split("/")
+        if ".." in segs:
+            return None
+        # Dotfiles (.env, .git/, .htaccess) are never served; /.well-known/ is the one exception.
+        if any(seg.startswith(".") for seg in segs) and not (segs[0] == ".well-known" and not any(s.startswith(".") for s in segs[1:])):
             return None
         full = os.path.abspath(os.path.join(pub, clean))
         if not (full.startswith(pub + os.sep) and os.path.isfile(full)):
@@ -337,5 +456,5 @@ class App:
         return Response(
             data,
             status=200,
-            headers={"content-type": mime, "cache-control": "public, max-age=300"},
+            headers={"content-type": mime, "cache-control": "public, max-age=300", "x-content-type-options": "nosniff"},
         )

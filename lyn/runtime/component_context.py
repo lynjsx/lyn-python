@@ -70,6 +70,19 @@ class ComponentContext:
             }
         )
 
+    @staticmethod
+    def script_json(data: Any) -> str:
+        """JSON safe inside <script>: `<`, `>`, `&`, U+2028 and U+2029 as \\uXXXX, so no `</script>` or `<!--` can
+        appear and end the block early or keep it from ending."""
+        return (
+            json.dumps(data, default=str)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+
     @classmethod
     def wrap_island(
         cls,
@@ -91,7 +104,7 @@ class ComponentContext:
         payload: dict[str, Any] = {"state": state, "props": props}
         if live:
             payload["live"] = live
-        encoded = json.dumps(payload, default=str).replace("</", "<\\/")
+        encoded = cls.script_json(payload)
         return RawHtml(
             f'{body}<script type="application/json" data-pe-state="{RawHtml.escape(id)}">{encoded}</script>'
         )

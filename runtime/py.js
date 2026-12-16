@@ -3,6 +3,15 @@
  * Parsed by runtime/build.mjs into runtime/dist/py.json so pages ship ONLY the Python helpers they actually use.
  */
 (({ php, global }) => {
+  function hasOwn(o, k) {
+    return Object.prototype.hasOwnProperty.call(o, k);
+  }
+  // d[k] = v as an own data property: with k '__proto__' (say, from data) a plain assignment would set the
+  // object's prototype, and d['__proto__'][k2] = v would then write to Object.prototype for every object.
+  function setOwn(obj, key, val) {
+    if (key === '__proto__') Object.defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
+    else obj[key] = val;
+  }
   function isDict(v) {
     return v !== null && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
   }
@@ -117,7 +126,7 @@
         let idx = 0;
         return a.replace(/%(?:\(([^)]+)\))?([#0 +\-]*)(\d*)(?:\.(\d+))?([dfs%])/g, (_, key, _f, _w, prec, kind) => {
           if (kind === '%') return '%';
-          const val = key !== undefined && isDict(b) ? b[key] : args[idx++];
+          const val = key !== undefined && isDict(b) ? (hasOwn(b, key) ? b[key] : undefined) : args[idx++];
           if (kind === 'd') return String(Math.trunc(Number(val) || 0));
           if (kind === 'f') return (Number(val) || 0).toFixed(prec ? parseInt(prec, 10) : 6);
           return toStr(val);
@@ -138,14 +147,20 @@
         const i = idx < 0 ? obj.length + idx : idx;
         return i >= 0 && i < obj.length ? obj[i] : null;
       }
-      const v = obj[idx];
+      if (typeof obj !== 'object' && typeof obj !== 'function') return null;
+      const key = typeof idx === 'number' ? idx : String(idx);
+      // A dict's own keys only, and never __proto__/constructor/prototype through any object: d['__proto__']
+      // must not hand out Object.prototype for a later write to pollute.
+      if (isDict(obj) ? !hasOwn(obj, key) : (key === '__proto__' || key === 'constructor' || key === 'prototype') && !hasOwn(obj, key)) return null;
+      const v = obj[key];
       return v === undefined ? null : v;
     },
     setitem(obj, idx, val) {
-      if (Array.isArray(obj) && typeof idx === 'number' && idx < 0) {
-        obj[obj.length + idx] = val;
+      if (obj === null || obj === undefined) return val;
+      if (Array.isArray(obj) && typeof idx === 'number') {
+        obj[idx < 0 ? obj.length + idx : idx] = val;
       } else {
-        obj[idx] = val;
+        setOwn(obj, typeof idx === 'number' ? idx : String(idx), val);
       }
       return val;
     },

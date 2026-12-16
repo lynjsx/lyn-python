@@ -1,4 +1,10 @@
-"""Microservices RPC mesh & `--split` service router with HMAC-SHA256 request signing."""
+"""Microservices RPC mesh & `--split` service router with HMAC-SHA256 request signing.
+
+A mesh call is a POST to the service node's RPC endpoint whose JSON body holds the function, its arguments,
+the calling user, a timestamp and a nonce, signed with `X-Lyn-Service-Sig: HMAC-SHA256(secret, body)`.
+The receiving node checks the signature, refuses calls older than `MAX_SKEW` seconds or whose nonce it has
+already seen, and runs the function as the forwarded user.
+"""
 
 from __future__ import annotations
 
@@ -6,9 +12,14 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+SIG_HEADER = "x-lyn-service-sig"
 
 
 class ServiceError(Exception):
@@ -17,7 +28,11 @@ class ServiceError(Exception):
 
 class Service:
     Error = ServiceError
+    MAX_SKEW = 60
     _registry: dict[str, dict[str, Any]] = {}
+    _secret: str | None = None
+    _seen_nonces: dict[str, float] = {}
+    _nonce_lock = threading.Lock()
 
     @classmethod
     def registry(cls) -> dict[str, dict[str, Any]]:
@@ -39,6 +54,15 @@ class Service:
         }
 
     @classmethod
+    def set_secret(cls, value: str | None) -> None:
+        """The secret this node accepts mesh calls with (default: the `LYN_SERVICE_SECRET` env var)."""
+        cls._secret = str(value) if value else None
+
+    @classmethod
+    def secret(cls) -> str | None:
+        return cls._secret or os.environ.get("LYN_SERVICE_SECRET") or None
+
+    @classmethod
     def sign(cls, body: str | bytes, secret: str) -> str:
         raw = body if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
         return hmac.new(str(secret).encode("utf-8"), raw, hashlib.sha256).hexdigest()
@@ -51,20 +75,83 @@ class Service:
         return hmac.compare_digest(expected, str(provided_sig))
 
     @classmethod
-    def call(cls, service_name: str, fn_name: str, args: list[Any] | None = None, *, timeout: float = 10.0) -> Any:
+    def identity(cls, user: Any) -> Any:
+        """The JSON form of `user` forwarded to a service node: a dict as is, else `to_dict()`, else `{"id": ...}`."""
+        if user is None or isinstance(user, dict):
+            return user
+        to_dict = getattr(user, "to_dict", None)
+        if callable(to_dict):
+            return to_dict()
+        uid = getattr(user, "id", None)
+        return {"id": uid} if uid is not None else None
+
+    @classmethod
+    def verify_request(cls, body: bytes, provided_sig: str | None, *, now: float | None = None) -> dict[str, Any]:
+        """Checks a signed mesh call and returns its payload; raises RpcError (401, or 503 with no secret)."""
+        from .errors import RpcError
+
+        secret = cls.secret()
+        if not secret:
+            raise RpcError("This node has no LYN_SERVICE_SECRET, so it accepts no service mesh calls", 503)
+        if not cls.verify_signature(body, provided_sig, secret):
+            raise RpcError("Invalid service signature", 401)
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception as exc:
+            raise RpcError("Invalid service payload", 400) from exc
+        if not isinstance(payload, dict):
+            raise RpcError("Invalid service payload", 400)
+        ts = payload.get("ts")
+        nonce = payload.get("nonce")
+        current = time.time() if now is None else float(now)
+        if not isinstance(ts, (int, float)) or abs(current - float(ts)) > cls.MAX_SKEW:
+            raise RpcError("Service call expired", 401)
+        if not isinstance(nonce, str) or not nonce:
+            raise RpcError("Service call has no nonce", 401)
+        with cls._nonce_lock:
+            for n, exp in list(cls._seen_nonces.items()):
+                if exp < current:
+                    del cls._seen_nonces[n]
+            if nonce in cls._seen_nonces:
+                raise RpcError("Service call replayed", 401)
+            cls._seen_nonces[nonce] = current + 2 * cls.MAX_SKEW
+        return payload
+
+    @classmethod
+    def call(
+        cls,
+        service_name: str,
+        fn_name: str,
+        args: list[Any] | None = None,
+        *,
+        user: Any = None,
+        timeout: float = 10.0,
+    ) -> Any:
         cfg = cls._registry.get(str(service_name))
         if cfg is None:
             raise ServiceError(f"Unknown Lyn service '{service_name}'")
+        if not cfg.get("secret"):
+            raise ServiceError(
+                f"Lyn service '{service_name}' has no secret: pass secret= to Service.register or set LYN_SERVICE_SECRET"
+            )
 
         url = f"{cfg['url']}{cfg['rpc_path']}"
-        body = json.dumps({"fn": str(fn_name), "args": list(args or [])}).encode("utf-8")
+        body = json.dumps(
+            {
+                "fn": str(fn_name),
+                "args": list(args or []),
+                "user": cls.identity(user),
+                "ts": int(time.time()),
+                "nonce": secrets.token_hex(16),
+            },
+            default=str,
+        ).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-Lyn-Rpc": "1",
+            "X-Lyn-Service-Sig": cls.sign(body, cfg["secret"]),
         }
-        if cfg.get("secret"):
-            headers["X-Lyn-Service-Sig"] = cls.sign(body, cfg["secret"])
 
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         try:
@@ -85,3 +172,6 @@ class Service:
     @classmethod
     def reset(cls) -> None:
         cls._registry = {}
+        cls._secret = None
+        with cls._nonce_lock:
+            cls._seen_nonces = {}

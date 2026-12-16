@@ -22,6 +22,12 @@ class Config:
         self.hot_reload: bool = False
         self.studio: bool | None = None
         self.studio_path: str = "/_lyn/studio"
+        # Extra Host names (besides localhost / 127.0.0.1 / [::1]) Lyn Studio answers on.
+        self.studio_hosts: list[str] = []
+        # Show real exception messages in 500 responses. None: on with hot reload (`lynpy serve`), off otherwise.
+        self.debug: bool | None = None
+        # Largest request body read, in bytes; bigger requests get HTTP 413.
+        self.max_body_bytes: int = 16 * 1024 * 1024
         self.csrf_verifier: Callable[[Any], bool] | None = None
         self.auth_resolver: Callable[[Any], Any] | None = None
         self.rpc_guard: Callable[..., bool] | None = None
@@ -64,6 +70,12 @@ class Config:
                 cfg.studio = bool(data["studio"])
             if data.get("studio_path"):
                 cfg.studio_path = str(data["studio_path"])
+            if isinstance(data.get("studio_hosts"), list):
+                cfg.studio_hosts = [str(h) for h in data["studio_hosts"]]
+            if "debug" in data:
+                cfg.debug = bool(data["debug"])
+            if data.get("max_body_bytes"):
+                cfg.max_body_bytes = int(data["max_body_bytes"])
         return cfg
 
     @property
@@ -92,3 +104,6 @@ class Config:
 
     def studio_enabled(self) -> bool:
         return bool(self.hot_reload) if self.studio is None else bool(self.studio)
+
+    def debug_enabled(self) -> bool:
+        return bool(self.hot_reload) if self.debug is None else bool(self.debug)

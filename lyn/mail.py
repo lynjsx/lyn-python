@@ -4,11 +4,23 @@ LogDriver (dev), and stdlib smtplib SmtpDriver (with STARTTLS / SSL / AUTH).
 
 from __future__ import annotations
 
+import ipaddress
 import smtplib
+import ssl
 import sys
 from dataclasses import dataclass, field
 from email.message import EmailMessage
+from email.utils import formataddr
 from typing import Any, TextIO
+
+
+def _is_loopback(host: str) -> bool:
+    if str(host).lower() in ("localhost", "localhost.localdomain"):
+        return True
+    try:
+        return ipaddress.ip_address(str(host).strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -54,6 +66,8 @@ class SmtpDriver:
         use_tls: bool = False,
         use_ssl: bool = False,
         timeout: float = 10.0,
+        ssl_context: ssl.SSLContext | None = None,
+        allow_plaintext_auth: bool = False,
     ) -> None:
         self._host = host
         self._port = int(port)
@@ -62,6 +76,9 @@ class SmtpDriver:
         self._use_tls = use_tls
         self._use_ssl = use_ssl
         self._timeout = float(timeout)
+        # Verifies the server's certificate and host name (smtplib's own default verifies nothing).
+        self._ssl_context = ssl_context or ssl.create_default_context()
+        self._allow_plaintext_auth = bool(allow_plaintext_auth)
 
     def deliver(self, msg: Message) -> bool:
         em = EmailMessage()
@@ -79,11 +96,22 @@ class SmtpDriver:
         else:
             em.set_content(msg.text or "")
 
-        cls = smtplib.SMTP_SSL if self._use_ssl else smtplib.SMTP
-        with cls(self._host, self._port, timeout=self._timeout) as smtp:
+        wants_auth = bool(self._username and self._password)
+        encrypted = self._use_ssl or self._use_tls
+        if wants_auth and not encrypted and not self._allow_plaintext_auth and not _is_loopback(self._host):
+            raise RuntimeError(
+                f"Refusing to send SMTP credentials to {self._host} without TLS: set use_tls=True or use_ssl=True"
+            )
+
+        if self._use_ssl:
+            smtp_cm = smtplib.SMTP_SSL(self._host, self._port, timeout=self._timeout, context=self._ssl_context)
+        else:
+            smtp_cm = smtplib.SMTP(self._host, self._port, timeout=self._timeout)
+        with smtp_cm as smtp:
             if self._use_tls and not self._use_ssl:
-                smtp.starttls()
-            if self._username and self._password:
+                # Raises SMTPNotSupportedError if the server doesn't offer STARTTLS: never falls back to plain text.
+                smtp.starttls(context=self._ssl_context)
+            if wants_auth:
                 smtp.login(self._username, self._password)
             smtp.send_message(em)
         return True
@@ -97,6 +125,14 @@ class Mail:
 
     default_from: str | None = None
     _driver: Any = None
+
+    @staticmethod
+    def address(name: str | None, email: str) -> str:
+        """`"Name" <email>` with the name quoted, so a user-supplied name can't add recipients."""
+        clean_email = str(email).strip()
+        if any(c in clean_email for c in ",;<>\r\n\"") or clean_email.count("@") != 1:
+            raise ValueError(f"Invalid email address {email!r}")
+        return formataddr((str(name or "").replace("\r", " ").replace("\n", " "), clean_email))
 
     @classmethod
     def driver(cls) -> Any:

@@ -7,7 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .app import App
-from .request import Request
+from .request import PayloadTooLarge, Request
+from .response import Response
 
 
 class DevServer:
@@ -31,25 +32,39 @@ class DevServer:
                     super().log_message(format, *args)
 
             def _handle_all(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(length) if length > 0 else b""
-                hdrs = {k.lower(): v for k, v in self.headers.items()}
-                req = Request.build(
-                    method=self.command,
-                    path=self.path,
-                    headers=hdrs,
-                    body=body,
-                    remote_ip=self.client_address[0] if self.client_address else "127.0.0.1",
-                )
-                res = lyn_app.handle(req)
+                limit = lyn_app.project.config.max_body_bytes
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if length < 0:
+                    res = Response.json({"ok": False, "error": "Invalid Content-Length"}, status=400)
+                    self.close_connection = True
+                elif limit is not None and length > limit:
+                    # Answer without reading the body, then drop the connection (its unread bytes are garbage).
+                    res = lyn_app._error_json(PayloadTooLarge(limit))
+                    self.close_connection = True
+                else:
+                    body = self.rfile.read(length) if length > 0 else b""
+                    hdrs = {k.lower(): v for k, v in self.headers.items()}
+                    req = Request.build(
+                        method=self.command,
+                        path=self.path,
+                        headers=hdrs,
+                        body=body,
+                        remote_ip=self.client_address[0] if self.client_address else "127.0.0.1",
+                    )
+                    res = lyn_app.handle(req)
 
                 self.send_response(res.status)
                 if res.is_stream:
-                    for k, v in res.headers.items():
+                    for k, v in res.header_items():
                         self.send_header(k, v)
                     self.send_header("Connection", "close")
                     self.end_headers()
                     for chunk in res.iter_bytes():
+                        if not chunk:
+                            continue
                         try:
                             self.wfile.write(chunk)
                             self.wfile.flush()
@@ -58,7 +73,7 @@ class DevServer:
                     self.close_connection = True
                 else:
                     data = res.body_bytes
-                    for k, v in res.headers.items():
+                    for k, v in res.header_items():
                         self.send_header(k, v)
                     if "content-length" not in res.headers:
                         self.send_header("Content-Length", str(len(data)))

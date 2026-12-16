@@ -78,6 +78,7 @@ class BatteriesTest(unittest.TestCase):
             class Note(Db.Model):
                 table_name = "notes"
                 live_channel = "notes"
+                fillable = ("body", "done")
 
             Live.channel("notes", lambda _u=None: True)
             n1 = Note.create({"body": "First note", "done": 0})
@@ -335,6 +336,8 @@ def Index():
             srv = DevServer(app, host="127.0.0.1", port=0, quiet=True)
             srv.start(background=True)
             try:
+                # The receiving node accepts signed mesh calls only with the same secret.
+                Service.set_secret("mesh-key")
                 Service.register("math", f"http://127.0.0.1:{srv.port}", secret="mesh-key")
                 self.assertEqual(Service.call("math", "compute_sum", [19, 23]), 42)
             finally:

@@ -2,9 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 from http import HTTPStatus
 from typing import Any, Callable, Iterable, Iterator
+
+# CR, LF and NUL end a header line: a value holding one could add headers or split the response.
+_BAD_HEADER_RE = re.compile(r"[\r\n\x00]")
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_STREAM_END = object()
+
+
+def check_header(name: str, value: str) -> None:
+    """Raises ValueError for a header name that isn't an HTTP token, or a value holding CR, LF or NUL."""
+    if not _HEADER_NAME_RE.match(str(name)):
+        raise ValueError(f"Invalid HTTP header name {name!r}")
+    if _BAD_HEADER_RE.search(str(value)):
+        raise ValueError(f"HTTP header {name!r} holds CR, LF or NUL")
+
+
+def safe_location(location: Any) -> str:
+    """A redirect target with CR, LF and NUL percent-encoded, so it can't add headers."""
+    return _BAD_HEADER_RE.sub(lambda m: "%{:02X}".format(ord(m.group(0))), str(location))
 
 
 def status_phrase(code: int) -> str:
@@ -59,7 +79,7 @@ class Response:
 
     @classmethod
     def redirect(cls, location: str, *, status: int = 302, headers: dict[str, str] | None = None) -> Response:
-        hdrs = {"location": str(location)}
+        hdrs = {"location": safe_location(location)}
         if headers:
             hdrs.update({k.lower(): v for k, v in headers.items()})
         return cls(b"", status=status, headers=hdrs)
@@ -89,6 +109,12 @@ class Response:
     def body_string(self) -> str:
         return self.body_bytes.decode("utf-8", errors="replace")
 
+    def header_items(self) -> list[tuple[str, str]]:
+        """The headers to send, checked: raises ValueError if one could inject a header (see check_header)."""
+        for k, v in self.headers.items():
+            check_header(k, v)
+        return list(self.headers.items())
+
     def iter_bytes(self) -> Iterator[bytes]:
         if self.is_stream and self._stream is not None:
             for chunk in self._stream:
@@ -97,21 +123,55 @@ class Response:
             yield self._body_bytes
 
     def to_wsgi(self, start_response: Callable[..., Any]) -> Iterable[bytes]:
-        hdrs = [(k, v) for k, v in self.headers.items()]
+        hdrs = self.header_items()
         if not self.is_stream and "content-length" not in self.headers:
             hdrs.append(("content-length", str(len(self._body_bytes))))
         start_response(status_phrase(self.status), hdrs)
         return self.iter_bytes()
 
-    async def to_asgi(self, send: Callable[..., Any]) -> None:
-        raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in self.headers.items()]
+    async def to_asgi(self, send: Callable[..., Any], receive: Callable[..., Any] | None = None) -> None:
+        """Sends this response over ASGI.
+
+        A stream's chunks are pulled in a worker thread, so a stream that waits for data (an SSE `live()`
+        stream) never blocks the event loop. With `receive`, the stream stops when the client disconnects.
+        """
+        raw_headers = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in self.header_items()]
         if not self.is_stream and "content-length" not in self.headers:
             raw_headers.append((b"content-length", str(len(self._body_bytes)).encode("latin-1")))
         await send({"type": "http.response.start", "status": self.status, "headers": raw_headers})
-        if self.is_stream and self._stream is not None:
-            for chunk in self._stream:
-                data = chunk if isinstance(chunk, (bytes, bytearray)) else str(chunk).encode("utf-8")
-                await send({"type": "http.response.body", "body": data, "more_body": True})
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
-        else:
+        if not (self.is_stream and self._stream is not None):
             await send({"type": "http.response.body", "body": self._body_bytes, "more_body": False})
+            return
+
+        it = iter(self._stream)
+        self._stream = None
+        disconnected = asyncio.Event()
+
+        async def watch_disconnect() -> None:
+            assert receive is not None
+            while True:
+                msg = await receive()
+                if msg.get("type") == "http.disconnect":
+                    disconnected.set()
+                    return
+                # The body was already read, so a spec-following server only blocks here until the client
+                # goes; a server that answers again at once must not make this loop spin.
+                await asyncio.sleep(0.1)
+
+        watcher = asyncio.ensure_future(watch_disconnect()) if receive is not None else None
+        try:
+            while not disconnected.is_set():
+                chunk = await asyncio.to_thread(next, it, _STREAM_END)
+                if chunk is _STREAM_END or disconnected.is_set():
+                    break
+                data = chunk if isinstance(chunk, (bytes, bytearray)) else str(chunk).encode("utf-8")
+                if data:
+                    await send({"type": "http.response.body", "body": data, "more_body": True})
+            if not disconnected.is_set():
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+            close = getattr(it, "close", None)
+            if callable(close):
+                await asyncio.to_thread(close)

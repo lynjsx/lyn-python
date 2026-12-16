@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
@@ -9,6 +10,9 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..errors import AuthError, RateLimitError, RpcError
+from ..service import Service
+
+log = logging.getLogger("lyn")
 
 
 @dataclass
@@ -18,15 +22,87 @@ class RpcEntry:
     fn_def: Any
 
 
+def user_can(user: Any, ability: str) -> bool:
+    """True if `user` has `ability`: `user.can(ability)`, or a dict user's `abilities` list or `role`."""
+    if hasattr(user, "can") and callable(user.can):
+        return bool(user.can(ability))
+    if isinstance(user, dict):
+        abilities = [str(a) for a in (user.get("abilities") or [])]
+        role = str(user.get("role") or "")
+        return ability in abilities or role == ability or role == "admin"
+    return False
+
+
+def check_auth(fn_def: Any, user: Any) -> None:
+    """Enforces a function's `@auth` / `@auth("ability")`: raises AuthError 401 or 403."""
+    auth_ann = getattr(fn_def, "auth", None)
+    if auth_ann is None:
+        return
+    if user is None:
+        raise AuthError("Authentication required", 401)
+    ability = auth_ann.ability
+    if ability and not user_can(user, ability):
+        raise AuthError(f"Forbidden ({ability} required)", 403)
+
+
+def public_error(exc: BaseException, *, debug: bool) -> str:
+    """The message a client may see for an unexpected exception: the real one only in debug mode."""
+    return str(exc) if debug else "Internal Server Error"
+
+
+class RateLimiter:
+    """Sliding-window limiter keyed by name and client IP. Idle keys are pruned so the table stays bounded."""
+
+    MAX_KEYS = 50_000
+
+    def __init__(self) -> None:
+        self._buckets: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+        self._calls = 0
+
+    def hit(self, name: str, rl: Any, request: Any) -> None:
+        ip = getattr(request, "remote_ip", "local") if request is not None else "local"
+        key = f"{name}:{ip}"
+        per = float(rl.per)
+        now = time.monotonic()
+        with self._lock:
+            self._calls += 1
+            if self._calls % 1000 == 0 or len(self._buckets) >= self.MAX_KEYS:
+                self._prune(now, per)
+            bucket = [t for t in self._buckets.get(key, []) if now - t <= per]
+            if len(bucket) >= int(rl.max):
+                self._buckets[key] = bucket
+                raise RateLimitError(f"Rate limit exceeded for {name}()", retry_after=int(per))
+            bucket.append(now)
+            self._buckets[key] = bucket
+
+    def _prune(self, now: float, per: float) -> None:
+        horizon = max(per, 3600.0)
+        for k in [k for k, b in self._buckets.items() if not b or now - b[-1] > horizon]:
+            del self._buckets[k]
+        if len(self._buckets) >= self.MAX_KEYS:
+            # Still too many recent keys: drop the least recently used half.
+            oldest = sorted(self._buckets.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
+            for k, _ in oldest[: len(oldest) // 2]:
+                del self._buckets[k]
+
+    def __len__(self) -> int:
+        return len(self._buckets)
+
+
 class ServerRegistry:
     MAX_BATCH = 100
 
     def __init__(self) -> None:
         self._entries: dict[str, RpcEntry] = {}
-        self._rate_buckets: dict[str, list[float]] = {}
-        self._lock = threading.Lock()
+        self.rate_limiter = RateLimiter()
         self.guard: Callable[..., bool] | None = None
         self.auth_resolver: Callable[[Any], Any] | None = None
+        self.config: Any = None
+
+    @property
+    def debug(self) -> bool:
+        return bool(self.config is not None and self.config.debug_enabled())
 
     def register(self, name: str, mod: Any, fn_def: Any) -> None:
         self._entries[str(name)] = RpcEntry(name=str(name), mod=mod, fn_def=fn_def)
@@ -37,7 +113,14 @@ class ServerRegistry:
     def names(self) -> list[str]:
         return list(self._entries.keys())
 
-    def dispatch(self, payload: dict[str, Any], *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    def dispatch(
+        self, payload: dict[str, Any], *, request: Any = None, user: Any = None, trusted: bool = False
+    ) -> dict[str, Any]:
+        """Runs one call (`{"fn", "args"}`) or a batch (`{"batch": [...]}`).
+
+        `trusted` marks a verified, signed call from another node of the service mesh (see `Service`): that
+        node already applied rate limits, and `user` is the identity it forwarded.
+        """
         if isinstance(payload, dict) and isinstance(payload.get("batch"), list):
             batch = payload["batch"]
             if len(batch) > self.MAX_BATCH:
@@ -45,33 +128,45 @@ class ServerRegistry:
             results: list[dict[str, Any]] = []
             for item in batch:
                 try:
+                    if not isinstance(item, dict):
+                        raise RpcError("Invalid batch item", 400)
+                    args = item.get("args")
                     res = self.invoke_one(
                         str(item.get("fn", "")),
-                        item.get("args") or [],
+                        args if isinstance(args, list) else [],
                         request=request,
                         user=user,
+                        trusted=trusted,
                     )
                     results.append({"ok": True, "result": res})
                 except RpcError as exc:
                     results.append({"ok": False, "status": exc.status, "error": str(exc), "data": exc.data})
                 except Exception as exc:
-                    results.append({"ok": False, "status": 500, "error": str(exc)})
+                    log.exception("Lyn RPC %r failed", item.get("fn") if isinstance(item, dict) else None)
+                    results.append({"ok": False, "status": 500, "error": public_error(exc, debug=self.debug)})
             return {"ok": True, "results": results}
 
         fn_name = str(payload.get("fn", ""))
         args = payload.get("args")
         if not isinstance(args, list):
             args = []
-        result = self.invoke_one(fn_name, args, request=request, user=user)
+        result = self.invoke_one(fn_name, args, request=request, user=user, trusted=trusted)
         return {"ok": True, "result": result}
 
-    def invoke_one(self, fn_name: str, args: list[Any], *, request: Any = None, user: Any = None) -> Any:
+    def invoke_one(
+        self, fn_name: str, args: list[Any], *, request: Any = None, user: Any = None, trusted: bool = False
+    ) -> Any:
         entry = self._entries.get(fn_name)
         if entry is None:
             raise RpcError(f"Unknown server function '{fn_name}'", 404)
 
+        # On the node that runs a `@service("name")` (`--split=name`), only the mesh may call it, never a browser.
+        svc = getattr(entry.fn_def, "service", None)
+        if svc is not None and not trusted and os.environ.get("LYN_SPLIT_ROLE", "") == svc.name:
+            raise AuthError(f"'{fn_name}' runs on the '{svc.name}' service node and accepts only signed mesh calls", 403)
+
         current_user = user
-        if current_user is None and self.auth_resolver is not None:
+        if current_user is None and not trusted and self.auth_resolver is not None:
             current_user = self.auth_resolver(request)
 
         # Global RPC guard
@@ -79,82 +174,80 @@ class ServerRegistry:
             raise AuthError("Forbidden", 403)
 
         # `@auth` decorator check
-        auth_ann = getattr(entry.fn_def, "auth", None)
-        if auth_ann is not None:
-            if current_user is None:
-                raise AuthError("Authentication required", 401)
-            ability = auth_ann.ability
-            if ability:
-                if hasattr(current_user, "can") and callable(current_user.can):
-                    if not current_user.can(ability):
-                        raise AuthError(f"Forbidden ({ability} required)", 403)
-                elif isinstance(current_user, dict):
-                    abilities = [str(a) for a in (current_user.get("abilities") or [])]
-                    role = str(current_user.get("role") or "")
-                    if ability not in abilities and role != ability and role != "admin":
-                        raise AuthError(f"Forbidden ({ability} required)", 403)
+        check_auth(entry.fn_def, current_user)
 
-        # `@rate_limit` decorator check
+        # `@rate_limit` decorator check (a signed mesh call was already counted by the node that received it)
         rl = getattr(entry.fn_def, "rate_limit", None)
-        if rl is not None:
-            self._enforce_rate_limit(fn_name, rl, request)
+        if rl is not None and not trusted:
+            self.rate_limiter.hit(fn_name, rl, request)
 
         # `@service("name")` remote offload in `--split` mode when this process isn't the service worker
         svc = getattr(entry.fn_def, "service", None)
-        if svc is not None:
-            from ..service import Service
-
-            split_role = os.environ.get("LYN_SPLIT_ROLE", "")
-            if split_role != svc.name and svc.name in Service.registry():
-                return Service.call(svc.name, fn_name, args)
+        if svc is not None and svc.name in Service.registry() and os.environ.get("LYN_SPLIT_ROLE", "") != svc.name:
+            return Service.call(svc.name, fn_name, args, user=current_user)
 
         return self._call_with_params(entry.mod, entry.fn_def, args)
+
+    # Kept for callers of the old private API.
+    def _enforce_rate_limit(self, fn_name: str, rl: Any, request: Any) -> None:
+        self.rate_limiter.hit(fn_name, rl, request)
 
     def _call_with_params(self, mod: Any, fn_def: Any, args: list[Any]) -> Any:
         fn = getattr(mod, fn_def.name)
         params = fn_def.params
+        pos_params = [p for p in params if p.kind in ("req", "opt")]
         req_count = sum(1 for p in params if p.kind == "req")
-        has_kw = any(p.kind in ("keyreq", "keyopt", "keyrest") for p in params)
+        has_rest = any(p.kind == "rest" for p in params)
+        kw_params = {p.name: p for p in params if p.kind in ("keyreq", "keyopt")}
+        has_keyrest = any(p.kind == "keyrest" for p in params)
 
-        if not has_kw:
-            if len(args) < req_count:
-                raise RpcError(f"{fn_def.name}() expects at least {req_count} argument(s), got {len(args)}", 400)
-            coerced = self._coerce_positional(params, args)
-            return fn(*coerced)
+        kw_in: dict[str, Any] = {}
+        if (kw_params or has_keyrest) and args and isinstance(args[-1], dict) and len(args) > req_count:
+            kw_in = args[-1]
+            args = args[:-1]
 
-        if args and isinstance(args[-1], dict) and len(args) > req_count:
-            pos = self._coerce_positional(params, args[:-1])
-            kw = args[-1]
-            return fn(*pos, **kw)
-        return fn(*self._coerce_positional(params, args))
+        if len(args) < req_count:
+            raise RpcError(f"{fn_def.name}() expects at least {req_count} argument(s), got {len(args)}", 400)
+        if len(args) > len(pos_params) and not has_rest:
+            raise RpcError(f"{fn_def.name}() takes at most {len(pos_params)} argument(s), got {len(args)}", 400)
+
+        # Keyword arguments: only names the function declares (any name with **kwargs, but never a positional
+        # parameter's), each coerced like a positional argument.
+        pos_names = {p.name for p in pos_params}
+        kw: dict[str, Any] = {}
+        for raw_key, val in kw_in.items():
+            key = str(raw_key)
+            if key in kw_params:
+                kw[key] = self._coerce(kw_params[key], val)
+            elif has_keyrest and key not in pos_names and key.isidentifier():
+                kw[key] = val
+            else:
+                raise RpcError(f"{fn_def.name}() got an unexpected keyword argument '{key}'", 400)
+        missing = [name for name, p in kw_params.items() if p.kind == "keyreq" and name not in kw]
+        if missing:
+            raise RpcError(f"{fn_def.name}() missing keyword argument(s): {', '.join(missing)}", 400)
+
+        return fn(*self._coerce_positional(params, args), **kw)
 
     def _coerce_positional(self, params: list[Any], args: list[Any]) -> list[Any]:
         out: list[Any] = []
         pos_params = [p for p in params if p.kind in ("req", "opt")]
         for idx, val in enumerate(args):
-            if idx < len(pos_params):
-                ann = (pos_params[idx].annotation or "").strip()
-                try:
-                    if ann == "int" and not isinstance(val, bool) and val is not None:
-                        val = int(val)
-                    elif ann == "float" and not isinstance(val, bool) and val is not None:
-                        val = float(val)
-                    elif ann == "bool" and val is not None:
-                        val = bool(val) if not isinstance(val, str) else val.lower() in ("1", "true", "yes")
-                    elif ann == "str" and val is not None:
-                        val = str(val)
-                except (ValueError, TypeError) as exc:
-                    raise RpcError(f"Invalid argument '{pos_params[idx].name}': expected {ann}", 400) from exc
-            out.append(val)
+            out.append(self._coerce(pos_params[idx], val) if idx < len(pos_params) else val)
         return out
 
-    def _enforce_rate_limit(self, fn_name: str, rl: Any, request: Any) -> None:
-        ip = getattr(request, "remote_ip", "local") if request is not None else "local"
-        key = f"{fn_name}:{ip}"
-        now = time.monotonic()
-        with self._lock:
-            bucket = self._rate_buckets.setdefault(key, [])
-            bucket[:] = [t for t in bucket if now - t <= rl.per]
-            if len(bucket) >= rl.max:
-                raise RateLimitError(f"Rate limit exceeded for {fn_name}()", retry_after=rl.per)
-            bucket.append(now)
+    @staticmethod
+    def _coerce(param: Any, val: Any) -> Any:
+        ann = (param.annotation or "").strip()
+        try:
+            if ann == "int" and not isinstance(val, bool) and val is not None:
+                return int(val)
+            if ann == "float" and not isinstance(val, bool) and val is not None:
+                return float(val)
+            if ann == "bool" and val is not None:
+                return bool(val) if not isinstance(val, str) else val.lower() in ("1", "true", "yes")
+            if ann == "str" and val is not None:
+                return str(val)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise RpcError(f"Invalid argument '{param.name}': expected {ann}", 400) from exc
+        return val
