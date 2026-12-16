@@ -12,6 +12,33 @@
     if (key === '__proto__') Object.defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
     else obj[key] = val;
   }
+  // A dict keeps its keys in the order they were added, as Python's does. A JS object would list integer-like keys
+  // ('10', '2') first, so dicts are read, written and copied through lyn.js's ordered helpers (php.ownKeys,
+  // php.setKey, php.delKey), which keep that order. (Without them, as in a bare test harness, plain JS is used.)
+  function dkeys(d) {
+    return php.ownKeys ? php.ownKeys(d) : Object.keys(d);
+  }
+  function dset(d, k, v) {
+    if (php.setKey) php.setKey(d, k, v);
+    else setOwn(d, k, v);
+  }
+  function ddel(d, k) {
+    if (php.delKey) php.delKey(d, k);
+    else delete d[k];
+  }
+  function dcopy(d) {
+    const out = {};
+    for (const k of dkeys(d)) dset(out, k, d[k]);
+    return out;
+  }
+  // The key a value is in the browser, where a dict's keys are strings: True and False are 1 and 0 (as Python
+  // has True == 1), a whole float is its integer (1.0 is the key 1), None is 'null' (as json.dumps writes it).
+  function pykey(k) {
+    if (k === true) return '1';
+    if (k === false) return '0';
+    if (k === null || k === undefined) return 'null';
+    return String(k);
+  }
   function isDict(v) {
     return v !== null && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
   }
@@ -19,11 +46,33 @@
     if (v === null || v === undefined) return 'None';
     if (v === true) return 'True';
     if (v === false) return 'False';
+    if (typeof v === 'number') return numStr(v);
+    if (Array.isArray(v) || isDict(v)) return reprOf(v);
     return String(v);
   }
+  // str() of a number as Python writes it: inf, nan, 1e-05 (JS writes Infinity, NaN, 0.00001). A whole float
+  // (2.0) is a number like 2 in JS, so it is written 2: JS can't tell them apart.
+  function numStr(n) {
+    if (Number.isNaN(n)) return 'nan';
+    if (n === Infinity) return 'inf';
+    if (n === -Infinity) return '-inf';
+    if (Number.isInteger(n) || Math.abs(n) >= 1e-4) return String(n);
+    // below 0.0001 Python writes an exponent, of two digits at least (1e-05); JS does from 1e-7 on (1e-7)
+    return n.toExponential().replace(/e([+-])(\d+)$/, (_, sign, d) => 'e' + sign + d.padStart(2, '0'));
+  }
+  // repr(): a string quoted, a list as [1, 'a'], a dict as {'k': 1} with its keys in their order
+  function reprOf(v) {
+    if (typeof v === 'string') {
+      const q = v.includes("'") && !v.includes('"') ? '"' : "'";
+      const body = v.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t');
+      return q + (q === "'" ? body.replace(/'/g, "\\'") : body) + q;
+    }
+    if (Array.isArray(v)) return '[' + v.map(reprOf).join(', ') + ']';
+    if (isDict(v)) return '{' + dkeys(v).map((k) => reprOf(k) + ': ' + reprOf(v[k])).join(', ') + '}';
+    return toStr(v);
+  }
   function isTruthy(v) {
-    if (v === null || v === undefined || v === false || v === 0 || v === '') return false;
-    if (typeof v === 'number' && Number.isNaN(v)) return false;
+    if (v === null || v === undefined || v === false || v === 0 || v === '') return false; // (nan is true, as in Python)
     if (Array.isArray(v)) return v.length > 0;
     if (isDict(v)) return Object.keys(v).length > 0;
     return true;
@@ -32,9 +81,42 @@
     if (v === null || v === undefined) return [];
     if (Array.isArray(v)) return v;
     if (typeof v === 'string') return Array.from(v);
-    if (isDict(v)) return Object.keys(v);
+    if (isDict(v)) return dkeys(v);
     if (typeof v[Symbol.iterator] === 'function') return Array.from(v);
     return [];
+  }
+  // Python's name for a value's type, for error messages
+  function typeName(v) {
+    if (v === null || v === undefined) return 'NoneType';
+    if (typeof v === 'boolean') return 'bool';
+    if (typeof v === 'number') return Number.isInteger(v) ? 'int' : 'float';
+    if (typeof v === 'string') return 'str';
+    if (Array.isArray(v)) return 'list';
+    if (isDict(v)) return 'dict';
+    return typeof v;
+  }
+  function pyError(type, message) {
+    const err = new Error(message);
+    err.name = type;
+    return err;
+  }
+  // a < b as Python orders values, for sorted(), min() and max(): numbers (and bools) with numbers, strings with
+  // strings, lists item by item; other pairs can't be ordered (TypeError), where JS would compare them anyway
+  function pycmp(a, b) {
+    const ta = typeof a;
+    const tb = typeof b;
+    if ((ta === 'number' || ta === 'boolean') && (tb === 'number' || tb === 'boolean')) {
+      return +a < +b ? -1 : +a > +b ? 1 : 0;
+    }
+    if (ta === 'string' && tb === 'string') return a < b ? -1 : a > b ? 1 : 0;
+    if (Array.isArray(a) && Array.isArray(b)) {
+      const n = Math.min(a.length, b.length);
+      for (let i = 0; i < n; i++) {
+        if (!py.eq(a[i], b[i])) return pycmp(a[i], b[i]);
+      }
+      return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+    }
+    throw pyError('TypeError', "'<' not supported between instances of '" + typeName(a) + "' and '" + typeName(b) + "'");
   }
   function escapeRe(s) {
     return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -61,23 +143,41 @@
       return toStr(v);
     },
     fstr(v) {
-      if (v === null || v === undefined) return 'None';
-      if (v === true) return 'True';
-      if (v === false) return 'False';
-      return String(v);
+      return toStr(v);
     },
+    repr(v) {
+      return reprOf(v);
+    },
+    // int() as Python's: a string must be a whole number in the base ('12abc', '1.5' and '' are ValueErrors)
     int(v, base) {
       if (typeof v === 'boolean') return v ? 1 : 0;
-      if (typeof v === 'number') return Number.isFinite(v) ? Math.trunc(v) : 0;
-      const s = String(v === null || v === undefined ? '' : v).trim();
-      const n = parseInt(s, base === undefined ? 10 : base);
-      return Number.isNaN(n) ? 0 : n;
+      if (typeof v === 'number') {
+        if (!Number.isFinite(v)) throw pyError(Number.isNaN(v) ? 'ValueError' : 'OverflowError', 'cannot convert float ' + numStr(v) + ' to integer');
+        return Math.trunc(v);
+      }
+      if (typeof v !== 'string') throw pyError('TypeError', "int() argument must be a string or a number, not '" + typeName(v) + "'");
+      const b = base === undefined || base === null ? 10 : base;
+      let t = v.trim().replace(/(?<=[0-9a-z])_(?=[0-9a-z])/gi, '');
+      const sign = t[0] === '-' ? -1 : 1;
+      if (t[0] === '-' || t[0] === '+') t = t.slice(1);
+      const prefix = { 16: /^0x/i, 8: /^0o/i, 2: /^0b/i }[b];
+      if (prefix) t = t.replace(prefix, '');
+      const digits = '0123456789abcdefghijklmnopqrstuvwxyz'.slice(0, b);
+      if (t === '' || ![...t.toLowerCase()].every((c) => digits.includes(c))) {
+        throw pyError('ValueError', 'invalid literal for int() with base ' + b + ': ' + reprOf(v));
+      }
+      return sign * parseInt(t, b);
     },
+    // float() as Python's: '1.5', ' 1e3 ', 'inf', 'nan'; anything else is a ValueError
     float(v) {
       if (typeof v === 'boolean') return v ? 1.0 : 0.0;
       if (typeof v === 'number') return v;
-      const n = parseFloat(String(v === null || v === undefined ? '' : v).trim());
-      return Number.isNaN(n) ? 0.0 : n;
+      if (typeof v !== 'string') throw pyError('TypeError', "float() argument must be a string or a real number, not '" + typeName(v) + "'");
+      const t = v.trim().replace(/(?<=\d)_(?=\d)/g, '');
+      if (/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t)) return Number(t);
+      if (/^[+-]?(inf|infinity)$/i.test(t)) return t[0] === '-' ? -Infinity : Infinity;
+      if (/^[+-]?nan$/i.test(t)) return NaN;
+      throw pyError('ValueError', 'could not convert string to float: ' + reprOf(v));
     },
     len(v) {
       if (v === null || v === undefined) return 0;
@@ -151,7 +251,7 @@
       if (container === null || container === undefined) return false;
       if (typeof container === 'string') return container.includes(String(item));
       if (Array.isArray(container)) return container.some((x) => py.eq(x, item));
-      if (isDict(container)) return Object.prototype.hasOwnProperty.call(container, String(item));
+      if (isDict(container)) return hasOwn(container, pykey(item));
       return false;
     },
     getitem(obj, idx) {
@@ -161,7 +261,7 @@
         return i >= 0 && i < obj.length ? obj[i] : null;
       }
       if (typeof obj !== 'object' && typeof obj !== 'function') return null;
-      const key = typeof idx === 'number' ? idx : String(idx);
+      const key = isDict(obj) ? pykey(idx) : typeof idx === 'number' ? idx : String(idx);
       // A dict's own keys only, and never __proto__/constructor/prototype through any object: d['__proto__']
       // must not hand out Object.prototype for a later write to pollute.
       if (isDict(obj) ? !hasOwn(obj, key) : (key === '__proto__' || key === 'constructor' || key === 'prototype') && !hasOwn(obj, key)) return null;
@@ -172,10 +272,39 @@
       if (obj === null || obj === undefined) return val;
       if (Array.isArray(obj) && typeof idx === 'number') {
         obj[idx < 0 ? obj.length + idx : idx] = val;
+      } else if (isDict(obj)) {
+        dset(obj, pykey(idx), val); // a new key goes last, an existing one keeps its place
       } else {
         setOwn(obj, typeof idx === 'number' ? idx : String(idx), val);
       }
       return val;
+    },
+    // del obj[idx]: a list item, or a dict key (which, set again, goes last)
+    delitem(obj, idx) {
+      if (Array.isArray(obj) && typeof idx === 'number') {
+        const i = idx < 0 ? obj.length + idx : idx;
+        if (i >= 0 && i < obj.length) obj.splice(i, 1);
+      } else if (isDict(obj)) {
+        const k = pykey(idx);
+        if (hasOwn(obj, k)) ddel(obj, k);
+      }
+      return null;
+    },
+    // A dict display with keys out of JS's order, computed or **spread: [[key, value], ...] in order (a key given
+    // twice keeps its first place and its last value, as in Python)
+    dict_lit(pairs) {
+      const out = {};
+      for (const [k, v] of pairs) dset(out, pykey(k), v);
+      return out;
+    },
+    // a | b: two dicts merged (b's values win, a's keys first), else the bitwise or
+    bitor(a, b) {
+      if (isDict(a) && isDict(b)) {
+        const out = dcopy(a);
+        for (const k of dkeys(b)) dset(out, k, b[k]);
+        return out;
+      }
+      return a | b;
     },
     slice(obj, start, stop, step) {
       const isStr = typeof obj === 'string';
@@ -245,21 +374,33 @@
     abs(n) {
       return Math.abs(Number(n) || 0);
     },
+    // round() as Python's: a half goes to the even neighbour (round(2.5) is 2, round(0.125, 2) is 0.12), and a
+    // number is rounded by its exact value (round(2.675, 2) is 2.67: 2.675 is 2.67499999... as a float)
     round(n, digits) {
       const v = Number(n) || 0;
-      if (digits === undefined || digits === null) return Math.round(v);
-      const p = Math.pow(10, digits);
-      return Math.round(v * p) / p;
+      const d = digits === undefined || digits === null ? 0 : Math.trunc(digits);
+      if (d <= 0) {
+        const p = Math.pow(10, -d);
+        const x = v / p;
+        return (Math.abs(x % 1) === 0.5 ? 2 * Math.round(x / 2) : Math.round(x)) * p;
+      }
+      if (!Number.isFinite(v) || Math.abs(v) >= 1e21 || d > 20) return v;
+      const t = Math.abs(v).toFixed(100); // the exact decimal value
+      const cut = t.indexOf('.') + 1 + d;
+      const rest = t.slice(cut);
+      const up = rest[0] > '5' || (rest[0] === '5' && (/[1-9]/.test(rest.slice(1)) || Number(t[cut - 1]) % 2 === 1));
+      const r = Number((Number(t.slice(0, cut)) + (up ? Math.pow(10, -d) : 0)).toFixed(d));
+      return v < 0 ? -r : r;
     },
     min(...args) {
-      const items = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
+      const items = args.length === 1 ? toIter(args[0]) : args;
       if (items.length === 0) return null;
-      return items.reduce((a, b) => (b < a ? b : a));
+      return items.reduce((a, b) => (pycmp(b, a) < 0 ? b : a));
     },
     max(...args) {
-      const items = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
+      const items = args.length === 1 ? toIter(args[0]) : args;
       if (items.length === 0) return null;
-      return items.reduce((a, b) => (b > a ? b : a));
+      return items.reduce((a, b) => (pycmp(b, a) > 0 ? b : a));
     },
     sum(iterable, start) {
       let acc = start === undefined ? 0 : Number(start);
@@ -304,9 +445,7 @@
     sorted(iterable, keyFn, reverse) {
       const arr = toIter(iterable).slice();
       arr.sort((a, b) => {
-        const ka = keyFn ? keyFn(a) : a;
-        const kb = keyFn ? keyFn(b) : b;
-        const cmp = ka < kb ? -1 : ka > kb ? 1 : 0;
+        const cmp = pycmp(keyFn ? keyFn(a) : a, keyFn ? keyFn(b) : b);
         return reverse ? -cmp : cmp;
       });
       return arr;
@@ -326,11 +465,11 @@
     },
     dict(v) {
       if (v === undefined || v === null) return {};
-      if (isDict(v)) return Object.assign({}, v);
+      if (isDict(v)) return dcopy(v);
       if (Array.isArray(v)) {
         const out = {};
         for (const pair of v) {
-          if (Array.isArray(pair) && pair.length >= 2) out[pair[0]] = pair[1];
+          if (Array.isArray(pair) && pair.length >= 2) dset(out, pykey(pair[0]), pair[1]);
         }
         return out;
       }
@@ -479,21 +618,32 @@
       return sf !== '' && t.endsWith(sf) ? t.slice(0, -sf.length) : t;
     },
     get(d, key, fallback) {
-      if (isDict(d) && Object.prototype.hasOwnProperty.call(d, String(key))) return d[String(key)];
+      if (isDict(d) && hasOwn(d, pykey(key))) return d[pykey(key)];
       return fallback === undefined ? null : fallback;
     },
     keys(d) {
-      return isDict(d) ? Object.keys(d) : [];
+      return isDict(d) ? dkeys(d) : [];
     },
     values(d) {
-      return isDict(d) ? Object.values(d) : [];
+      return isDict(d) ? dkeys(d).map((k) => d[k]) : [];
     },
     items(d) {
-      return isDict(d) ? Object.entries(d) : [];
+      return isDict(d) ? dkeys(d).map((k) => [k, d[k]]) : [];
     },
     update(d, other) {
-      if (isDict(d) && isDict(other)) Object.assign(d, other);
+      if (!isDict(d)) return null;
+      if (isDict(other)) {
+        for (const k of dkeys(other)) dset(d, k, other[k]);
+      } else if (Array.isArray(other)) {
+        for (const pair of other) if (Array.isArray(pair) && pair.length >= 2) dset(d, pykey(pair[0]), pair[1]);
+      }
       return null;
+    },
+    setdefault(d, key, fallback) {
+      if (!isDict(d)) return null;
+      const k = pykey(key);
+      if (!hasOwn(d, k)) dset(d, k, fallback === undefined ? null : fallback);
+      return d[k];
     },
     pop(obj, key, fallback) {
       if (Array.isArray(obj)) {
@@ -502,10 +652,10 @@
         return obj.splice(i, 1)[0];
       }
       if (isDict(obj)) {
-        const k = String(key);
-        if (Object.prototype.hasOwnProperty.call(obj, k)) {
+        const k = pykey(key);
+        if (hasOwn(obj, k)) {
           const v = obj[k];
-          delete obj[k];
+          ddel(obj, k);
           return v;
         }
         return fallback === undefined ? null : fallback;
@@ -537,13 +687,13 @@
     clear(obj) {
       if (Array.isArray(obj)) obj.length = 0;
       else if (isDict(obj)) {
-        for (const k of Object.keys(obj)) delete obj[k];
+        for (const k of Object.keys(obj)) ddel(obj, k);
       }
       return null;
     },
     copy(obj) {
       if (Array.isArray(obj)) return obj.slice();
-      if (isDict(obj)) return Object.assign({}, obj);
+      if (isDict(obj)) return dcopy(obj);
       return obj;
     },
     index(obj, needle) {

@@ -18,7 +18,7 @@ __lyn.extend('call', ({ php, report }) => {
       if (text) {
         if (isJson) {
           try {
-            const parsed = JSON.parse(text);
+            const parsed = php.parseJson(text);
             if (parsed && typeof parsed.error === 'string') msg = parsed.error;
             else if (parsed && typeof parsed.message === 'string') msg = parsed.message;
           } catch (_) { /* keep HTTP status */ }
@@ -29,7 +29,7 @@ __lyn.extend('call', ({ php, report }) => {
       throw new Error(msg);
     }
     if (res.status === 204 || text === '') return null;
-    return isJson ? JSON.parse(text) : text;
+    return isJson ? php.parseJson(text) : text;
   }
 
   function prepareBody(body, headers) {
@@ -41,7 +41,7 @@ __lyn.extend('call', ({ php, report }) => {
     if ((typeof FormData === 'function' && body instanceof FormData) || typeof body === 'string') return body;
     const hasCt = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
     if (!hasCt) headers['Content-Type'] = 'application/json';
-    return JSON.stringify(body);
+    return php.json(body);
   }
 
   function xhrFetch(url, opts, onProgress) {

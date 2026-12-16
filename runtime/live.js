@@ -9,7 +9,7 @@
  *  - Automatic upgrade to EventSource (SSE) when an external Push Hub (`Live::useHub`) is configured
  *  - Bundled only on pages that use live() (0 bytes on static/non-live pages)
  */
-__lyn.extend('live', ({ lyn, report }) => {
+__lyn.extend('live', ({ lyn, php, report }) => {
   const subs = []; // { state, varName, channel, rpc, args, el, inflight }
   const STEPS = [1500, 3000, 5000, 10000];
   let stepIdx = 0;
@@ -47,9 +47,9 @@ __lyn.extend('live', ({ lyn, report }) => {
     const res = await fetch('/_lyn/rpc', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Lyn-Rpc': '1' },
-      body: JSON.stringify({ fn, args: args || [] }),
+      body: php.json({ fn, args: args || [] }),
     });
-    const data = await res.json();
+    const data = php.parseJson(await res.text());
     if (!res.ok || (data && data.error)) {
       throw new Error((data && data.error) || ('RPC failed (' + res.status + ')'));
     }
@@ -124,7 +124,7 @@ __lyn.extend('live', ({ lyn, report }) => {
       }
       es.onmessage = (e) => {
         try {
-          const ev = JSON.parse(e.data);
+          const ev = php.parseJson(e.data);
           if (ev && typeof ev.id === 'number' && ev.id > cursor) cursor = ev.id;
           dispatchBatch([ev], true);
         } catch (_) {}
@@ -167,7 +167,7 @@ __lyn.extend('live', ({ lyn, report }) => {
       }
       const nextTag = res.headers && typeof res.headers.get === 'function' ? res.headers.get('ETag') : '';
       if (nextTag) etag = nextTag;
-      const data = await res.json();
+      const data = php.parseJson(await res.text());
       if (data && typeof data.cursor === 'number' && data.cursor > cursor) {
         cursor = data.cursor;
       }

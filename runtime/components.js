@@ -7,7 +7,7 @@
  * it). The server's HTML gives the first render its state. It builds on the blocks module, which comes before
  * it; a page brings it with its components when one of them has such markup (see Lyn\Runtime\BrowserRuntime).
  */
-__lyn.extend('components', ({ global, lyn, modules, report, reactive, unmount }) => {
+__lyn.extend('components', ({ global, lyn, php, modules, report, reactive, unmount }) => {
   const blocks = modules.blocks;
   const { VNode, add, isEvent, create, createIn, same, patch, patchChildren, canAdopt, adopt, adoptChildren, runMounts } = blocks;
 
@@ -162,7 +162,7 @@ __lyn.extend('components', ({ global, lyn, modules, report, reactive, unmount })
   function adoptComp(node, v, mounts) {
     let state = null;
     try {
-      state = JSON.parse(node.getAttribute('data-pe-s'));
+      state = php.parseJson(node.getAttribute('data-pe-s'));
     } catch (err) {
       report(err, v.tpl.name, 'reading the server state');
     }

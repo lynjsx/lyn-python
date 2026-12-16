@@ -8,7 +8,7 @@
  * file is saved (Server-Sent Events). A server without it answers the same URL with plain JSON, which
  * ends the stream at once; the browser then polls that URL twice a second instead.
  */
-__lyn.extend('hmr', ({ global, lyn, hydrateAll, whenReady, modules }) => {
+__lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
   const { nav, emit, fetchPage, mergeHead, setMeta, runScript, markActiveLinks } = modules.nav;
 
   const hmr = { url: null, last: null, busy: false, pending: null, overlay: null, timer: null, source: null, mode: null };
@@ -124,7 +124,7 @@ __lyn.extend('hmr', ({ global, lyn, hydrateAll, whenReady, modules }) => {
   /** A copy of an island's state as JSON has it; undefined when it has none (it stayed static) or holds what JSON can't (the window). */
   function plain(value) {
     try {
-      return JSON.parse(JSON.stringify(value));
+      return php.parseJson(php.json(value)); // (maps keep their key order)
     } catch (_) {
       return undefined;
     }
@@ -188,16 +188,16 @@ __lyn.extend('hmr', ({ global, lyn, hydrateAll, whenReady, modules }) => {
       // Every island has its state script, as Lyn\Runtime\ComponentContext writes it
       const script = next.querySelector('script[type="application/json"][data-pe-state="' + el.getAttribute('data-pe-id') + '"]');
       if (!script) continue;
-      const data = JSON.parse(script.textContent);
+      const data = php.parseJson(script.textContent);
       let changed = false;
       for (const key of Object.keys(data.state)) {
-        if (key in old && sameShape(old[key], data.state[key]) && JSON.stringify(old[key]) !== JSON.stringify(data.state[key])) {
+        if (key in old && sameShape(old[key], data.state[key]) && php.json(old[key]) !== php.json(data.state[key])) {
           data.state[key] = old[key];
           changed = true;
         }
       }
       if (changed) {
-        script.textContent = JSON.stringify(data).replace(/</g, '\\u003c');
+        script.textContent = php.json(data).replace(/</g, '\\u003c');
         restored.push(el.getAttribute('data-pe-id'));
       }
     }

@@ -53,7 +53,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       v.el = value;
       out.push(v);
     } else if (isPlainObject(value)) {
-      for (const k of Object.keys(value)) add(out, value[k]);
+      for (const item of php.values(value)) add(out, item);
     } else {
       out.push(new VNode(null, null, null, undefined, php.strval(value), null));
     }
@@ -819,7 +819,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
   function normalizeItems(listed) {
     const items = raw(listed);
     if (Array.isArray(items)) return items;
-    return isPlainObject(items) ? Object.values(items) : []; // a PHP array with keys, or nothing to list
+    return isPlainObject(items) ? php.values(items) : []; // a PHP array with keys (in their order), or nothing to list
   }
 
   function listToVNodes(list) {
