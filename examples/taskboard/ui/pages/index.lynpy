@@ -30,6 +30,7 @@ def col_label(col: str) -> str:
     return "Done"
 
 
+@permission("tasks.view", label="View TaskBoard", group="Tasks", enforce=False)
 def Index():
     tasks = live("tasks", list_tasks())
     draft = state("")
@@ -40,6 +41,7 @@ def Index():
     err_msg = state("")
     uploaded, upload_status, upload_err, uploading, do_upload, progress = call("/api/upload", method="POST")
 
+    can_manage_board = isAllowed("board.manage")
     visible = [t for t in tasks if filter_prio == "all" or t["priority"] == filter_prio]
     open_count = sum(1 for t in tasks if t["column"] != "done")
 
@@ -113,6 +115,12 @@ def Index():
                     {<span class="ok">Uploaded: {uploaded["filename"]}</span> if upload_status == "success" else None}
                     {<span class="err">{upload_err}</span> if upload_err is not None else None}
                 </div>
+
+                <div permission="board.manage" class="form-row">
+                    <a href="/_lyn/admin" data-reload class="pill">Manage Board in Admin</a>
+                </div>
+                {<a href="/api/admin/tasks" class="pill">Export Tasks JSON</a> if is_allowed("tasks.export") else None}
+                {<span class="ok">Board Manager Active</span> if can_manage_board else None}
             </section>
 
             {<p class="err">{err_msg}</p> if err_msg != "" else None}

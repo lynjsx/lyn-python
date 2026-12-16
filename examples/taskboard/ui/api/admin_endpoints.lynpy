@@ -1,0 +1,225 @@
+"""Admin Console endpoints and admin-only actions for Python TaskBoard (`/_lyn/admin`)."""
+
+import csv
+import io
+import platform
+from datetime import datetime, timezone
+
+from bootstrap import TaskBoardStore
+from lyn.auth import Auth
+from lyn.db import Db
+from lyn.errors import RpcError
+from lyn.http.uploaded_file import UploadedFile
+
+
+@admin(group="Dashboard", type=Admin.STATS, title="Workspace KPIs", order=1)
+@route("/api/admin/kpis")
+def admin_kpis():
+    """Live counters across tasks, team accounts, roles, and user groups."""
+    return TaskBoardStore.stats()
+
+
+@admin(group="Dashboard", type=Admin.CHART, title="Tasks by Column", order=2)
+@route("/api/admin/tasks/breakdown")
+def admin_task_breakdown():
+    """Proportional distribution of tasks across To Do, In Progress, and Done."""
+    return TaskBoardStore.column_breakdown()
+
+
+@admin(group="Dashboard", type=Admin.DETAIL, title="Runtime Info", order=3)
+@route("/api/admin/system")
+def admin_system_info():
+    """Runtime metadata for the Python TaskBoard instance."""
+    return {
+        "framework": "lyn-python",
+        "pythonVersion": platform.python_version(),
+        "platform": platform.system(),
+        "databaseConnected": Db.has_connection(),
+        "totalTasks": len(TaskBoardStore.all()),
+    }
+
+
+@admin(
+    group="Users & Team",
+    type=Admin.TABLE,
+    title="All Members",
+    order=1,
+    columns=["id", "name", "email", "role", "created_at"],
+    fields={"role": {"type": "select", "options": ["admin", "lead", "member", "viewer"]}},
+)
+@route("/api/admin/users")
+def list_admin_users(role: str = "", search: str = ""):
+    """Browse workspace team accounts with optional role and keyword filtering."""
+    if not Db.has_connection() or not Db.has_table("users"):
+        return {"items": []}
+    rows = Db.table("users").order_by("id", "asc").get()
+    out = []
+    q = str(search or "").strip().lower()
+    want_role = str(role or "").strip().lower()
+    for r in rows:
+        item = {k: v for k, v in r.items() if k != "password_hash"}
+        if want_role and str(item.get("role", "")).lower() != want_role:
+            continue
+        if q and q not in str(item.get("name", "")).lower() and q not in str(item.get("email", "")).lower():
+            continue
+        out.append(item)
+    return {"items": out}
+
+
+@admin(
+    group="Users & Team",
+    type=Admin.FORM,
+    title="Create Member",
+    order=2,
+    submit_label="Create Account",
+    fields={
+        "email": {"type": "email", "placeholder": "ada@taskboard.dev"},
+        "role": {"type": "select", "options": ["member", "lead", "admin", "viewer"]},
+    },
+)
+@permission("users.manage", label="Manage Team Accounts", group="Users")
+def create_admin_member(name: str, email: str, role: str = "member"):
+    """Create a new workspace member account (admin-only, never on /_lyn/rpc)."""
+    clean = validate(
+        {"name": str(name).strip(), "email": str(email).strip().lower(), "role": str(role).strip().lower()},
+        {"name": "required|min:2|max:80", "email": "required|email", "role": "required|in:admin,lead,member,viewer"},
+    )
+    if Db.table("users").where("email", clean["email"]).exists():
+        raise RpcError(f"Email '{clean['email']}' is already registered", 422)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    uid = Db.table("users").insert(
+        {
+            "name": clean["name"],
+            "email": clean["email"],
+            "password_hash": Auth.hash_password("password123", iterations=10_000),
+            "role": clean["role"],
+            "created_at": now,
+        }
+    )
+    return {"id": uid, "name": clean["name"], "email": clean["email"], "role": clean["role"]}
+
+
+@admin(
+    group="Users & Team",
+    type=Admin.IMPORT,
+    title="Import Members CSV",
+    icon="upload",
+    order=3,
+    columns=["name", "email", "role"],
+    fields={"dry_run": {"type": "checkbox", "label": "Dry run (validate only)"}},
+)
+@route("/api/admin/users/import", method="POST")
+def import_admin_users(file: UploadedFile, dry_run: bool = False):
+    """Bulk import workspace member accounts from a CSV file."""
+    if not isinstance(file, UploadedFile):
+        raise RpcError("Missing CSV file upload", 400)
+    raw = file.text().lstrip("\ufeff")
+    reader = csv.DictReader(io.StringIO(raw))
+    imported = 0
+    skipped = 0
+    errors = []
+    total_rows = 0
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    demo_pw = Auth.hash_password("password123", iterations=10_000)
+    for idx, row in enumerate(reader, start=2):
+        total_rows += 1
+        norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+        name = norm.get("name", "")
+        email = norm.get("email", "").lower()
+        role = (norm.get("role", "member") or "member").lower()
+        if len(name) < 2 or "@" not in email:
+            skipped += 1
+            errors.append(f"Row {idx}: valid name and email required")
+            continue
+        if role not in ("admin", "lead", "member", "viewer"):
+            skipped += 1
+            errors.append(f"Row {idx}: invalid role '{role}'")
+            continue
+        if Db.table("users").where("email", email).exists():
+            skipped += 1
+            errors.append(f"Row {idx}: email '{email}' already exists")
+            continue
+        imported += 1
+        if not dry_run:
+            Db.table("users").insert(
+                {
+                    "name": name,
+                    "email": email,
+                    "password_hash": demo_pw,
+                    "role": role,
+                    "created_at": now,
+                }
+            )
+    return {
+        "dryRun": bool(dry_run),
+        "filename": file.filename,
+        "totalRows": total_rows,
+        "imported": imported,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+@admin(
+    group="Tasks & Audit",
+    type=Admin.TABLE,
+    title="All Tasks",
+    order=1,
+    columns=["id", "title", "column", "priority"],
+    fields={
+        "column": {"type": "select", "options": ["todo", "doing", "done"]},
+        "priority": {"type": "select", "options": ["high", "medium", "low"]},
+    },
+)
+@route("/api/admin/tasks")
+def list_admin_tasks(column: str = "", priority: str = ""):
+    """Searchable table of every task across all columns."""
+    tasks = TaskBoardStore.all()
+    col = str(column or "").strip().lower()
+    prio = str(priority or "").strip().lower()
+    items = [
+        {"id": t["id"], "title": t["title"], "column": t["column"], "priority": t["priority"]}
+        for t in tasks
+        if (not col or t["column"] == col) and (not prio or t["priority"] == prio)
+    ]
+    return {"items": items}
+
+
+@admin(
+    group="Tasks & Audit",
+    type=Admin.IMPORT,
+    title="Import Tasks CSV",
+    icon="upload",
+    order=2,
+    columns=["title", "priority", "column"],
+    fields={"dry_run": {"type": "checkbox", "label": "Dry run (validate only)"}},
+)
+@route("/api/admin/tasks/import", method="POST")
+def import_admin_tasks(file: UploadedFile, dry_run: bool = False):
+    """Bulk import tasks into the live board from a CSV file."""
+    if not isinstance(file, UploadedFile):
+        raise RpcError("Missing CSV file upload", 400)
+    raw = file.text()
+    return TaskBoardStore.import_tasks_csv(raw, dry_run=bool(dry_run))
+
+
+@admin(group="Tasks & Audit", type=Admin.LOG, title="Audit Log", order=3)
+@route("/api/admin/audit")
+def list_admin_audit(limit: int = 50):
+    """Chronological workspace audit log."""
+    return TaskBoardStore.audit_log(limit=int(limit))
+
+
+@admin(
+    group="Operations",
+    type=Admin.ACTION,
+    title="Clear Completed Tasks",
+    order=1,
+    danger=True,
+    confirm="Remove all completed tasks from the board?",
+    submit_label="Clear Done",
+)
+@permission("tasks.delete", label="Delete Tasks", group="Tasks")
+def clear_completed_tasks():
+    """Remove all tasks currently in the Done column."""
+    return TaskBoardStore.clear_done()

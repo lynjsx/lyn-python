@@ -5,6 +5,7 @@ CSRF helpers, OAuth 2.0 PKCE S256 helpers, and session/security/CORS middlewares
 from __future__ import annotations
 
 import base64
+from contextvars import ContextVar, Token
 import hashlib
 import hmac
 import json
@@ -21,12 +22,182 @@ from .errors import LynError
 
 log = logging.getLogger("lyn")
 
+_UNSET = object()
+_request_user_var: ContextVar[Any] = ContextVar("lyn_auth_request_user", default=_UNSET)
+
 
 class Auth:
     PASSWORD_ITERATIONS = 600_000
     _secret: str | None = None
     _generated: str | None = None
     _gen_lock = threading.Lock()
+    _table: str = "users"
+    _id_column: str = "id"
+    _password_column: str = "password"
+    _login_redirect: str = "/login"
+    _current_user_resolver: Callable[[], Any] | None = None
+    _gates: dict[str, Callable[..., bool]] = {}
+    _session_user: Any = None
+    _cached_user: Any = None
+    _user_loaded: bool = False
+
+    @classmethod
+    def configure(
+        cls,
+        *,
+        table: str | None = None,
+        id_column: str | None = None,
+        password_column: str | None = None,
+        login_redirect: str | None = None,
+        current_user_resolver: Callable[[], Any] | None = _UNSET,  # type: ignore[assignment]
+    ) -> None:
+        if table is not None:
+            cls._table = str(table).strip() or "users"
+        if id_column is not None:
+            cls._id_column = str(id_column).strip() or "id"
+        if password_column is not None:
+            cls._password_column = str(password_column).strip() or "password"
+        if login_redirect is not None:
+            cls._login_redirect = str(login_redirect).strip() or "/login"
+        if current_user_resolver is not _UNSET:
+            cls._current_user_resolver = current_user_resolver
+        cls.clear_cache()
+
+    @classmethod
+    def table_name(cls) -> str:
+        return cls._table
+
+    @classmethod
+    def id_column(cls) -> str:
+        return cls._id_column
+
+    @classmethod
+    def password_column(cls) -> str:
+        return cls._password_column
+
+    @classmethod
+    def login_redirect(cls) -> str:
+        return cls._login_redirect
+
+    @classmethod
+    def push_request_user(cls, user: Any) -> Token[Any]:
+        return _request_user_var.set(user)
+
+    @classmethod
+    def pop_request_user(cls, token: Token[Any]) -> None:
+        _request_user_var.reset(token)
+
+    @classmethod
+    def set_user(cls, user: Any) -> None:
+        cls._session_user = user
+        cls._cached_user = user
+        cls._user_loaded = True
+        cls._clear_permissions_cache()
+
+    @classmethod
+    def login(cls, user: Any) -> None:
+        cls._session_user = user
+        cls._cached_user = user
+        cls._user_loaded = True
+        cls._clear_permissions_cache()
+
+    @classmethod
+    def logout(cls) -> None:
+        cls._session_user = None
+        cls._cached_user = None
+        cls._user_loaded = False
+        if _request_user_var.get() is not _UNSET:
+            _request_user_var.set(None)
+        cls._clear_permissions_cache()
+
+    @classmethod
+    def user(cls) -> Any:
+        req_u = _request_user_var.get()
+        if req_u is not _UNSET:
+            return req_u
+        if cls._current_user_resolver is not None:
+            if not cls._user_loaded:
+                cls._cached_user = cls._current_user_resolver()
+                cls._user_loaded = True
+            return cls._cached_user
+        return cls._session_user
+
+    @classmethod
+    def check(cls) -> bool:
+        return cls.user() is not None
+
+    @classmethod
+    def guest(cls) -> bool:
+        return cls.user() is None
+
+    @classmethod
+    def define_gate(cls, ability: str, callback: Callable[..., bool]) -> None:
+        cls._gates[str(ability)] = callback
+
+    @classmethod
+    def has_gate(cls, ability: str) -> bool:
+        return str(ability) in cls._gates
+
+    @classmethod
+    def can(cls, ability: str, *args: Any, user: Any = _UNSET) -> bool:
+        target = cls.user() if user is _UNSET else user
+        if target is None:
+            return False
+        key = str(ability)
+        if key in cls._gates:
+            return bool(cls._gates[key](target, *args))
+        if not args:
+            from .permissions import Permissions
+
+            return Permissions.allowed(key, target)
+        return False
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        cls._cached_user = None
+        cls._user_loaded = False
+        cls._clear_permissions_cache()
+
+    @classmethod
+    def reset(cls) -> None:
+        cls._table = "users"
+        cls._id_column = "id"
+        cls._password_column = "password"
+        cls._login_redirect = "/login"
+        cls._current_user_resolver = None
+        cls._gates = {}
+        cls._session_user = None
+        cls._cached_user = None
+        cls._user_loaded = False
+        cls._clear_permissions_cache()
+
+    @classmethod
+    def impersonatable_accounts(cls, limit: int = 50) -> list[dict[str, Any]]:
+        from .db import Db
+
+        if not Db.has_connection() or not Db.has_table(cls._table):
+            return []
+        try:
+            rows = Db.table(cls._table).order_by(cls._id_column, "asc").limit(int(limit)).get()
+        except Exception:
+            return []
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            clean = dict(row)
+            clean.pop(cls._password_column, None)
+            clean.pop("password", None)
+            clean.pop("password_hash", None)
+            out.append(clean)
+        return out
+
+    @staticmethod
+    def _clear_permissions_cache() -> None:
+        try:
+            from .permissions import Permissions
+
+            Permissions.clear_cache()
+        except Exception:
+            pass
 
     @classmethod
     def set_secret(cls, value: str) -> None:

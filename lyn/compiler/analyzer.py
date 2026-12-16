@@ -91,6 +91,8 @@ BROWSER_SAFE_BUILTINS: frozenset[str] = frozenset(
         "z_index",
         "z_index_next",
         "z_index_release",
+        "is_allowed",
+        "isAllowed",
         "navigate",
         "__lyn_jsx__",
     }
@@ -217,6 +219,21 @@ class ServiceAnnotation:
 
 
 @dataclass
+class PermissionAnnotation:
+    key: str
+    label: str = ""
+    group: str = ""
+    description: str = ""
+    fallback: str = ""
+    enforce: bool = True
+
+
+@dataclass
+class AdminAnnotation:
+    hidden: bool = False
+
+
+@dataclass
 class ComponentDef:
     name: str
     params: list[ParamDef]
@@ -242,6 +259,7 @@ class ComponentDef:
     auth: AuthAnnotation | None = None
     rate_limit: RateLimitAnnotation | None = None
     service: ServiceAnnotation | None = None
+    permissions: list[PermissionAnnotation] = field(default_factory=list)
 
 
 @dataclass
@@ -255,6 +273,8 @@ class FunctionDef:
     auth: AuthAnnotation | None = None
     rate_limit: RateLimitAnnotation | None = None
     service: ServiceAnnotation | None = None
+    permissions: list[PermissionAnnotation] = field(default_factory=list)
+    admin: AdminAnnotation | None = None
     called_from_handlers: bool = False
     can_run_in_browser: bool = False
 
@@ -300,6 +320,8 @@ class Analyzer:
         pending_auth: AuthAnnotation | None = None
         pending_rate: RateLimitAnnotation | None = None
         pending_service: ServiceAnnotation | None = None
+        pending_perms: list[PermissionAnnotation] = []
+        pending_admin: AdminAnnotation | None = None
 
         for stmt in tree.body:
             # Support bare top-level DSL statements right above def (route(...), auth(...), etc.)
@@ -314,20 +336,30 @@ class Analyzer:
                         pending_rate = ann
                     elif isinstance(ann, ServiceAnnotation):
                         pending_service = ann
+                    elif isinstance(ann, PermissionAnnotation):
+                        pending_perms.append(ann)
+                    elif isinstance(ann, AdminAnnotation):
+                        pending_admin = ann
                     continue
 
             if isinstance(stmt, ast.FunctionDef):
-                dec_route, dec_auth, dec_rate, dec_service = self._extract_decorators(stmt.decorator_list)
+                dec_route, dec_auth, dec_rate, dec_service, dec_perms, dec_admin = self._extract_decorators(
+                    stmt.decorator_list
+                )
                 route = dec_route or pending_route
                 auth = dec_auth or pending_auth
                 rate = dec_rate or pending_rate
                 service = dec_service or pending_service
+                perms = pending_perms + dec_perms
+                admin_ann = dec_admin or pending_admin
                 pending_route = pending_auth = pending_rate = pending_service = None
+                pending_perms = []
+                pending_admin = None
 
                 name = stmt.name
                 params = self._extract_params(stmt.args)
                 if name and name[0].isupper():
-                    comp = self._analyze_component(stmt, name, params, route, auth, rate, service)
+                    comp = self._analyze_component(stmt, name, params, route, auth, rate, service, perms)
                     self._components.append(comp)
                 else:
                     fn = FunctionDef(
@@ -340,10 +372,14 @@ class Analyzer:
                         auth=auth,
                         rate_limit=rate,
                         service=service,
+                        permissions=perms,
+                        admin=admin_ann,
                     )
                     self._functions.append(fn)
             else:
                 pending_route = pending_auth = pending_rate = pending_service = None
+                pending_perms = []
+                pending_admin = None
                 top_level_stmts.append(stmt)
 
         fn_by_name = {f.name: f for f in self._functions}
@@ -352,6 +388,8 @@ class Analyzer:
                 fn.route is None
                 and fn.auth is None
                 and fn.service is None
+                and fn.admin is None
+                and not fn.permissions
                 and self._pure_browser_function(fn.ast_node, fn_by_name)
             )
 
@@ -381,11 +419,20 @@ class Analyzer:
 
     def _extract_decorators(
         self, decorators: list[ast.expr]
-    ) -> tuple[RouteAnnotation | None, AuthAnnotation | None, RateLimitAnnotation | None, ServiceAnnotation | None]:
+    ) -> tuple[
+        RouteAnnotation | None,
+        AuthAnnotation | None,
+        RateLimitAnnotation | None,
+        ServiceAnnotation | None,
+        list[PermissionAnnotation],
+        AdminAnnotation | None,
+    ]:
         route: RouteAnnotation | None = None
         auth: AuthAnnotation | None = None
         rate: RateLimitAnnotation | None = None
         service: ServiceAnnotation | None = None
+        perms: list[PermissionAnnotation] = []
+        admin_ann: AdminAnnotation | None = None
         for dec in decorators:
             ann = self._extract_annotation(dec)
             if isinstance(ann, RouteAnnotation):
@@ -396,12 +443,18 @@ class Analyzer:
                 rate = ann
             elif isinstance(ann, ServiceAnnotation):
                 service = ann
-        return route, auth, rate, service
+            elif isinstance(ann, PermissionAnnotation):
+                perms.append(ann)
+            elif isinstance(ann, AdminAnnotation):
+                admin_ann = ann
+        return route, auth, rate, service, perms, admin_ann
 
     def _extract_annotation(self, expr: ast.expr) -> Any:
-        # Bare `@auth` decorator without parens
+        # Bare `@auth` / `@admin` decorator without parens
         if isinstance(expr, ast.Name) and expr.id == "auth":
             return AuthAnnotation(ability=None)
+        if isinstance(expr, ast.Name) and expr.id == "admin":
+            return AdminAnnotation(hidden=False)
 
         if not isinstance(expr, ast.Call):
             return None
@@ -411,6 +464,58 @@ class Analyzer:
             fn_name = expr.func.id
         elif isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name) and expr.func.value.id in ("lyn", "Lyn"):
             fn_name = expr.func.attr
+
+        if fn_name in ("admin", "Admin"):
+            hidden = False
+            for kw in expr.keywords:
+                if kw.arg == "hidden" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+                    hidden = kw.value.value
+            return AdminAnnotation(hidden=hidden)
+
+        if fn_name in ("permission", "Permission"):
+            key = ""
+            label = ""
+            group = ""
+            description = ""
+            fallback = ""
+            enforce = True
+            if expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
+                key = expr.args[0].value
+            if len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant) and isinstance(expr.args[1].value, str):
+                label = expr.args[1].value
+            if len(expr.args) >= 3 and isinstance(expr.args[2], ast.Constant) and isinstance(expr.args[2].value, str):
+                group = expr.args[2].value
+            if len(expr.args) >= 4 and isinstance(expr.args[3], ast.Constant) and isinstance(expr.args[3].value, str):
+                description = expr.args[3].value
+            if len(expr.args) >= 5 and isinstance(expr.args[4], ast.Constant) and isinstance(expr.args[4].value, str):
+                fallback = expr.args[4].value
+            if len(expr.args) >= 6 and isinstance(expr.args[5], ast.Constant) and isinstance(expr.args[5].value, bool):
+                enforce = expr.args[5].value
+            for kw in expr.keywords:
+                if not isinstance(kw.value, ast.Constant):
+                    continue
+                if kw.arg == "key" and isinstance(kw.value.value, str):
+                    key = kw.value.value
+                elif kw.arg == "label" and isinstance(kw.value.value, str):
+                    label = kw.value.value
+                elif kw.arg == "group" and isinstance(kw.value.value, str):
+                    group = kw.value.value
+                elif kw.arg == "description" and isinstance(kw.value.value, str):
+                    description = kw.value.value
+                elif kw.arg == "fallback" and isinstance(kw.value.value, str):
+                    fallback = kw.value.value
+                elif kw.arg == "enforce" and isinstance(kw.value.value, bool):
+                    enforce = kw.value.value
+            if key.strip():
+                return PermissionAnnotation(
+                    key=key.strip(),
+                    label=label,
+                    group=group,
+                    description=description,
+                    fallback=fallback,
+                    enforce=enforce,
+                )
+            return None
 
         if fn_name == "route":
             if not expr.args:
@@ -505,6 +610,7 @@ class Analyzer:
         auth: AuthAnnotation | None,
         rate_limit: RateLimitAnnotation | None,
         service: ServiceAnnotation | None,
+        permissions: list[PermissionAnnotation] | None = None,
     ) -> ComponentDef:
         state_vars: list[StateVar] = []
         context_vars: list[ContextVar] = []
@@ -650,6 +756,7 @@ class Analyzer:
             auth=auth,
             rate_limit=rate_limit,
             service=service,
+            permissions=list(permissions or []),
         )
 
     def _is_bare_call(self, node: ast.AST, name: str) -> bool:

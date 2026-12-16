@@ -39,6 +39,19 @@
   function escapeRe(s) {
     return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   }
+  function lynPermissions() {
+    if (Array.isArray(global.__lyn_permissions)) return global.__lyn_permissions;
+    if (global.document && typeof global.document.querySelector === 'function') {
+      const meta = global.document.querySelector('meta[name="lyn-permissions"]');
+      if (meta) {
+        try {
+          const parsed = JSON.parse(meta.getAttribute('content') || '[]');
+          if (Array.isArray(parsed)) return parsed;
+        } catch (_) {}
+      }
+    }
+    return [];
+  }
 
   const py = {
     bool(v) {
@@ -556,6 +569,24 @@
       const key = String(layer || 'modal');
       if (store[key] === val) store[key] = Math.max(py.z_index(key, 0), val - 1);
       return null;
+    },
+    is_allowed(permission) {
+      const rawKey = String(permission === undefined || permission === null ? '' : permission).trim().toLowerCase();
+      if (!rawKey) return false;
+      const wanted = rawKey.split(/[|,]+/).map((s) => s.trim()).filter(Boolean);
+      if (!wanted.length) return false;
+      const grants = lynPermissions();
+      for (let i = 0; i < wanted.length; i++) {
+        const needle = wanted[i];
+        for (let j = 0; j < grants.length; j++) {
+          const g = String(grants[j] || '').trim().toLowerCase();
+          if (!g) continue;
+          if (g === '*' || g === needle) return true;
+          if (g.endsWith('.*') && needle.startsWith(g.slice(0, -1))) return true;
+          if (g.endsWith(':*') && needle.startsWith(g.slice(0, -1))) return true;
+        }
+      }
+      return false;
     }
   };
 

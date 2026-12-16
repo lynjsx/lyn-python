@@ -355,6 +355,7 @@ class Studio:
     <button class="pill" id="tb-live" onclick="switchTab('live','channels')">Live: —</button>
     <button class="icon-btn" id="toggle-theme" title="Switch theme">☀</button>
     <button class="icon-btn" onclick="loadTab(activeTab, activeSub)" title="Refresh">↻</button>
+    <a class="pill" href="/_lyn/admin" title="Application Admin Console">Admin ↗</a>
     <a class="pill" href="/">App ↗</a>
   </div>
 </header>

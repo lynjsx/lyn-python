@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable
 
+from ..admin import Admin, admin
 from ..auth import Auth
 from ..cache import Cache
 from ..db import Db
@@ -12,6 +13,7 @@ from ..env import Env
 from ..errors import ValidationError
 from ..events import Events
 from ..mail import Mail
+from ..permissions import Permission, Permissions, is_allowed, isAllowed, permission
 from ..queue import Queue
 from ..schedule import Schedule
 from ..service import Service
@@ -171,6 +173,9 @@ def validate(data: dict[str, Any], rules: dict[str, str | list[str]]) -> dict[st
 
 
 __all__ = [
+    "Admin",
+    "Permission",
+    "Permissions",
     "Page",
     "Env",
     "Db",
@@ -186,6 +191,10 @@ __all__ = [
     "LiveHub",
     "RawHtml",
     "ZIndex",
+    "admin",
+    "permission",
+    "is_allowed",
+    "isAllowed",
     "route",
     "auth",
     "rate_limit",

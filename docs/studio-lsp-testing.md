@@ -29,6 +29,7 @@ Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme supp
   the **Online Explorer** for component libraries on GitHub (default
   [lynjsx/python-components](https://github.com/lynjsx/python-components)), bundle export and install, and the
   `lyn-ui.lock.json` status. See [Built-in & Shareable UI Components](ui-components.md#4-the-ui-kit-tab-in-lyn-studio).
+- **Topbar `Admin` Link**: click **Admin** in the Studio topbar to open `/_lyn/admin` (the Application Admin Console) directly.
 
 ### Trying a component in the UI Kit tab
 
@@ -43,6 +44,17 @@ Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme supp
 Demos run component code on your machine, in a throwaway project, and are shown in a sandboxed frame that can't
 reach Studio. Online demos only run when you click **Run demo**.
 
+## Application Admin Console (`/_lyn/admin`)
+
+While Lyn Studio (`/_lyn/studio`) is a loopback-only development tool, **Lyn Admin (`/_lyn/admin`)** is a built-in application admin portal designed for **both development and production** (fail-closed in production unless `ability`, `guard`, `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured).
+
+- **Discovery & 9 Typed Renderers**: Auto-discovers admin routes/RPCs by convention or explicit `@admin(...)` / `Admin.register(...)` declarations and renders `Admin.STATS`, `Admin.TABLE`, `Admin.CHART`, `Admin.LOG`, `Admin.DETAIL`, `Admin.FORM`, `Admin.IMPORT`, `Admin.ACTION`, and `Admin.CUSTOM` panels.
+- **CSV Import & Export**: Paired table CSV exports with drag-and-drop CSV uploads, Paste CSV previews, and downloadable CSV templates.
+- **Auth & Localhost Dev Picker**: Built-in rate-limited login (`/_lyn/admin/login`), signed `HttpOnly` session cookies, and a development-only localhost quick admin sign-in picker for admin-role accounts.
+- **Access Control & Built-in Docs**: Manage Granular RBAC Roles, User Groups, and discovered `.lynpy` Permission Objects in the **Access Control** tab (`/_lyn/admin#rbac`), complete with SVG-only icons, a fixed bottom 9-guide `Documentation` dock on every tab, and contextual `Tab Docs` panels.
+
+See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for the full configuration and RBAC reference.
+
 ## Built-in LSP 3.17 Server (`lynpy lsp`)
 
 Start the stdio language server from VS Code, Neovim, Zed, Helix, or PyCharm:
@@ -54,7 +66,7 @@ lynpy lsp
 Capabilities:
 - Real-time JSX + Python `ast` diagnostics on `didOpen` and `didChange`
 - `documentSymbol` for components (static vs interactive), server RPCs, endpoints, and pure helpers
-- `completion` for `state`, `context`, `live`, `call`, `navigate`, `Page.*`, `z_index*`, `validate`, `@route`, `@auth`, `@rate_limit`, `@service`
+- `completion` for `state`, `context`, `live`, `call`, `navigate`, `Page.*`, `z_index*`, `validate`, `@route`, `@auth`, `@admin`, `@permission`, `is_allowed`, `isAllowed`, `@rate_limit`, `@service`
 - `hover` Markdown documentation
 
 ## Built-in HTTP, RPC & Multipart Testing (`AppTester`)

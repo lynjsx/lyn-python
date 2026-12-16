@@ -1,5 +1,6 @@
 """Lyn Python (.lynpy) — Zero-dependency full-stack JSX-in-Python framework."""
 
+from .admin import Admin, admin
 from .auth import Auth
 from .cache import Cache
 from .compiler.file_compiler import CompiledFile, FileCompiler
@@ -9,12 +10,14 @@ from .env import Env
 from .errors import AuthError, CompileError, LynError, RateLimitError, RpcError, ValidationError
 from .events import Events
 from .http.app import App
+from .admin_panel import AdminPanel
 from .http.dev_server import DevServer
 from .http.request import Request
 from .http.response import Response
 from .http.uploaded_file import UploadedFile
 from .integrations import AsgiApp, DjangoAdapter, WsgiMiddleware, init_flask, mount_fastapi, wsgi_app
 from .mail import Mail
+from .permissions import Permission, Permissions, is_allowed, isAllowed, permission
 from .project import Project
 from .queue import Queue
 from .runtime.browser_runtime import BrowserRuntime
@@ -69,6 +72,10 @@ __all__ = [
     "Storage",
     "Mail",
     "Auth",
+    "Admin",
+    "AdminPanel",
+    "Permission",
+    "Permissions",
     "Events",
     "Service",
     "Live",
@@ -95,6 +102,10 @@ __all__ = [
     "ValidationError",
     "route",
     "auth",
+    "admin",
+    "permission",
+    "is_allowed",
+    "isAllowed",
     "rate_limit",
     "service",
     "validate",

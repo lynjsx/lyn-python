@@ -110,11 +110,18 @@ class ComponentContext:
         )
 
     @classmethod
-    def call_component(cls, name: str, current_globals: dict[str, Any], kwargs: dict[str, Any]) -> Any:
+    def call_component(
+        cls,
+        name: str,
+        current_globals: dict[str, Any],
+        kwargs: dict[str, Any],
+        *,
+        permission: Any = None,
+    ) -> Any:
         # 1. Same module first
         fn = current_globals.get(name)
         if callable(fn):
-            return cls._invoke(fn, kwargs)
+            return cls._invoke(fn, kwargs, permission=permission)
 
         # 2. Project-wide cross-file resolver
         resolver = _resolver_var.get()
@@ -124,16 +131,28 @@ class ComponentContext:
                 mod, comp_name = resolved
                 target = getattr(mod, comp_name, None)
                 if callable(target):
-                    return cls._invoke(target, kwargs)
+                    return cls._invoke(target, kwargs, permission=permission)
 
         raise LynError(f"Unknown Lyn component <{name}>")
 
     @classmethod
-    def _invoke(cls, fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    def _invoke(cls, fn: Callable[..., Any], kwargs: dict[str, Any], *, permission: Any = None) -> Any:
+        from ..permissions import Permissions
+
         sig = inspect.signature(fn)
         params = sig.parameters
+        if permission is not None and "permission" not in params:
+            if not Permissions.allowed(str(permission)):
+                return RawHtml("")
+
+        for perm_meta in getattr(fn, "_lyn_permissions", []) or []:
+            if getattr(perm_meta, "enforce", True) and not Permissions.allowed(perm_meta.key):
+                return RawHtml(getattr(perm_meta, "fallback", ""))
+
         has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
         call_kw: dict[str, Any] = {}
+        if permission is not None and ("permission" in params or has_varkw):
+            call_kw["permission"] = permission
         for k, v in kwargs.items():
             if k in params or has_varkw:
                 call_kw[k] = v

@@ -49,7 +49,7 @@ pip install lyn-python
 lynpy new my-app
 cd my-app
 
-# Start the dev server with hot reload & Lyn Studio (http://127.0.0.1:8080/_lyn/studio)
+# Start the dev server with hot reload, Lyn Studio (/_lyn/studio) & Lyn Admin (/_lyn/admin)
 lynpy serve
 ```
 
@@ -66,11 +66,26 @@ lynpy serve
 | **Cron Scheduler** | `lyn.Schedule` | 5-field cron matcher (`every_minute`, `hourly`, `daily_at`, `weekly`, `lynpy schedule:run`) |
 | **Storage & S3/R2** | `lyn.Storage` | `LocalDisk` (HMAC temp URLs) + pure-Python AWS SigV4 `S3Disk` (`put`, `get`, `delete`, `signed_url`) |
 | **Mailer** | `lyn.Mail` | `.lynpy` component HTML emails (`deliver_component`), `ArrayDriver`, `LogDriver`, stdlib `smtplib` `SmtpDriver` |
-| **Auth & Security** | `lyn.Auth` | `hashlib.pbkdf2_hmac` passwords, HMAC-SHA256 signed sessions, CSRF, OAuth 2.0 PKCE S256, session/CORS/security middlewares |
+| **Auth & Security** | `lyn.Auth`, `lyn.Permissions` | `hashlib.pbkdf2_hmac` passwords, HMAC-SHA256 signed sessions, CSRF, OAuth 2.0 PKCE S256, session/CORS/security middlewares, granular RBAC (`Auth.can` delegation) |
+| **Admin Console & RBAC** | `lyn.Admin`, `lyn.Permissions` | Built-in `/_lyn/admin` (9 typed renderers, CSV Import/Export, Login + Localhost Admin Picker, SVG-only icons, fixed 9-guide Docs dock, Access Control tab) & Permission Objects (`<div permission="key">`, `isAllowed`/`is_allowed`, Roles & User Groups) |
 | **Realtime & Mesh** | `LiveHub`, `Events`, `Service` | Multiplexed ETag 304 + SSE `live()`, Domain Events, HMAC-signed microservice RPCs & `--split` |
-| **DX & Frameworks** | `Studio`, `LspServer`, `AppTester` | Unified Lyn Studio (`/_lyn/studio`), LSP 3.17 (`lynpy lsp`), `AppTester`, native **WSGI**, **ASGI**, **FastAPI**, **Flask**, and **Django** |
+| **DX & Frameworks** | `Studio`, `LspServer`, `AppTester` | Unified Lyn Studio (`/_lyn/studio`) with topbar `Admin` link, LSP 3.17 (`lynpy lsp`), `AppTester`, native **WSGI**, **ASGI**, **FastAPI**, **Flask**, and **Django** |
+
+## Application Admin Console (`/_lyn/admin`) & Granular RBAC
+
+Lyn Python ships a built-in, zero-dependency **Application Admin Console** at `/_lyn/admin` for both development and production, paired with a **Granular RBAC** engine:
+
+- **9 typed renderers**: `Admin.STATS`, `Admin.TABLE`, `Admin.CHART`, `Admin.LOG`, `Admin.DETAIL`, `Admin.FORM`, `Admin.IMPORT`, `Admin.ACTION`, and `Admin.CUSTOM` — auto-discovered by convention or configured via `@admin(...)` and `Admin.register(...)`.
+- **CSV Import & Export**: drag-and-drop CSV uploader, Paste CSV live preview, Download Template CSV, and paired Export/Import CSV table toolbars.
+- **Built-in Login & Localhost Admin Picker**: rate-limited login (`/_lyn/admin/login`), signed `HttpOnly` cookies, fail-closed production security, and one-click localhost dev sign-in for admin-role accounts.
+- **SVG-only UI & Built-in Docs**: 23 built-in SVG icons (zero emojis), a fixed bottom 9-guide `Documentation` dock on every tab, and contextual `Tab Docs` guides.
+- **Access Control tab & Permission Objects**: declare permissions directly in `.lynpy` JSX (`<div permission="tasks.delete">`, `<BillingPanel permission="billing.view" />`), on components/endpoints (`@permission("analytics.view")`), or in code (`isAllowed("tasks.create")` / `is_allowed("tasks.create")`), then manage **Roles** and **User Groups** in `/_lyn/admin#rbac`.
+
+See the full [Admin Console (`/_lyn/admin`) & Granular RBAC](docs/admin.md) guide.
 
 ## Documentation
+
+For AI coding assistants and LLMs, see [llms.txt](llms.txt).
 
 ### Getting Started
 - [Getting Started, Config & `.env`](docs/getting-started.md)
@@ -91,6 +106,7 @@ lynpy serve
 - [File Uploads, Local Disk & S3/R2 Storage](docs/uploads-and-storage.md)
 - [Mailer & Component HTML Emails](docs/mail.md)
 - [Auth, Signed Sessions, CSRF & OAuth 2.0](docs/auth-and-middleware.md)
+- [Admin Console (/_lyn/admin) & Granular RBAC](docs/admin.md)
 
 ### Realtime & Scale
 - [Realtime `live()` Subscriptions & LiveHub](docs/live.md)

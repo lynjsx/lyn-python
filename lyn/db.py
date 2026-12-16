@@ -67,6 +67,55 @@ class Connection:
                 conn.commit()
             return int(cur.lastrowid or 0)
 
+    def execute_rowcount(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
+        with self._lock:
+            if self.native is not None:
+                cur = self.native.cursor()
+                cur.execute(sql, tuple(params))
+                if not self._in_tx and hasattr(self.native, "commit"):
+                    self.native.commit()
+                return int(getattr(cur, "rowcount", 0) or 0)
+
+            conn = self._ensure_sqlite()
+            cur = conn.execute(sql, tuple(params))
+            if not self._in_tx:
+                conn.commit()
+            return int(cur.rowcount or 0)
+
+    def has_table(self, name: str) -> bool:
+        clean = _IDENT_RE.sub("", str(name))
+        if not clean:
+            return False
+        with self._lock:
+            if self.native is None:
+                row = self.query_one(
+                    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    (clean,),
+                )
+                return row is not None
+            try:
+                cur = self.native.cursor()
+                cur.execute(f"SELECT 1 FROM {self.quote_ident(clean)} LIMIT 0")
+                cur.fetchall()
+                return True
+            except Exception:
+                return False
+
+    def columns(self, name: str) -> list[dict[str, Any]]:
+        clean = _IDENT_RE.sub("", str(name))
+        if not clean:
+            return []
+        with self._lock:
+            if self.native is None:
+                rows = self.query(f"PRAGMA table_info({self.quote_ident(clean)})")
+                return [{"name": str(r.get("name", "")), "type": str(r.get("type", ""))} for r in rows]
+            try:
+                cur = self.native.cursor()
+                cur.execute(f"SELECT * FROM {self.quote_ident(clean)} LIMIT 0")
+                return [{"name": str(d[0]), "type": ""} for d in (cur.description or [])]
+            except Exception:
+                return []
+
     def query(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         with self._lock:
             if self.native is not None:
@@ -178,6 +227,9 @@ class Query:
                 self._params.append(val)
         return self
 
+    def where_in(self, col: str, values: list[Any] | tuple[Any, ...]) -> Query:
+        return self.where(col, "IN", list(values))
+
     def order_by(self, col: str, direction: str = "asc") -> Query:
         d = "DESC" if str(direction).upper() == "DESC" else "ASC"
         self._orders.append(f"{self._conn.quote_ident(col)} {d}")
@@ -224,11 +276,11 @@ class Query:
             sql += " WHERE " + " AND ".join(self._wheres)
         self._conn.execute(sql, list(attrs.values()) + self._params)
 
-    def delete(self) -> None:
+    def delete(self) -> int:
         sql = f"DELETE FROM {self._conn.quote_ident(self._table)}"
         if self._wheres:
             sql += " WHERE " + " AND ".join(self._wheres)
-        self._conn.execute(sql, self._params)
+        return self._conn.execute_rowcount(sql, self._params)
 
     def _build_select_sql(self) -> str:
         select_list = ", ".join("*" if c == "*" else self._conn.quote_ident(c) for c in self._cols)
@@ -405,6 +457,29 @@ class Db:
             cls._connections[key] = conn
             return conn
         raise DbError(f"No Lyn Db connection registered for '{key}'")
+
+    @classmethod
+    def has_connection(cls, name: str = "default") -> bool:
+        key = str(name)
+        return key in cls._connections or key in cls._factories
+
+    @classmethod
+    def has_table(cls, table_name: str, *, connection: str = "default") -> bool:
+        if not cls.has_connection(connection):
+            return False
+        try:
+            return cls.connection(connection).has_table(table_name)
+        except Exception:
+            return False
+
+    @classmethod
+    def columns(cls, table_name: str, *, connection: str = "default") -> list[dict[str, Any]]:
+        if not cls.has_connection(connection):
+            return []
+        try:
+            return cls.connection(connection).columns(table_name)
+        except Exception:
+            return []
 
     @classmethod
     def table(cls, table_name: str, *, connection: str = "default") -> Query:

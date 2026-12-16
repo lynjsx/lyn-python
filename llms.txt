@@ -1,0 +1,112 @@
+# Lyn Python (.lynpy · v0.2.0)
+
+> Version: v0.2.0 · Canonical: https://lynjsx.com/python/llms.txt · Pinned: https://lynjsx.com/python/v0.2.0/llms.txt
+> Zero-dependency full-stack JSX-in-Python framework (`.lynpy`, Python 3.10+). Components are capitalized Python functions returning JSX; lowercase functions are plain Python or server RPCs. The server renders HTML (0 bytes of JS on static pages); reactive state and handlers compile via Python's built-in `ast` to small tree-shaken JS (`__pe.py`); lowercase functions called from handlers become typed RPC endpoints at `POST /_lyn/rpc`. Zero external PyPI dependencies and no Node.js required. Ships with standalone/WSGI/ASGI/FastAPI/Flask/Django support, Lyn Studio (`/_lyn/studio`), Application Admin Console (`/_lyn/admin`), and Granular RBAC.
+
+## Install & Verification Loop
+
+```bash
+pip install lyn-python                          # or: pip install -e .
+lynpy new my-app && cd my-app                   # scaffold project
+lynpy check --format=json                       # static JSX + Python ast diagnostics (exit 0/1; also --format=github)
+lynpy list --json                               # inspect discovered pages, endpoints, components, RPCs
+lynpy compile ui/pages/index.lynpy              # inspect emitted Python SSR, JS bytes, and tree-shaken __pe.py helpers
+lynpy serve                                     # dev server + HMR + /_lyn/studio + /_lyn/admin at http://127.0.0.1:8080
+python3 -m unittest discover -s tests           # run tests (with lyn.AppTester)
+```
+
+Project config (`lyn.json`): `{"sources": ["ui"], "pages": "ui/pages", "cache": ".lyn-cache", "navigation": "spa", "bootstrap": "bootstrap.py", "public": "public"}`. Optional keys: `studio`, `studio_hosts`, `debug`, `max_body_bytes` (default 16 MiB).
+
+## Writing `.lynpy` Files
+
+```python
+# ui/pages/index.lynpy
+def save_note(text: str):                       # lowercase + called from handler = server RPC (POST /_lyn/rpc)
+    clean = validate({"text": text}, {"text": "required|min:2|max:140"})
+    return f"Saved: {clean['text'].upper()}"
+
+def Index():                                    # capitalized = component; in ui/pages/ = route /
+    draft = state("")                           # reactive state at top level of component
+    status = state("")
+    chars = len(draft)                          # derived single-assignment local (recomputes in browser)
+    Page.title(f"Notes ({chars})")
+
+    def submit(e):                              # local def handler (nonlocal auto-injected; zero async/await)
+        e.preventDefault()
+        status = save_note(draft)
+        draft = ""
+
+    return (
+        <main>
+            <form onSubmit={submit}>
+                <input value={draft} onInput={lambda e: (draft := e.target.value)} />
+                <button type="submit">Save ({chars})</button>
+            </form>
+            {<p>{status}</p> if status else None}
+        </main>
+    )
+```
+
+## Core Rules
+
+- **Components vs Functions**: Capitalized `def Name(...)` is a component rendered as `<Name prop={...} />` (never call as a plain function); components without `state`/`context`/`live`/`call`/reactive `Page.*`/`on*` ship 0 bytes JS. Lowercase `def fn(...)` is plain Python; calling it from a handler registers a server RPC at `POST /_lyn/rpc`; pure lowercase helpers called only in markup compile to `__pe.fn.*`.
+- **State, Context, Live & Call**: Declare `x = state(init)`, `c = context("key", init)`, `rows = live("ch", fetch())` (or auto-tracked `live(fetch())`), and `data, status, error, loading, run, progress = call(url, method="POST")` only at component top level. Mutate state/context only in event handlers; derived locals must be single assignments. Binding the 6th `progress` slot on `call()` switches to XHR 0-100% upload progress.
+- **Handlers & Browser Python (`__pe.py`)**: Write inline `lambda e: (x := e.target.value)` (walrus `:=`) or local `def handler(e):` (supports `try/except`, auto-injects `nonlocal`, zero `async`/`await` for RPCs). `__pe.py` preserves Python truthiness (`[]`/`{}` falsy), deep equality, slicing, f-strings, comprehensions, builtins/str/list/dict methods, `z_index`/`z_index_next`/`z_index_release`. Supports HTML5 DnD (`onDragStart`/`onDrop`), `<canvas onMount={fn} />` (returned function cleans up), and `<div html={trusted} />` (no children).
+- **Pages, Layouts & SPA**: Files under `ui/pages/` map to URLs (`index.lynpy` -> `/`, required params -> `:param` with `: int` coercion); `@route("/products/{slug}")` overrides URLs. `layout.lynpy` (`def Layout(children=None):`) nests automatically; `not_found.lynpy` handles 404s. `Page.title`/`meta`/`head`/`path`/`status`/`redirect` are reactive; `navigate(url, shallow=True|replace=True)` handles SPA/History updates.
+- **Routes, Validation & Uploads**: `@route("/api/...", method="POST"|methods=[...])` exposes JSON/multipart endpoints with auto-injected path/query/JSON/form params, `request`/`req`, `file`/`files` (`UploadedFile`). `validate(data, rules)` returns validated keys or raises HTTP 422 `ValidationError`; throw `RpcError(msg, status)` for client errors. `UploadedFile.validate(max_bytes=..., allowed_types=..., extensions=...)` + `file.safe_name()`; `Storage.LocalDisk` (HMAC signed URLs) and pure-Python AWS SigV4 `Storage.S3Disk` (S3/R2/MinIO).
+- **Full-Stack Batteries (0 PyPI Deps)**: `Env` (`.env`, `env()`), `Db` (stdlib `sqlite3` + DB-API 2.0, `Db.register`, WAL, `Db.table`, `Db.Model` with `live_channel`, `Db.Migrator`), `Cache` (`MemoryStore`/`FileStore`/pure-Python RESP2 `RedisStore`), `Queue` (`@Queue.define`, `dispatch_job`, `job.progress`, `job_progress`, `lynpy queue:work`), `Schedule` (5-field cron, `lynpy schedule:run`), `Mail` (`.lynpy` `deliver_component`, `SmtpDriver`/`LogDriver`/`ArrayDriver`/`Mail.fake()`), `Auth` (PBKDF2-HMAC-SHA256, signed sessions, CSRF, OAuth 2.0 PKCE S256, `@auth`, `@rate_limit`, `app.use(...)`), `Live` (`Live.channel`, `Live.notify`/`live_notify`, ETag 304 + SSE `?stream=1`), `Events`, `Service` (`@service`, `lynpy serve --split=ROLE`), and `UiKit` (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `lynpy ui:add|export|install`).
+- **Frameworks, Studio, LSP & Testing**: Embed via `wsgi_app`, `AsgiApp`, `mount_fastapi`, `init_flask` (`{{ lyn("Comp") }}`), `DjangoAdapter`. Dev server exposes Lyn Studio at `/_lyn/studio` (with topbar `Admin` link), built-in LSP 3.17 via `lynpy lsp`, and zero-dep `AppTester` (`get`, `rpc`, `acting_as`, `post_multipart`).
+
+## Application Admin Console (`/_lyn/admin`) & Granular RBAC
+
+- **Enable & Production Guard**: Auto-enabled in dev (`lynpy serve`). Configure with `app.admin(ability=..., guard=..., authenticate=..., title="Lyn Admin", built_in_login=True, require_login=None, auto_discover=True, include_all=False, allowed_hosts=[...], prefix="/_lyn/admin")`. Fail-closed in production (`APP_ENV=production`): refuses to start unless `ability`, `guard`, `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured.
+- **Auth & Localhost Quick Sign-In**: Built-in rate-limited login (`/_lyn/admin/login`, 10 attempts/60s, signed `HttpOnly` cookie, Sign Out button). In dev on localhost (`127.0.0.1`/`::1`), displays **Localhost Dev - Quick Admin Sign-In** (`POST /_lyn/admin/api/dev-login`) for admin-role accounts (`admin`, `super`, `superadmin`, `super_admin`, `owner`) only; strictly disabled in production.
+- **9 Typed Renderers & Discovery**: Decorate `@route` endpoints, public RPCs, or admin-only `.lynpy` functions (`POST /_lyn/admin/api/invoke`, never exposed on `/_lyn/rpc`) with `@admin(group=..., type=Admin.*, title=..., columns=[...], fields={...}, confirm=..., danger=..., ability=..., hidden=...)`, or configure in `bootstrap.py` with `Admin.group(...)` and `Admin.register(...)`. Convention discovery (`auto_discover=True`) picks up `/admin*`, `/api/admin*`, `admin_*`, and `@auth("...admin...")`. Renderers: `Admin.STATS` (`"stats"`), `Admin.TABLE` (`"table"`), `Admin.CHART` (`"chart"`), `Admin.LOG` (`"log"`), `Admin.DETAIL` (`"detail"`), `Admin.FORM` (`"form"`), `Admin.IMPORT` (`"import"`), `Admin.ACTION` (`"action"`), `Admin.CUSTOM` (`"custom"`).
+- **CSV Import/Export & Built-in Docs**: `Admin.IMPORT` (`UploadedFile` + optional `dry_run: bool = False`, `columns=[...]`) renders drag-and-drop CSV upload, Paste CSV preview, Download Template CSV, and pairs an **Import CSV** button beside **Export CSV** on sibling `Admin.TABLE` cards. Uses 23 SVG-only icons (zero emojis), a fixed bottom 9-guide `Documentation` dock on every tab, and contextual `Tab Docs` panels.
+- **Granular RBAC & Permission Objects (`lyn.Permissions`)**: Permissions in `.lynpy` are auto-discovered into `/_lyn/admin#rbac` (Roles, User Groups, Permission Objects, Access Inspector):
+  - **JSX tags**: `<div permission="tasks.delete">...</div>` and `<BillingPanel permission="billing.view" />` (omitted in SSR + browser; `permission` attribute stripped from DOM HTML).
+  - **Decorator**: `@permission("analytics.view", label="...", group="...", fallback="<p>Restricted</p>")` on components, pages, endpoints, or RPCs.
+  - **Runtime checks & hydration**: `isAllowed("key")` / `is_allowed("key")` in top component bodies, inline JSX, and server functions; SSR hydrates `<meta name="lyn-permissions" content="[...]">` (synced across SPA nav).
+  - **Programmatic Roles & Groups**: `Permissions.ensure_tables()` (7 SQL tables when `Db` connected; in-memory fallback), `Permissions.define(...)`, `Permissions.create_role(name=..., permissions=[...])`, `Permissions.create_user_group(name=..., role_ids=[...], member_ids=[...])`, `Permissions.allowed(...)`, `Permissions.allowed_all(...)`, `Permissions.inspect_user(user_id)`. Supports wildcards (`*`, `tasks.*`, `billing:*`) and OR expressions (`tasks.edit|tasks.manage`).
+  - **`Auth` gate delegation**: `Auth.can(ability)` runs explicit `Auth.define_gate(ability, cb)` first, then delegates to `Permissions.allowed(ability, user)`.
+
+## Security Defaults
+
+- **Secrets & sessions**: `LYN_APP_SECRET` (or `Auth.set_secret(...)`) is required in production (`LYN_ENV`/`APP_ENV=production`); sessions and `LocalDisk` signed URLs use separate derived keys (`Auth.derived_key(...)`), and tokens without expiry are refused.
+- **CSRF & cross-site checks**: `/_lyn/rpc` requires `X-Lyn-Rpc: 1` (or `Config.csrf_verifier`); `@route` POST/PUT/PATCH/DELETE endpoints refuse cross-site browser form posts (`Sec-Fetch-Site: cross-site` or mismatched `Origin`); pages emit `_lyn_csrf` cookie + `<meta name="csrf-token">`.
+- **Data & uploads**: `Db.Model` defaults to `guarded = ("*",)` (declare `fillable` or `guarded` before `create()`/`update_by_id()`); `UploadedFile.validate(...)` sniffs magic bytes (`detected_type`) and blocks HTML/SVG/XML unless named explicitly; `LocalDisk` blocks `..` traversal.
+- **HTML & URLs**: URL attributes (`href`, `src`, `action`, `formaction`, `poster`, ...) sanitize script schemes to `about:blank`; `srcdoc` accepts only `raw_html(...)`; lowercase `onclick={expr}` is a compile error.
+- **Studio, Admin & Mesh**: `/_lyn/studio` answers loopback only (`Host` in `localhost`/`127.0.0.1`/`[::1]` + `studio_hosts`, no proxy headers) and requires `X-Lyn-Studio: 1`. `/_lyn/admin/api/*` enforces `X-Lyn-Admin: 1`, same-origin checks, `Cache-Control: no-store`, and `frame-ancestors 'none'`. `--split` service nodes require `LYN_SERVICE_SECRET` (`X-Lyn-Service-Sig` HMAC-SHA256 + 60s replay protection).
+
+## Common Mistakes (Don'ts)
+
+- Never import React or write `async`/`await` in `.lynpy` handlers - server RPC calls await automatically.
+- Never call `state()`, `context()`, `live()`, or `call()` inside `if`, `for`, or nested functions - declare them at component top level only.
+- Never write lowercase event expressions like `onclick={fn}` - use camelCase `onClick={...}`.
+- Never pass non-JSON objects/closures to `state()` or server RPC arguments/returns.
+- Always register `Live.channel(...)` guards (deny-by-default), declare `fillable`/`guarded` on `Db.Model`, and use the `.lynpy` extension for Lyn Python files.
+
+## Docs
+
+Web documentation: https://lynjsx.com/python/docs
+
+- [Getting Started, Config & .env](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/getting-started.md): install, `lyn.json`, project layout, `lyn.Env`
+- [Common Snippets & Cookbook](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/snippets.md): copy-paste `.lynpy` patterns for forms, state, RPCs, and lists
+- [CLI Commands & Scaffolding](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/cli.md): `lynpy new|serve|check|list|compile|cache|clear|queue:work|schedule:run|lsp|ui:*`
+- [Components, State, call() & Drag-and-Drop](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/components.md): static vs islands, `state()`, handlers, `call()`, DnD, `permission="..."`, sanitization
+- [Built-in & Shareable UI Components](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/ui-components.md): `DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `lynpy ui:add|export|install`
+- [Pages, Layouts & SPA Navigation](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/pages.md): `ui/pages/` routing, `@route`, `layout.lynpy`, `not_found.lynpy`, `navigate()`
+- [Shared Context, Reactive Page & z_index](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/context.md): `context()`, `ContextStore`, reactive `Page.*`, `z_index*`
+- [Python Functions in the Browser (__pe.py)](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/browser-stdlib.md): supported Python builtins, methods, comprehensions, f-strings, pure `__pe.fn.*`
+- [JSON Endpoints, Validation & Middleware](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/endpoints.md): `@route`, param injection, `validate()`, `ValidationError` (422), `app.use()`
+- [Database, Query Builder, Models & Migrations](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/database.md): `lyn.Db`, SQLite3/DB-API 2.0, WAL, `Db.Model` mass assignment, `Db.Migrator`
+- [Cache & Zero-Dep Redis](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/cache.md): `MemoryStore`, `FileStore`, pure-Python TCP RESP2 `RedisStore`
+- [File Uploads, Local Disk & S3/R2 Storage](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/uploads-and-storage.md): `UploadedFile` magic-byte validation, `LocalDisk` signed URLs, AWS SigV4 `S3Disk`
+- [Mailer & Component HTML Emails](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/mail.md): `.lynpy` `deliver_component`, `SmtpDriver` TLS, `Mail.address()`, `Mail.fake()`
+- [Auth, Sessions, CSRF, OAuth 2.0 & RBAC](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/auth-and-middleware.md): PBKDF2, signed sessions, `@auth`, `@rate_limit`, OAuth PKCE, `Auth.can`, `lyn.Permissions`
+- [Admin Console (/_lyn/admin) & Granular RBAC](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/admin.md): `@admin`, 9 typed renderers, CSV Import/Export, Login + Localhost Picker, Permission Objects, Roles & Groups
+- [Realtime live() Subscriptions & LiveHub](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/live.md): `live()`, deny-by-default `Live.channel()`, `live_notify()`, ETag 304 + SSE
+- [Durable Job Queue & Cron Scheduler](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/queue-and-schedule.md): `lyn.Queue`, `job.progress()`, `job_progress()`, `lyn.Schedule` 5-field cron
+- [Microservices (--split) & Domain Events](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/microservices.md): `@service`, `lynpy serve --split=ROLE`, HMAC mesh security, `lyn.Events`
+- [WSGI, ASGI, FastAPI, Flask & Django](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/wsgi-asgi-frameworks.md): `wsgi_app`, `AsgiApp`, `mount_fastapi`, `init_flask`, `DjangoAdapter`
+- [Lyn Studio, LSP 3.17 & AppTester](https://raw.githubusercontent.com/lynjsx/lyn-python/main/docs/studio-lsp-testing.md): `/_lyn/studio`, loopback guard, `lynpy lsp`, `AppTester`

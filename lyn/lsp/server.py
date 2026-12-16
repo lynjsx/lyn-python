@@ -33,6 +33,10 @@ COMPLETIONS: list[dict[str, Any]] = [
     {"label": "@auth", "kind": 14, "detail": '@auth("admin")', "documentation": "Require authentication / ability on endpoint or server RPC"},
     {"label": "@rate_limit", "kind": 14, "detail": "@rate_limit(max=30, per=60)", "documentation": "Apply sliding-window rate limit to server RPC"},
     {"label": "@service", "kind": 14, "detail": '@service("billing")', "documentation": "Mark server function for `--split` microservice offload"},
+    {"label": "@admin", "kind": 14, "detail": '@admin(group="Users", type=Admin.TABLE)', "documentation": "Expose endpoint or RPC in the built-in `/_lyn/admin` console"},
+    {"label": "@permission", "kind": 14, "detail": '@permission("tasks.delete", label="Delete Tasks")', "documentation": "Declare and enforce a granular RBAC Permission Object"},
+    {"label": "is_allowed", "kind": 3, "detail": 'is_allowed("tasks.create")', "documentation": "Check whether the active user holds a granular Permission Object (SSR + browser JS)"},
+    {"label": "isAllowed", "kind": 3, "detail": 'isAllowed("tasks.create")', "documentation": "CamelCase alias for `is_allowed()` (SSR + browser JS)"},
 ]
 
 

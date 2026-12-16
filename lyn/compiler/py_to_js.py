@@ -85,6 +85,8 @@ BUILTIN_MAP: dict[str, str] = {
     "z_index": "z_index",
     "z_index_next": "z_index_next",
     "z_index_release": "z_index_release",
+    "is_allowed": "is_allowed",
+    "isAllowed": "is_allowed",
 }
 
 BROWSER_GLOBALS: frozenset[str] = frozenset(
@@ -424,7 +426,14 @@ class PyToJs:
 
         if isinstance(jnode, ElementNode):
             attrs_pairs: list[str] = []
+            perm_js: str | None = None
             for a in jnode.attrs:
+                if a.name == "permission":
+                    if a.kind == "string":
+                        perm_js = json.dumps(a.value)
+                    elif a.kind == "expr":
+                        perm_js = self.emit_expr(ast.parse(a.value, mode="eval").body)
+                    continue
                 key_js = json.dumps(a.name)
                 if EVENT_ATTR_RE.match(a.name):
                     if a.kind == "expr":
@@ -445,19 +454,30 @@ class PyToJs:
             attrs_js = "null" if not attrs_pairs else f"{{ {', '.join(attrs_pairs)} }}"
             kids = [self.emit_jsx_vnode(c) for c in jnode.children]
             args = [json.dumps(jnode.tag), attrs_js, *kids]
-            return f"__pe.h({', '.join(args)})"
+            h_js = f"__pe.h({', '.join(args)})"
+            if perm_js is not None:
+                self._use_py("is_allowed")
+                return f"(__pe.py.is_allowed({perm_js}) ? {h_js} : null)"
+            return h_js
 
         if isinstance(jnode, ComponentNode):
             self.used_modules.add("components")
             self.used_components.add(jnode.name)
             props_pairs: list[str] = []
             key_js = "null"
+            perm_js = None
             for a in jnode.attrs:
                 if a.name == "key":
                     if a.kind == "string":
                         key_js = json.dumps(a.value)
                     elif a.kind == "expr":
                         key_js = self.emit_expr(ast.parse(a.value, mode="eval").body)
+                    continue
+                if a.name == "permission":
+                    if a.kind == "string":
+                        perm_js = json.dumps(a.value)
+                    elif a.kind == "expr":
+                        perm_js = self.emit_expr(ast.parse(a.value, mode="eval").body)
                     continue
                 k = json.dumps(a.name)
                 if a.kind == "string":
@@ -476,7 +496,11 @@ class PyToJs:
                 kids = [self.emit_jsx_vnode(c) for c in jnode.children]
                 children_js = f"__pe.frag({', '.join(kids)})"
             comp_ref = f"(__pe.comps && __pe.comps[{json.dumps(jnode.name)}])"
-            return f"({comp_ref} ? __pe.c({comp_ref}, {{ {', '.join(props_pairs)} }}, {children_js}, {key_js}) : null)"
+            call_js = f"({comp_ref} ? __pe.c({comp_ref}, {{ {', '.join(props_pairs)} }}, {children_js}, {key_js}) : null)"
+            if perm_js is not None:
+                self._use_py("is_allowed")
+                return f"(__pe.py.is_allowed({perm_js}) ? {call_js} : null)"
+            return call_js
 
         return "null"
 
@@ -817,6 +841,17 @@ class PyToJs:
             if m == "redirect":
                 self.used_modules.add("nav")
                 return f"__lyn.navigate({self.emit_expr(node.args[0])}, {{ replace: true }})" if node.args else "null"
+
+        # 1b. `Permissions.allowed(key)` in reactive browser code
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "Permissions"
+            and node.func.attr == "allowed"
+        ):
+            self._use_py("is_allowed")
+            arg_js = self.emit_expr(node.args[0]) if node.args else '""'
+            return f"__pe.py.is_allowed({arg_js})"
 
         # 2. `navigate(url, shallow=..., replace=..., reload=..., title=...)`
         if isinstance(node.func, ast.Name) and node.func.id == "navigate":

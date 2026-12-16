@@ -23,13 +23,21 @@ class RpcEntry:
 
 
 def user_can(user: Any, ability: str) -> bool:
-    """True if `user` has `ability`: `user.can(ability)`, or a dict user's `abilities` list or `role`."""
+    """True if `user` has `ability`: explicit Auth gate, `user.can()`, RBAC Permission Objects, or dict `abilities`/`role`."""
+    from ..auth import Auth
+    from ..permissions import Permissions
+
+    key = str(ability)
+    if Auth.has_gate(key):
+        return Auth.can(key, user=user)
     if hasattr(user, "can") and callable(user.can):
-        return bool(user.can(ability))
+        return bool(user.can(key))
+    if Permissions.allowed(key, user):
+        return True
     if isinstance(user, dict):
         abilities = [str(a) for a in (user.get("abilities") or [])]
         role = str(user.get("role") or "")
-        return ability in abilities or role == ability or role == "admin"
+        return key in abilities or role == key or role == "admin"
     return False
 
 
@@ -43,6 +51,22 @@ def check_auth(fn_def: Any, user: Any) -> None:
     ability = auth_ann.ability
     if ability and not user_can(user, ability):
         raise AuthError(f"Forbidden ({ability} required)", 403)
+
+
+def check_permissions(fn_def: Any, user: Any, fn: Any = None) -> None:
+    """Enforces `@permission(...)` decorators on an endpoint or server RPC: raises AuthError 401 or 403."""
+    from ..permissions import Permissions
+
+    perms = list(getattr(fn, "_lyn_permissions", []) or []) if fn is not None else []
+    if not perms and fn_def is not None:
+        perms = list(getattr(fn_def, "permissions", []) or [])
+    for perm in perms:
+        if not getattr(perm, "enforce", True):
+            continue
+        if not Permissions.allowed(perm.key, user):
+            if user is None:
+                raise AuthError("Unauthenticated", 401)
+            raise AuthError(f"Missing permission '{perm.key}'", 403)
 
 
 def public_error(exc: BaseException, *, debug: bool) -> str:
@@ -148,13 +172,13 @@ class ServerRegistry:
 
         fn_name = str(payload.get("fn", ""))
         args = payload.get("args")
-        if not isinstance(args, list):
+        if not isinstance(args, (list, dict)):
             args = []
         result = self.invoke_one(fn_name, args, request=request, user=user, trusted=trusted)
         return {"ok": True, "result": result}
 
     def invoke_one(
-        self, fn_name: str, args: list[Any], *, request: Any = None, user: Any = None, trusted: bool = False
+        self, fn_name: str, args: list[Any] | dict[str, Any], *, request: Any = None, user: Any = None, trusted: bool = False
     ) -> Any:
         entry = self._entries.get(fn_name)
         if entry is None:
@@ -173,8 +197,9 @@ class ServerRegistry:
         if self.guard is not None and not self.guard(fn_name, args, request, current_user):
             raise AuthError("Forbidden", 403)
 
-        # `@auth` decorator check
+        # `@auth` and `@permission` decorator checks
         check_auth(entry.fn_def, current_user)
+        check_permissions(entry.fn_def, current_user, fn=getattr(entry.mod, entry.fn_def.name, None))
 
         # `@rate_limit` decorator check (a signed mesh call was already counted by the node that received it)
         rl = getattr(entry.fn_def, "rate_limit", None)
@@ -184,7 +209,7 @@ class ServerRegistry:
         # `@service("name")` remote offload in `--split` mode when this process isn't the service worker
         svc = getattr(entry.fn_def, "service", None)
         if svc is not None and svc.name in Service.registry() and os.environ.get("LYN_SPLIT_ROLE", "") != svc.name:
-            return Service.call(svc.name, fn_name, args, user=current_user)
+            return Service.call(svc.name, fn_name, args if isinstance(args, list) else list(args.values()), user=current_user)
 
         return self._call_with_params(entry.mod, entry.fn_def, args)
 
@@ -192,9 +217,11 @@ class ServerRegistry:
     def _enforce_rate_limit(self, fn_name: str, rl: Any, request: Any) -> None:
         self.rate_limiter.hit(fn_name, rl, request)
 
-    def _call_with_params(self, mod: Any, fn_def: Any, args: list[Any]) -> Any:
+    def _call_with_params(self, mod: Any, fn_def: Any, args: list[Any] | dict[str, Any]) -> Any:
         fn = getattr(mod, fn_def.name)
         params = fn_def.params
+        if isinstance(args, dict):
+            return self._call_with_named_params(fn, fn_def, params, args)
         pos_params = [p for p in params if p.kind in ("req", "opt")]
         req_count = sum(1 for p in params if p.kind == "req")
         has_rest = any(p.kind == "rest" for p in params)
@@ -228,6 +255,23 @@ class ServerRegistry:
             raise RpcError(f"{fn_def.name}() missing keyword argument(s): {', '.join(missing)}", 400)
 
         return fn(*self._coerce_positional(params, args), **kw)
+
+    def _call_with_named_params(self, fn: Any, fn_def: Any, params: list[Any], named: dict[str, Any]) -> Any:
+        by_name = {p.name: p for p in params if p.kind not in ("rest", "keyrest")}
+        has_keyrest = any(p.kind == "keyrest" for p in params)
+        kw: dict[str, Any] = {}
+        for raw_key, val in named.items():
+            key = str(raw_key)
+            if key in by_name:
+                kw[key] = self._coerce(by_name[key], val)
+            elif has_keyrest and key.isidentifier():
+                kw[key] = val
+            else:
+                raise RpcError(f"{fn_def.name}() got an unexpected keyword argument '{key}'", 400)
+        missing = [p.name for p in params if p.kind in ("req", "keyreq") and p.name not in kw]
+        if missing:
+            raise RpcError(f"{fn_def.name}() missing required argument(s): {', '.join(missing)}", 400)
+        return fn(**kw)
 
     def _coerce_positional(self, params: list[Any], args: list[Any]) -> list[Any]:
         out: list[Any] = []

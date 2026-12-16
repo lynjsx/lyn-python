@@ -74,6 +74,11 @@ class AppTester:
         self.app = app
         self._default_headers: dict[str, str] = {}
         self._acting_user: Any = None
+        self._cookies: dict[str, str] = {}
+
+    def clear_cookies(self) -> AppTester:
+        self._cookies.clear()
+        return self
 
     def acting_as(self, user: Any) -> AppTester:
         self._acting_user = user
@@ -93,6 +98,18 @@ class AppTester:
         if headers:
             hdrs.update(headers)
         return self._dispatch("POST", path, headers=hdrs, body=json.dumps(data if data is not None else {}))
+
+    def delete_json(self, path: str, data: Any = None, *, headers: dict[str, str] | None = None) -> TestResponse:
+        hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        return self._dispatch("DELETE", path, headers=hdrs, body=json.dumps(data if data is not None else {}))
+
+    def patch_json(self, path: str, data: Any = None, *, headers: dict[str, str] | None = None) -> TestResponse:
+        hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        return self._dispatch("PATCH", path, headers=hdrs, body=json.dumps(data if data is not None else {}))
 
     def rpc(self, fn_name: str, args: list[Any] | None = None, *, headers: dict[str, str] | None = None) -> TestResponse:
         hdrs = {"X-Lyn-Rpc": "1"}
@@ -144,5 +161,18 @@ class AppTester:
         merged = dict(self._default_headers)
         if headers:
             merged.update(headers)
+        if self._cookies and not any(k.lower() == "cookie" for k in merged):
+            merged["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
         req = Request.build(method=method, path=path, headers=merged, body=body)
-        return TestResponse(self.app.handle(req))
+        resp = self.app.handle(req)
+        set_cookie = resp.headers.get("set-cookie")
+        if set_cookie:
+            first = set_cookie.split(";", 1)[0].strip()
+            if "=" in first:
+                ck, cv = first.split("=", 1)
+                ck = ck.strip()
+                if "max-age=0" in set_cookie.lower() or cv == "":
+                    self._cookies.pop(ck, None)
+                else:
+                    self._cookies[ck] = cv.strip()
+        return TestResponse(resp)

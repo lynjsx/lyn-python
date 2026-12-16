@@ -101,7 +101,9 @@ class DevServer:
             cfg = self.app.project.config
             print(f"lyn-python dev server listening on http://{self.host}:{actual_port}")
             if cfg.studio_enabled():
-                print(f"Lyn Studio: http://{self.host}:{actual_port}{cfg.studio_path}")
+                print(f"Lyn Studio UI: http://{self.host}:{actual_port}{cfg.studio_path}")
+            if getattr(self.app, "_admin", None) is not None:
+                print(f"Lyn Admin UI:  http://{self.host}:{actual_port}{self.app._admin.prefix}")
 
         if background:
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

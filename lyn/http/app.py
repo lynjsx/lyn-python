@@ -14,12 +14,15 @@ import time
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import urlsplit
 
+from ..auth import Auth
 from ..config import Config
-from ..errors import RateLimitError, RpcError, ValidationError
+from ..env import Env
+from ..errors import LynError, RateLimitError, RpcError, ValidationError
+from ..permissions import Permissions
 from ..project import EndpointRoute, PageRoute, Project
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
-from ..runtime.server_registry import check_auth, public_error
+from ..runtime.server_registry import check_auth, check_permissions, public_error
 from ..service import SIG_HEADER, Service
 from ..studio import RequestProfiler, Studio
 from .request import PayloadTooLarge, Request
@@ -99,6 +102,79 @@ class App:
         self._middlewares: list[Callable[[Request, Callable[[Request], Response]], Response]] = []
         self._profiler = RequestProfiler()
         self._studio = Studio(project, self._profiler)
+        self._admin: Any = None
+        if project.config.hot_reload:
+            self._enable_dev_admin()
+
+    def _enable_dev_admin(self) -> None:
+        if self._admin is None:
+            from ..admin_panel import AdminPanel
+
+            cfg = self.project.config
+            self._admin = AdminPanel(
+                project=self.project,
+                allow_loopback_dev=True,
+                rpc_path=cfg.rpc_path,
+                studio_url=lambda: cfg.studio_path if cfg.studio_enabled() else None,
+            )
+
+    def hot(self, enabled: bool = True) -> App:
+        """Enables hot reload, Lyn Studio (`/_lyn/studio`), and dev Lyn Admin (`/_lyn/admin`)."""
+        self.project.config.hot_reload = bool(enabled)
+        if enabled:
+            self._enable_dev_admin()
+        return self
+
+    def admin(
+        self,
+        *,
+        guard: Callable[[Request], bool] | None = None,
+        ability: str | None = None,
+        authenticate: Callable[..., Any] | None = None,
+        title: str = "Lyn Admin",
+        built_in_login: bool = True,
+        require_login: bool | None = None,
+        auto_discover: bool = True,
+        include_all: bool = False,
+        allowed_hosts: list[str] | tuple[str, ...] = (),
+        prefix: str = "/_lyn/admin",
+    ) -> App:
+        """Enables the built-in Application Admin Console at `/_lyn/admin` (works in dev and production).
+
+        Fail-closed in production: raises `LynError` unless at least one of `guard`, `ability`,
+        `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured.
+        """
+        from ..admin_panel import AdminPanel
+
+        has_gate = (
+            guard is not None
+            or ability is not None
+            or authenticate is not None
+            or AdminPanel.has_env_credentials()
+        )
+        if not has_gate and Env.is_production():
+            raise LynError(
+                "Unguarded Lyn Admin (app.admin() without guard, ability, authenticate, or LYN_ADMIN_PASSWORD) "
+                "is refused in production"
+            )
+        cfg = self.project.config
+        self._admin = AdminPanel(
+            project=self.project,
+            title=title,
+            guard=guard,
+            ability=ability,
+            authenticate=authenticate,
+            built_in_login=built_in_login,
+            require_login=require_login,
+            auto_discover=auto_discover,
+            include_all=include_all,
+            allow_loopback_dev=not has_gate,
+            allowed_hosts=allowed_hosts,
+            prefix=prefix,
+            rpc_path=cfg.rpc_path,
+            studio_url=lambda: cfg.studio_path if cfg.studio_enabled() else None,
+        )
+        return self
 
     def use(self, mw: Callable[[Request, Callable[[Request], Response]], Response]) -> App:
         self._middlewares.append(mw)
@@ -212,6 +288,10 @@ class App:
             if cfg.studio_enabled() and (path == cfg.studio_path or path.startswith(cfg.studio_path + "/")):
                 return self._studio.handle(req)
 
+            # 0b. Built-in Application Admin Console (`/_lyn/admin`)
+            if self._admin is not None and self._admin.handles(path):
+                return self._admin.handle(req)
+
             # 1. Runtime JS assets (`/_lyn/assets/{lyn,nav,hmr}.js`)
             if path.startswith(cfg.assets_path + "/") and req.method == "GET":
                 asset_name = path[len(cfg.assets_path) + 1 :]
@@ -268,6 +348,18 @@ class App:
         user = req.user
         if user is None and self.project.config.auth_resolver is not None:
             user = self.project.config.auth_resolver(req)
+        if user is None:
+            lyn_tok = req.cookies.get("lyn_session")
+            if lyn_tok:
+                user = Auth.decode_session(lyn_tok)
+        if user is None:
+            adm_tok = req.cookies.get("_lyn_admin_session")
+            if adm_tok:
+                from ..admin_panel import AdminPanel
+
+                user = AdminPanel.decode_session(adm_tok)
+        if user is None:
+            user = Auth.user()
         return user
 
     def _handle_rpc(self, req: Request) -> Response:
@@ -292,7 +384,12 @@ class App:
         if not isinstance(payload, dict):
             return Response.json({"ok": False, "error": "Invalid JSON payload"}, status=400)
 
-        result = self.project.server_registry.dispatch(payload, request=req, user=self._resolve_user(req))
+        user = self._resolve_user(req)
+        tok = Auth.push_request_user(user)
+        try:
+            result = self.project.server_registry.dispatch(payload, request=req, user=user)
+        finally:
+            Auth.pop_request_user(tok)
         return Response.json(result, status=200)
 
     def _handle_live(self, req: Request) -> Response:
@@ -363,75 +460,117 @@ class App:
             return Response.json({"ok": False, "error": "Cross-site request refused"}, status=403)
 
         user = self._resolve_user(req)
-        check_auth(route.fn_def, user)
-        rl = getattr(route.fn_def, "rate_limit", None)
-        if rl is not None:
-            self.project.server_registry.rate_limiter.hit(f"route:{route.fn_def.name}", rl, req)
-
-        all_inputs: dict[str, Any] = dict(req.params)
-        all_inputs.update(path_params)
-
-        pos_args: list[Any] = []
-        kw_args: dict[str, Any] = {}
-        missing = object()
-
-        for p in route.fn_def.params:
-            if p.name in ("request", "req"):
-                val: Any = req
-            elif p.name in ("file", "upload"):
-                val = req.file(p.name) or (next(iter(req.files.values()), None) if req.files else all_inputs.get(p.name, missing))
-            elif p.name == "files":
-                val = req.files
-            elif p.name in req.files:
-                val = req.files[p.name]
-            elif p.name in all_inputs:
-                val = all_inputs[p.name]
-            else:
-                val = missing
-
-            if val is not missing and p.annotation == "int" and isinstance(val, str):
-                try:
-                    val = int(val)
-                except ValueError:
-                    pass
-
-            if p.kind == "req":
-                pos_args.append(None if val is missing else val)
-            elif p.kind == "opt":
-                if val is not missing:
-                    pos_args.append(val)
-            elif p.kind == "keyreq":
-                kw_args[p.name] = None if val is missing else val
-            elif p.kind == "keyopt":
-                if val is not missing:
-                    kw_args[p.name] = val
-
         fn = getattr(route.mod, route.fn_def.name)
-        result = fn(*pos_args, **kw_args)
-        if isinstance(result, Response):
-            return result
-        return Response.json(result, status=200)
+        tok = Auth.push_request_user(user)
+        try:
+            check_auth(route.fn_def, user)
+            check_permissions(route.fn_def, user, fn=fn)
+            rl = getattr(route.fn_def, "rate_limit", None)
+            if rl is not None:
+                self.project.server_registry.rate_limiter.hit(f"route:{route.fn_def.name}", rl, req)
+
+            all_inputs: dict[str, Any] = dict(req.params)
+            all_inputs.update(path_params)
+
+            pos_args: list[Any] = []
+            kw_args: dict[str, Any] = {}
+            missing = object()
+
+            for p in route.fn_def.params:
+                ann = (p.annotation or "").strip()
+                if p.name in ("request", "req") or ann == "Request":
+                    val: Any = req
+                elif ann == "UploadedFile" or p.name in ("file", "upload"):
+                    val = req.file(p.name) or (
+                        next(iter(req.files.values()), None) if req.files else all_inputs.get(p.name, missing)
+                    )
+                elif p.name == "files":
+                    val = req.files
+                elif p.name in req.files:
+                    val = req.files[p.name]
+                elif p.name in all_inputs:
+                    val = all_inputs[p.name]
+                else:
+                    val = missing
+
+                if val is not missing and isinstance(val, str):
+                    if ann == "int":
+                        try:
+                            val = int(val)
+                        except ValueError:
+                            pass
+                    elif ann == "float":
+                        try:
+                            val = float(val)
+                        except ValueError:
+                            pass
+                    elif ann == "bool":
+                        low = val.strip().lower()
+                        if low in ("1", "true", "yes", "on"):
+                            val = True
+                        elif low in ("0", "false", "no", "off", ""):
+                            val = False
+
+                if p.kind == "req":
+                    pos_args.append(None if val is missing else val)
+                elif p.kind == "opt":
+                    if val is not missing:
+                        pos_args.append(val)
+                elif p.kind == "keyreq":
+                    kw_args[p.name] = None if val is missing else val
+                elif p.kind == "keyopt":
+                    if val is not missing:
+                        kw_args[p.name] = val
+
+            result = fn(*pos_args, **kw_args)
+            if isinstance(result, Response):
+                return result
+            return Response.json(result, status=200)
+        finally:
+            Auth.pop_request_user(tok)
 
     def _handle_page(self, route: PageRoute, path_params: dict[str, str], req: Request) -> Response:
-        # Only a token this app made (32 hex chars) is reused; anything else a client sends is replaced.
-        cookie_csrf = req.cookies.get("_lyn_csrf", "")
-        fresh = not _CSRF_COOKIE_RE.match(cookie_csrf)
-        csrf = secrets.token_hex(16) if fresh else cookie_csrf
-        rendered = self.project.render_page_route(
-            route,
-            params=path_params,
-            request_path=req.path,
-            csrf_token=csrf,
-        )
-        if rendered.get("redirect"):
-            return Response.redirect(rendered["redirect"], status=rendered["status"])
+        user = self._resolve_user(req)
+        tok = Auth.push_request_user(user)
+        try:
+            fn = getattr(route.mod, route.comp_def.name, None)
+            perms = list(getattr(fn, "_lyn_permissions", []) or []) if fn is not None else []
+            if not perms:
+                perms = list(getattr(route.comp_def, "permissions", []) or [])
+            expects_json = "application/json" in req.header("accept").lower() or req.is_json
+            for perm in perms:
+                if not getattr(perm, "enforce", True):
+                    continue
+                if not Permissions.allowed(perm.key, user):
+                    if user is None:
+                        if not expects_json:
+                            return Response.redirect(Auth.login_redirect(), status=302)
+                        return Response.json({"error": "Unauthenticated"}, status=401)
+                    if not expects_json:
+                        return Response.text("Forbidden", status=403)
+                    return Response.json({"error": f"Missing permission '{perm.key}'"}, status=403)
 
-        headers = {"x-content-type-options": "nosniff"}
-        if fresh:
-            # The page reads the token from <meta name="csrf-token">, so the cookie can be HttpOnly.
-            secure = "; Secure" if req.is_secure else ""
-            headers["set-cookie"] = f"_lyn_csrf={csrf}; Path=/; SameSite=Lax; HttpOnly{secure}"
-        return Response.html(rendered["html"], status=rendered["status"], headers=headers)
+            # Only a token this app made (32 hex chars) is reused; anything else a client sends is replaced.
+            cookie_csrf = req.cookies.get("_lyn_csrf", "")
+            fresh = not _CSRF_COOKIE_RE.match(cookie_csrf)
+            csrf = secrets.token_hex(16) if fresh else cookie_csrf
+            rendered = self.project.render_page_route(
+                route,
+                params=path_params,
+                request_path=req.path,
+                csrf_token=csrf,
+            )
+            if rendered.get("redirect"):
+                return Response.redirect(rendered["redirect"], status=rendered["status"])
+
+            headers = {"x-content-type-options": "nosniff"}
+            if fresh:
+                # The page reads the token from <meta name="csrf-token">, so the cookie can be HttpOnly.
+                secure = "; Secure" if req.is_secure else ""
+                headers["set-cookie"] = f"_lyn_csrf={csrf}; Path=/; SameSite=Lax; HttpOnly{secure}"
+            return Response.html(rendered["html"], status=rendered["status"], headers=headers)
+        finally:
+            Auth.pop_request_user(tok)
 
     def _try_static(self, path: str) -> Response | None:
         pub = self.project.config.public_path

@@ -73,6 +73,56 @@ Both decorators work the same on server functions (RPC) and on `@route` endpoint
 - Pages set a `_lyn_csrf` cookie (`HttpOnly`, and `Secure` over HTTPS) and put its token in
   `<meta name="csrf-token">`, where the browser runtime reads it.
 
+## Granular RBAC: Permission Objects, Roles & User Groups
+
+Beyond `@auth("admin")` role checks, `lyn.Permissions` provides granular **Permission Objects**, **Roles**, and **User Groups** that can be managed visually in the **Access Control** tab at `/_lyn/admin#rbac` or configured programmatically in Python.
+
+### Declaring & Checking Permissions in `.lynpy`
+
+Permission keys used in `.lynpy` files are auto-discovered for the `/_lyn/admin#rbac/permissions` catalog and role permission matrix:
+
+- **JSX tags**: `<div permission="tasks.delete">...</div>` and `<BillingPanel permission="billing.view" />`
+- **Component, page, endpoint, or RPC decorator** (repeatable): `@permission("analytics.view", label="View Sprint Analytics", group="Analytics", fallback="<p>Restricted</p>")`
+- **Programmatic checks**: `isAllowed("key")` and `is_allowed("key")` in top component bodies, inline JSX, and server functions
+
+### `Auth.can(...)` & Gate Delegation
+
+Register custom gates with `Auth.define_gate(ability, callback)`. When `Auth.can(ability, *args, user=...)` is evaluated — including for `@auth(...)` and `@admin(ability=...)` checks:
+
+1. If an explicit gate is registered for `ability` via `Auth.define_gate(...)`, that callback runs first.
+2. Otherwise (when no extra positional `args` are passed), `Auth.can(...)` delegates directly to `Permissions.allowed(ability, user)`, resolving the user's Roles, User Groups, wildcards (`"*"`, `"tasks.*"`, `"billing:*"`), and OR expressions (`"tasks.edit|tasks.manage"`).
+
+### Programmatic Roles & User Groups (`lyn.Permissions`)
+
+```python
+from lyn import Auth, Permissions
+
+# Register an explicit gate (checked before RBAC fallback)
+Auth.define_gate("billing.refund", lambda user: user.get("role") == "admin")
+
+# Auto-creates 7 RBAC tables when Db is connected (in-memory fallback otherwise)
+Permissions.ensure_tables()
+Permissions.define("reports.export", label="Export Reports", category="Reports")
+
+role = Permissions.create_role(
+    name="Sprint Lead",
+    permissions=["tasks.*", "analytics.view", "reports.export"],
+)
+
+group = Permissions.create_user_group(
+    name="Sprint Leads",
+    role_ids=[role["id"]],
+    member_ids=[2],
+)
+
+Permissions.allowed("tasks.delete", user)               # matches "tasks.*"
+Permissions.allowed("tasks.edit|tasks.manage", user)    # OR expression
+Permissions.allowed_all(["tasks.view", "analytics.view"], user)
+snapshot = Permissions.inspect_user(2)
+```
+
+See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for the full RBAC guide, built-in login, and production `/_lyn/admin` security options.
+
 ## CSRF & OAuth 2.0 PKCE (S256)
 
 ```python

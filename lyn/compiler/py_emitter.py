@@ -165,7 +165,17 @@ class PyEmitter:
             compiled.append("return __LynRawHtml('')")
 
         body_str = "\n".join(textwrap.indent(chunk, "    ") for chunk in compiled if chunk)
-        return f"def {comp.name}({full_sig}):\n{body_str}"
+        dec_lines: list[str] = []
+        for dec in comp.ast_node.decorator_list:
+            dec_name = None
+            if isinstance(dec, ast.Name):
+                dec_name = dec.id
+            elif isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name):
+                dec_name = dec.func.id
+            if dec_name not in LYN_DECORATORS:
+                dec_lines.append(f"@{self._slice(dec)}")
+        header = ("\n".join(dec_lines) + "\n") if dec_lines else ""
+        return f"{header}def {comp.name}({full_sig}):\n{body_str}"
 
     def _state_var_names(self, comp: ComponentDef) -> set[str]:
         names: set[str] = set()
@@ -401,14 +411,27 @@ class PyEmitter:
         el_id: int | None = None
         attr_parts: list[str] = []
         raw_html_expr: str | None = None
+        perm_cond: str | None = None
 
-        if is_root and plan is not None:
+        for attr in el.attrs:
+            if attr.name == "permission":
+                if attr.kind == "string":
+                    perm_cond = f"is_allowed({attr.value!r})"
+                elif attr.kind == "expr":
+                    perm_val = self._replace_jsx_in_python(attr.value, None)
+                    perm_cond = f"is_allowed(str({perm_val}))"
+                break
+
+        if is_root and plan is not None and perm_cond is None:
             plan.has_root_tag = True
             attr_parts.append(
                 f"' data-pe-id=\"' + __lyn_island_id + '\" data-pe-comp=\"' + {plan.component.name!r} + '\"'"
             )
 
         for attr in el.attrs:
+            if attr.name == "permission":
+                continue
+
             em = EVENT_ATTR_RE.match(attr.name)
             if em:
                 if plan is None:
@@ -467,18 +490,22 @@ class PyEmitter:
         open_tag = " + ".join(open_chunks)
 
         if is_void:
-            return f"__LynRawHtml({open_tag})"
+            rendered = f"__LynRawHtml({open_tag})"
+        elif raw_html_expr is not None:
+            rendered = f"__LynRawHtml({open_tag} + ('' if ({raw_html_expr}) is None or ({raw_html_expr}) is False else str({raw_html_expr})) + {json.dumps(f'</{tag}>')})"
+        else:
+            child_exprs = [self._emit_jsx_python(c, plan, is_root=False) for c in el.children]
+            if not child_exprs:
+                rendered = f"__LynRawHtml({open_tag} + {json.dumps(f'</{tag}>')})"
+            else:
+                rendered = (
+                    f"__LynRawHtml({open_tag} + str(__LynRawHtml.join([{', '.join(child_exprs)}]))"
+                    f" + {json.dumps(f'</{tag}>')})"
+                )
 
-        if raw_html_expr is not None:
-            return f"__LynRawHtml({open_tag} + ('' if ({raw_html_expr}) is None or ({raw_html_expr}) is False else str({raw_html_expr})) + {json.dumps(f'</{tag}>')})"
-
-        child_exprs = [self._emit_jsx_python(c, plan, is_root=False) for c in el.children]
-        if not child_exprs:
-            return f"__LynRawHtml({open_tag} + {json.dumps(f'</{tag}>')})"
-        return (
-            f"__LynRawHtml({open_tag} + str(__LynRawHtml.join([{', '.join(child_exprs)}]))"
-            f" + {json.dumps(f'</{tag}>')})"
-        )
+        if perm_cond is not None:
+            return f"({rendered} if {perm_cond} else __LynRawHtml(''))"
+        return rendered
 
     def _emit_jsx_expr_python(self, expr_node: ExprNode, plan: IslandPlan | None) -> str:
         code = expr_node.code
@@ -518,8 +545,15 @@ class PyEmitter:
 
     def _build_component_call_python(self, comp_node: ComponentNode) -> str:
         items: list[str] = []
+        perm_arg: str | None = None
         for a in comp_node.attrs:
             if a.name == "key":
+                continue
+            if a.name == "permission":
+                if a.kind == "string":
+                    perm_arg = json.dumps(a.value)
+                elif a.kind == "expr":
+                    perm_arg = f"({self._replace_jsx_in_python(a.value, None)})"
                 continue
             if a.kind == "string":
                 val_py = json.dumps(a.value)
@@ -533,7 +567,8 @@ class PyEmitter:
             kids = [self._emit_jsx_python(c, None, is_root=False) for c in comp_node.children]
             items.append(f"'children': __LynRawHtml.join([{', '.join(kids)}])")
 
-        return f"__LynCtx.call_component({comp_node.name!r}, globals(), {{{', '.join(items)}}})"
+        perm_kw = f", permission={perm_arg}" if perm_arg is not None else ""
+        return f"__LynCtx.call_component({comp_node.name!r}, globals(), {{{', '.join(items)}}}{perm_kw})"
 
     def _build_reactive_set(self, comp: ComponentDef) -> set[str]:
         rset: set[str] = set()

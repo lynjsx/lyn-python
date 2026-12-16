@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -76,6 +77,23 @@ class Project:
         self._bootstrap_loaded = False
         self._lock = threading.RLock()
         self.refresh()
+
+    def boot(self) -> None:
+        self._load_bootstrap()
+
+    def rel_path(self, file_path: str) -> str:
+        root = self.config.root.rstrip(os.sep) + os.sep
+        return file_path[len(root) :] if file_path.startswith(root) else file_path
+
+    def all_functions(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for file_path, cf in self.compiled_files.items():
+            mod = self._modules.get(file_path)
+            if mod is None:
+                continue
+            for fn in cf.functions:
+                out.append({"file": file_path, "mod": mod, "fn_def": fn})
+        return out
 
     def version_token(self) -> str:
         raw = "|".join(f"{k}:{v}" for k, v in sorted(self._mtimes.items()))
@@ -450,6 +468,8 @@ class Project:
         if low.startswith("<!doctype") or low.startswith("<html"):
             return body_html
 
+        from .permissions import Permissions
+
         title = RawHtml.escape(page_snap.get("title") or "Lyn Python")
         head_tags = "\n".join(page_snap.get("head") or [])
         csrf_meta = f'<meta name="csrf-token" content="{RawHtml.escape(csrf_token)}">' if csrf_token else ""
@@ -459,8 +479,12 @@ class Project:
             else ""
         )
         nav_meta = '<meta name="lyn-navigation" content="spa">' if self.config.navigation == "spa" else ""
+        perms_meta = ""
+        if Permissions.is_active():
+            perms_json = json.dumps(Permissions.effective_permissions(), separators=(",", ":"))
+            perms_meta = f'<meta name="lyn-permissions" content="{RawHtml.escape(perms_json)}">'
 
-        head_extras = "\n".join(x for x in (nav_meta, csrf_meta, rpc_meta, head_tags) if x)
+        head_extras = "\n".join(x for x in (nav_meta, csrf_meta, rpc_meta, perms_meta, head_tags) if x)
         return (
             "<!DOCTYPE html>\n"
             '<html lang="en">\n'
