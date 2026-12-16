@@ -1,0 +1,15 @@
+"""CrudPanel demo: a team list. Click "+ New", try saving with an empty name, then edit and delete rows."""
+
+
+def Demo():
+    columns = [
+        {"key": "name", "label": "Name", "required": True},
+        {"key": "role", "label": "Role", "required": True},
+        {"key": "email", "label": "Email"},
+    ]
+    rows = [
+        {"id": 1, "name": "Elena Santos", "role": "Chair", "email": "elena@example.com"},
+        {"id": 2, "name": "Marco Reyes", "role": "Loan Officer", "email": "marco@example.com"},
+        {"id": 3, "name": "Aisha Bello", "role": "Treasurer", "email": "aisha@example.com"},
+    ]
+    return <CrudPanel title="Team Members" columns={columns} initial_rows={rows} per_page={5} />

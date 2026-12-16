@@ -25,6 +25,23 @@ Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme supp
 - **Jobs & Queue Monitor**: Live counts of queued, running, completed, and failed jobs with percent progress.
 - **Live Request Profiler**: Recent HTTP/RPC requests with status codes and millisecond durations.
 - **Compiler Diagnostics (`lynpy check`)**: Per-file emitted JS byte sizes, runtime modules, and tree-shaken `__pe.py` helpers.
+- **UI Kit**: the built-in components (DataTable, Pagination, VirtualList, CrudPanel) with source and live demos,
+  the **Online Explorer** for component libraries on GitHub (default
+  [lynjsx/python-components](https://github.com/lynjsx/python-components)), bundle export and install, and the
+  `lyn-ui.lock.json` status. See [Built-in & Shareable UI Components](ui-components.md#4-the-ui-kit-tab-in-lyn-studio).
+
+### Trying a component in the UI Kit tab
+
+1. Run `lynpy serve` in your app, and open `http://127.0.0.1:8080/_lyn/studio`.
+2. Click **UI Kit** in the top bar. The **Built-in UI Kit** lists four components.
+3. Click **Demo** on DataTable: a working table appears in a frame. Search, sort and tick rows in it.
+4. Click **+ Add to Project**. Studio writes `ui/components/DataTable.lynpy`, and every page can now use
+   `<DataTable ... />`.
+5. Click **Online Explorer** in the sidebar to see the same components, and community ones, from GitHub. Their
+   **+ Install** also records what you installed in `lyn-ui.lock.json`.
+
+Demos run component code on your machine, in a throwaway project, and are shown in a sandboxed frame that can't
+reach Studio. Online demos only run when you click **Run demo**.
 
 ## Built-in LSP 3.17 Server (`lynpy lsp`)
 

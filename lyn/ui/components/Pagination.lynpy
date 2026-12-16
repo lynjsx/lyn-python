@@ -1,13 +1,15 @@
 """Pagination: accessible server-rendered page links for paginated queries. Static: it ships 0 bytes of
 JavaScript. Install it into your app with `lynpy ui:add Pagination`.
 
-    <Pagination page={page} last_page={last_page} total={total} per_page={20} base_url="/users?page=" />
+    # ui/pages/users.lynpy: def Users(page: int) is the page at /users/:page
+    <Pagination page={page} last_page={last_page} total={total} per_page={20} base_url="/users/" />
 """
 
 
 def Pagination(page: int, last_page: int, total: int, per_page: int = 20, base_url: str = "?page="):
-    last_page = max(1, last_page)
-    page = max(1, min(last_page, page))
+    # A page number from the URL may arrive as text ("/items/abc"): anything that isn't a positive number is page 1.
+    last_page = max(1, int(last_page))
+    page = max(1, min(last_page, int(page) if str(page).isdigit() else 1))
     first_shown = 0 if total == 0 else (page - 1) * per_page + 1
     last_shown = min(total, page * per_page)
     start = max(1, page - 2)

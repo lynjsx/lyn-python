@@ -1,0 +1,18 @@
+"""Pagination demo: the bar on the first, a middle and the last page of 235 items.
+
+In an app, `page` comes from the URL (a page parameter, like `def Items(page: int)`) and `base_url` points at that
+route. Here the links only change the address's #fragment, so the demo stays on this page.
+"""
+
+
+def Demo():
+    return (
+        <div style="display:flex;flex-direction:column;gap:6px;max-width:760px">
+            <strong>First page</strong>
+            <Pagination page={1} last_page={12} total={235} per_page={20} base_url="#page=" />
+            <strong>A page in the middle</strong>
+            <Pagination page={6} last_page={12} total={235} per_page={20} base_url="#page=" />
+            <strong>Last page</strong>
+            <Pagination page={12} last_page={12} total={235} per_page={20} base_url="#page=" />
+        </div>
+    )

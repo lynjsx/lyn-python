@@ -2,7 +2,8 @@
 
 Shares the unified Lyn Studio layout: topbar, collapsible left sidebar, dark/light theme,
 Overview + redacted ENV, Routes & RPC Playground, Live Hub Monitor, Jobs & Queue,
-live Request Profiler, and `lynpy check` Compiler Diagnostics.
+live Request Profiler, `lynpy check` Compiler Diagnostics, and the UI Kit (built-in components,
+Online Explorer, bundle export/install).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from .http.request import Request
 from .http.response import Response
 from .queue import Queue
 from .runtime.live_hub import LiveHub
+from .ui.studio import UI_CSS, UI_JS, UiStudioApi, demo_response
 from .version import VERSION
 
 SECRET_ENV_RE = re.compile(
@@ -67,6 +69,7 @@ class Studio:
     def __init__(self, project: Any, profiler: RequestProfiler) -> None:
         self._project = project
         self._profiler = profiler
+        self._ui = UiStudioApi(project)
 
     def allows(self, req: Request) -> bool:
         """Studio answers only this machine: a loopback client, a loopback (or listed) Host, and no proxy.
@@ -109,6 +112,13 @@ class Studio:
             if req.method == "POST" and not req.is_json:
                 return Response.json({"ok": False, "error": "Studio requires application/json"}, status=415)
 
+        if req.method == "GET" and sub.startswith("/demo/"):
+            # Serves only HTML a Studio POST rendered; the token is random and expires.
+            return demo_response(sub[len("/demo/") :])
+        if sub.startswith("/api/ui/"):
+            res = self._ui.handle(req, sub)
+            if res is not None:
+                return res
         if req.method == "GET" and sub == "/":
             return Response.html(
                 self._render_html(base),
@@ -322,6 +332,7 @@ class Studio:
   .pad{{padding:16px}}
   .muted{{color:var(--muted)}}
   a{{color:var(--link);text-decoration:none}}
+{UI_CSS}
 </style>
 </head>
 <body>
@@ -337,6 +348,7 @@ class Studio:
     <button class="top-nav" data-tab="queue">Jobs &amp; Queue</button>
     <button class="top-nav" data-tab="profiler">Profiler</button>
     <button class="top-nav" data-tab="diagnostics">Diagnostics</button>
+    <button class="top-nav" data-tab="ui">UI Kit</button>
   </nav>
   <div class="tb-right">
     <button class="pill" id="tb-py" onclick="switchTab('overview','summary')">Python {py_ver}</button>
@@ -392,6 +404,7 @@ async function loadTab(tab, sub = null) {{
   if (tab === 'queue') return renderQueue(sub || 'all');
   if (tab === 'profiler') return renderProfiler(sub || 'all');
   if (tab === 'diagnostics') return renderDiagnostics(sub || 'check');
+  if (tab === 'ui') return renderUi(sub || 'catalog');
 }}
 async function renderOverview(sub) {{
   activeSub = sub;
@@ -490,6 +503,7 @@ async function renderDiagnostics(sub) {{
   setSidebar(`<div class="side-group">Diagnostics</div><button class="nav active" onclick="renderDiagnostics('check')"><span>lynpy check</span><span class="nav-count">${{d.errors.length}}</span></button>`);
   setMain(`<h1>Compiler Diagnostics <span class="badge ${{d.ok?'b-get':'b-err'}}">${{d.ok?'0 PROBLEMS':d.errors.length+' ERROR(S)'}}</span></h1><div class="card"><div class="card-head"><span>Compiled .lynpy Files &amp; Tree-Shaken JS</span><span>${{d.files.length}} files</span></div><table><thead><tr><th>File</th><th>Components</th><th>Emitted JS</th><th>Modules</th><th>py Helpers</th></tr></thead><tbody>${{d.files.map(f=>`<tr><td><code>${{esc(f.file)}}</code></td><td>${{f.components.map(c=>`<span class="badge ${{c.interactive?'b-post':'b-get'}}">${{esc(c.name)}}</span>`).join(' ')||'<span class="muted">endpoints/helpers</span>'}}</td><td><code>${{f.jsBytes}} B</code></td><td>${{f.modules.map(m=>`<span class="badge b-attr">${{esc(m)}}</span>`).join('')||'—'}}</td><td>${{f.pyHelpers.map(h=>`<code>${{esc(h)}}</code>`).join(' ')||'—'}}</td></tr>`).join('')}}</tbody></table></div>`);
 }}
+{UI_JS}
 loadTab('overview', 'summary');
 </script>
 </body>

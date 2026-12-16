@@ -1,0 +1,25 @@
+"""DataTable demo: a small product catalog. Try searching for "kitchen", sorting by Price, and ticking rows."""
+
+
+def Demo():
+    columns = [
+        {"key": "id", "label": "ID"},
+        {"key": "name", "label": "Product"},
+        {"key": "category", "label": "Category"},
+        {"key": "price", "label": "Price"},
+    ]
+    rows = [
+        {"id": 1, "name": "Espresso Machine", "category": "Kitchen", "price": 499},
+        {"id": 2, "name": "Pour Over Kettle", "category": "Kitchen", "price": 79},
+        {"id": 3, "name": "Desk Lamp", "category": "Office", "price": 45},
+        {"id": 4, "name": "Standing Desk", "category": "Office", "price": 620},
+        {"id": 5, "name": "Noise-Cancelling Headphones", "category": "Audio", "price": 349},
+        {"id": 6, "name": "Bookshelf Speakers", "category": "Audio", "price": 229},
+        {"id": 7, "name": "Cast Iron Skillet", "category": "Kitchen", "price": 39},
+        {"id": 8, "name": "Monitor Arm", "category": "Office", "price": 119},
+        {"id": 9, "name": "Turntable", "category": "Audio", "price": 299},
+        {"id": 10, "name": "Chef's Knife", "category": "Kitchen", "price": 149},
+        {"id": 11, "name": "Ergonomic Chair", "category": "Office", "price": 540},
+        {"id": 12, "name": "USB Microphone", "category": "Audio", "price": 129},
+    ]
+    return <DataTable title="Catalog" rows={rows} columns={columns} per_page={10} />

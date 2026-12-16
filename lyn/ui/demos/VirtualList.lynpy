@@ -1,0 +1,12 @@
+"""VirtualList demo: 5,000 records, of which only about 25 are in the page at any time. Scroll fast, filter, and
+click a row to highlight it."""
+
+
+def Demo():
+    columns = [
+        {"key": "id", "label": "ID"},
+        {"key": "title", "label": "Title"},
+        {"key": "status", "label": "Status"},
+    ]
+    rows = [{"id": i, "title": f"Record #{i}", "status": "active" if i % 2 == 0 else "queued"} for i in range(1, 5001)]
+    return <VirtualList rows={rows} columns={columns} row_height={40} height={420} />
