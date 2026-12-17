@@ -342,6 +342,7 @@ class Place:
     env: dict[str, Any]
     handler_env: dict[str, Any]
     guard: Formula = True
+    leaf: Any = None  # the local's value (compiler/flow.py) the code is, when it is one
 
 
 class PyToJs:
@@ -525,12 +526,12 @@ class PyToJs:
         if self._place is None or self._in_handler:
             return True  # (a handler asks when it runs)
         hidden = self.locals | set(self._local_aliases)
-        return may_be(self._place.flow.inline_parts(test, self._place.env, hidden), outcome)
+        return may_be(self._place.flow.inline_parts(test, self._place.env, hidden, self._place.leaf), outcome)
 
     def _after(self, test: ast.expr, outcome: bool):
         return self._when(self._outcome(test, outcome)) if self._place is not None else contextlib.nullcontext()
 
-    def _with_env(self, env: dict[str, Any]):
+    def _with_env(self, env: dict[str, Any], leaf: Any = None):
         """Reads the component's locals as they are in env, whatever the function being compiled has of its own."""
         outer = self
         place = self._place
@@ -538,11 +539,11 @@ class PyToJs:
 
         class _Env:
             def __enter__(self) -> None:
-                self.saved = (place.env, outer.locals, outer._local_aliases, outer._dom_vars)
-                place.env, outer.locals, outer._local_aliases, outer._dom_vars = env, set(), {}, set()
+                self.saved = (place.env, place.leaf, outer.locals, outer._local_aliases, outer._dom_vars)
+                place.env, place.leaf, outer.locals, outer._local_aliases, outer._dom_vars = env, leaf, set(), {}, set()
 
             def __exit__(self, *exc: Any) -> None:
-                place.env, outer.locals, outer._local_aliases, outer._dom_vars = self.saved
+                place.env, place.leaf, outer.locals, outer._local_aliases, outer._dom_vars = self.saved
 
         return _Env()
 
@@ -571,8 +572,7 @@ class PyToJs:
             if t[0] == "decided":
                 return self.emit_decision(t[1])
             if t[0] == "state":
-                self._use_py("bool")
-                return f"__pe.py.bool({self.emit_expr(t[1])})"
+                return self.emit_bool(t[1])
             if t[0] == "not":
                 return f"(!{part(t[1])})"
             # `a and b`: b is only asked when a is true, so it is only needed on the page then
@@ -588,6 +588,35 @@ class PyToJs:
 
         with self._with_env(test.env):
             return part(test.parts)
+
+    def emit_bool(self, node: ast.expr) -> str:
+        """An expression whose truth is all that counts, as a JS boolean. What reads no state in it is the server's
+        answer, also behind a local (`show = user["role"] == "admin" and open`): `user` isn't sent for it."""
+        if self._place is not None and not self._in_handler:
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                return f"(!{self.emit_bool(node.operand)})"
+            if isinstance(node, ast.BoolOp):
+                also = isinstance(node.op, ast.And)
+                out: list[str] = []
+                with self._when(True):  # (puts the guard back)
+                    for x in node.values:
+                        out.append(self.emit_bool(x))
+                        self._place.guard = f_and(self._place.guard, self._outcome(x, also))
+                return f"({(' && ' if also else ' || ').join(out)})"
+            flow = self._place.flow
+            if isinstance(node, ast.Name):
+                v = self._flow_value(node.id)
+                if isinstance(v, (Leaf, Cond)) and flow.value_reactive(v):
+                    return self._emit_value(node.id, v, node, truth=True)
+            parts = flow.inline_parts(node, self._place.env, self.locals | set(self._local_aliases), self._place.leaf)
+            if parts[0] == "decided" and not flow.unsure(parts[1]):
+                # It must work in the browser all the same (so that the server may evaluate it once more)
+                uses, props = dict(self.uses), set(self.used_props)
+                self.emit_expr(node)
+                self.uses, self.used_props = uses, props
+                return self.emit_decision(parts[1])
+        self._use_py("bool")
+        return f"__pe.py.bool({self.emit_expr(node)})"
 
     def emit_decision(self, d: Any) -> str:
         if d.problem is not None:
@@ -608,11 +637,13 @@ class PyToJs:
             asked: Formula = True
             parts: list[str] = []
             for k, wanted in way:
+                if self._place.flow.unsure(self._place.flow.decisions[k]):
+                    continue
                 with self._when(asked):
                     js = self.emit_decision(self._place.flow.decisions[k])
                 parts.append(js if wanted else f"!{js}")
                 asked = f_and(asked, f_lit(k, wanted))
-            ways.append(" && ".join(parts))
+            ways.append(" && ".join(parts) or "true")
         return f"({' || '.join(ways)})"
 
     def emit_root(self, v: Any) -> str:
@@ -629,15 +660,15 @@ class PyToJs:
             assert self._place is not None
             saved, self._place.handler_env = self._place.handler_env, x.env
             try:
-                with self._with_env(x.env):
+                with self._with_env(x.env, x if isinstance(x, Leaf) else None):
                     return self.emit_expr(x.expr)
             finally:
                 self._place.handler_env = saved
 
         return self.emit_tree(v, leaf)
 
-    def _emit_value(self, name: str, v: Any, node: ast.AST | None) -> str:
-        """The local `name` of the component, computed where it is read."""
+    def _emit_value(self, name: str, v: Any, node: ast.AST | None, truth: bool = False) -> str:
+        """The local `name` of the component, computed where it is read. `truth`: only whether it is true."""
         assert self._place is not None
         if isinstance(v, Base):
             if v.kind == "state":
@@ -658,6 +689,8 @@ class PyToJs:
             reason = self._server_only(name, v) if self._server_only is not None else None
             if reason is not None:
                 raise self._fail(reason, node)
+        if truth:
+            self._use_py("bool")
         strict, self._strict = self._strict, self._strict or isinstance(v, Cond)
 
         def leaf(x: Any) -> str:
@@ -673,10 +706,11 @@ class PyToJs:
             if isinstance(x, Unset):
                 return f"__pe.php.raise(new Error({json.dumps(f'{name} has no value here: no branch of its if assigned it')}))"
             if isinstance(x, Leaf):
-                with self._with_env(x.env):
-                    return self.emit_expr(x.expr)
+                with self._with_env(x.env, x):
+                    return self.emit_bool(x.expr) if truth else self.emit_expr(x.expr)  # type: ignore[arg-type]
             with self._with_env({name: x}):
-                return self._emit_value(name, x, node)
+                value = self._emit_value(name, x, node)
+                return f"__pe.py.bool({value})" if truth else value
 
         try:
             return f"({self.emit_tree(v, leaf)})"
@@ -703,7 +737,7 @@ class PyToJs:
                 return "() => {}"
             if isinstance(x, Base):
                 return f"() => {{ {self.emit_expr(node)}; }}"
-            with self._with_env(x.env):
+            with self._with_env(x.env, x if isinstance(x, Leaf) else None):
                 return self.emit_handler_fn(x.expr, default_param)["code"]
 
         return f"(s, p, {default_param}) => ({self.emit_tree(v, leaf)})(s, p, {default_param})"
@@ -768,10 +802,9 @@ class PyToJs:
             return self._emit_named_expr(node)
 
         if isinstance(node, ast.UnaryOp):
-            operand = self.emit_expr(node.operand)
             if isinstance(node.op, ast.Not):
-                self._use_py("bool")
-                return f"(!__pe.py.bool({operand}))"
+                return f"(!{self.emit_bool(node.operand)})"
+            operand = self.emit_expr(node.operand)
             if isinstance(node.op, ast.USub):
                 return f"(-({operand}))"
             if isinstance(node.op, ast.UAdd):
@@ -788,13 +821,12 @@ class PyToJs:
             return self._emit_compare(node)
 
         if isinstance(node, ast.IfExp):
-            self._use_py("bool")
-            test = self.emit_expr(node.test)
+            test = self.emit_bool(node.test)
             with self._after(node.test, True):
                 body = self.emit_expr(node.body)
             with self._after(node.test, False):
                 orelse = self.emit_expr(node.orelse)
-            return f"(__pe.py.bool({test}) ? ({body}) : ({orelse}))"
+            return f"({test} ? ({body}) : ({orelse}))"
 
         if isinstance(node, ast.Subscript):
             return self._emit_subscript(node)

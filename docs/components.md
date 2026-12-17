@@ -94,7 +94,8 @@ def Salaries(is_admin: bool):
 
 A visitor who isn't an admin gets no `rows`. The same goes for values assigned in branches (`if is_admin: label =
 secret`), for `Page.title()` after such a return, and for the part of a condition that reads no state (`if shown and
-is_admin`, in any order). Such a condition can use anything Python can, as it never runs in the browser.
+is_admin`, in any order, also behind `not` or in a local: `show = shown and is_admin`, then `if show:`). Written in the
+`if` itself, such a condition can use anything Python can, as it never runs in the browser.
 
 What it doesn't cover:
 
@@ -103,8 +104,9 @@ What it doesn't cover:
 - It is about what the page holds. A server function that a handler calls can be called by anyone who can load the page:
   check permissions in it (see [Auth & Middleware](auth-and-middleware.md)).
 - In a conditional expression inside markup (`{secret if is_admin else "-"}`) the browser decides. The server still
-  leaves out what the visitor's page can't come to read, as long as the condition only compares props and other values
-  (no calls but ones like `len()` or `.get()`). In an event handler it doesn't: there, put the `if` around the handler.
+  leaves out what the visitor's page can't come to read. In an event handler it doesn't: there, put the `if` around the handler.
+- A prop is sent whole: a guest's markup that the browser renders and that reads `user["name"]` puts all of `user` in the
+  page. Pass `name={user["name"]}` instead.
 - The value of a `context()` is shared between components, so it is always sent.
 
 The server decides once, when it renders the page. A condition behind an `if` on state is decided then too, even when the

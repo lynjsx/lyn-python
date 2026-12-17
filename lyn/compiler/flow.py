@@ -100,6 +100,7 @@ class Base:
 
     kind: str  # "state" | "runner" | "prop" | "handler"
     node: ast.AST | None = None
+    late: bool = False  # declared where the server may not come, because of state
 
 
 @dataclass(eq=False)
@@ -108,6 +109,7 @@ class Leaf:
     env: dict[str, Any]
     stmt: ast.stmt | None
     late: bool = False  # assigned where the server may not come, because of state
+    born: int = 0  # when its local got it (Flow._seq)
     memo: tuple[int, bool] | None = None
 
 
@@ -117,6 +119,7 @@ class Cond:
     then: Any
     orelse: Any
     late: bool = False  # assigned where the server may not come, because of state
+    born: int = 0  # when its local got it (Flow._seq)
     memo: tuple[int, bool] | None = None
     # The formulas under which each branch comes to its end, so to the code that reads this: after
     # `if open: if not admin: return ...; label = secret`, a guest never has the label
@@ -133,12 +136,14 @@ class Opaque:
     reactive: bool
     page: bool = False
     late: bool = False  # assigned where the server may not come, because of state
+    born: int = 0  # when its local got it (Flow._seq)
 
 
 @dataclass(eq=False)
 class Unset:
     name: str
     late: bool = False  # assigned where the server may not come, because of state
+    born: int = 0  # when its local got it (Flow._seq)
 
 
 @dataclass(eq=False)
@@ -158,11 +163,14 @@ class Decision:
     forced: bool = False
     seq: int = 0
     problem: CompileError | None = None
+    # Part of a condition the browser evaluates itself: it only says what can be read (see Flow.inline_parts)
+    inline: bool = False
 
 
 @dataclass(eq=False)
 class Test:
-    """A condition, split at its and/or/not: ("decided", Decision), ("state", expr), ("and"|"or", [parts]), ("not", part)."""
+    """A condition, split at its and/or/not: ("decided", Decision), ("state", expr, truth), ("and"|"or", [parts]),
+    ("not", part). truth: the formulas under which a part that reads state can be true, and false."""
 
     parts: Any
     env: dict[str, Any]
@@ -189,7 +197,9 @@ def may_be(parts: Any, outcome: bool) -> Formula:
     if parts[0] == "decided":
         return f_lit(parts[1].id, outcome)
     if parts[0] == "state":
-        return True
+        return parts[2][0 if outcome else 1]
+    if parts[0] == "known":
+        return parts[1] is outcome
     if parts[0] == "not":
         return may_be(parts[1], not outcome)
     every = (parts[0] == "and") == outcome
@@ -209,9 +219,6 @@ MUTATING_METHODS = frozenset(
         "symmetric_difference_update",
     }
 )
-# Calls the server can make once more to decide a condition: they only look at their arguments
-_PLAIN_CALLS = frozenset({"abs", "all", "any", "bool", "float", "int", "isinstance", "len", "max", "min", "round", "str", "sum"})
-_PLAIN_METHODS = frozenset({"count", "endswith", "get", "items", "keys", "lower", "startswith", "strip", "upper", "values"})
 _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 _COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _LOOPS = (ast.For, ast.AsyncFor, ast.While)
@@ -588,6 +595,9 @@ class Flow:
         self._assigned: list[tuple[str, int]] = []
         self._seq = 0
         self._inline: dict[Any, Decision] = {}
+        self._truths: dict[tuple[Any, bool], Formula] = {}
+        # id(statement) -> the decisions in what it assigns: the server makes them there, with the locals it reads
+        self.made_at: dict[int, list[Decision]] = {}
         self._head_calls: list[tuple[str, str, int]] = [("$title", "title", def_node.lineno)]
         self._returns: list[ast.Return] = []
         self.lambdas: list[ast.Lambda] = []
@@ -705,6 +715,8 @@ class Flow:
                         "there would be no value for it. Move it above the first return",
                         st,
                     )
+                for _, base in self._bases[id(st)]:
+                    base.late = late
                 env = {**env, **dict(self._bases[id(st)])}
                 continue
             if isinstance(st, ast.Return):
@@ -743,6 +755,7 @@ class Flow:
             )
         self._assigned.append((name, self._seq))
         value.late = late
+        value.born = self._seq
         return {**env, name: value}
 
     def _assign(self, st: ast.Assign, env: dict[str, Any], late: bool) -> dict[str, Any]:
@@ -838,6 +851,7 @@ class Flow:
             else:
                 cond = Cond(test, x if x is not None else Unset(name), y if y is not None else Unset(name))
                 cond.passes = passes
+                cond.born = self._seq
                 cond.late = self._is_late(x) or self._is_late(y)
                 out[name] = cond
         return out
@@ -860,7 +874,7 @@ class Flow:
             if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
                 return ("not", split(n.operand))
             after_state[0] = True  # `open and admin`: the server stops at open
-            return ("state", n)
+            return ("state", n, self._truth(n, env, set()))
 
         return Test(split(node), env, reactive)
 
@@ -868,7 +882,7 @@ class Flow:
         """A decision the server may have to make where its `if` wasn't reached: the locals it reads must be there,
         with the values the `if` would see."""
         for d in self.decisions:
-            if not d.forced or d.expr is None:
+            if not d.forced or d.expr is None or d.inline:
                 continue
             for name, node, _ in self.reader.reads(d.expr):
                 if self._is_late(d.env.get(name)):
@@ -888,42 +902,95 @@ class Flow:
                     )
                     break
 
-    def inline_parts(self, node: ast.expr, env: dict[str, Any], hidden: set[str]) -> Any:
-        """A condition inside an expression (`{secret if admin and open else ""}`), split like an if's. The browser
-        evaluates it, so it stays as it is: its parts only say what the browser can come to read. One the server can't
-        decide as well (it calls something, or reads a local of the code around it: `hidden`) counts as state."""
+    def inline_parts(self, node: ast.expr, env: dict[str, Any], hidden: set[str], leaf: Any = None) -> Any:
+        """A condition inside an expression (`{secret if admin and open else ""}`) or in a local (`show = admin and
+        open`: `leaf` is its value), split like an if's. The browser evaluates it, so it stays as it is: its parts only
+        say what the browser can come to read. One the server can't decide as well (it reads a local of the code around
+        it, `hidden`, or changes something) counts as state."""
+        if isinstance(node, ast.Constant):
+            return ("known", bool(node.value))
         if isinstance(node, ast.BoolOp):
             kind = "and" if isinstance(node.op, ast.And) else "or"
-            return (kind, [self.inline_parts(x, env, hidden) for x in node.values])
+            return (kind, [self.inline_parts(x, env, hidden, leaf) for x in node.values])
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            return ("not", self.inline_parts(node.operand, env, hidden))
-        if not self._plain(node, env, hidden) or self.expr_reactive(node, env):
-            return ("state", node)
+            return ("not", self.inline_parts(node.operand, env, hidden, leaf))
+        if self.expr_reactive(node, env) or not self._plain(node, env, hidden):
+            return ("state", node, self._truth(node, env, hidden))
+        there = leaf if leaf is not None and leaf.stmt is not None and not leaf.late else None
         names = {name: env.get(name) for name, _, _ in self.reader.reads(node)}
-        key = (ast.dump(node), tuple((n, id(v)) for n, v in sorted(names.items(), key=lambda x: x[0])))
+        key = (ast.dump(node), id(there), tuple((n, id(v)) for n, v in sorted(names.items(), key=lambda x: x[0])))
         if key not in self._inline:
-            self._inline[key] = Decision(len(self.decisions), "if", node, env, forced=True)
-            self.decisions.append(self._inline[key])
+            d = Decision(len(self.decisions), "if", node, env, forced=True, inline=True)
+            self._inline[key] = d
+            self.decisions.append(d)
+            if there is not None:
+                self.made_at.setdefault(id(there.stmt), []).append(d)
         return ("decided", self._inline[key])
 
+    def _truth(self, node: ast.expr, env: dict[str, Any], hidden: set[str]) -> tuple[Formula, Formula]:
+        """The formulas under which a condition that reads state can be true, and false: seen through the local that
+        holds it (`show = admin and open`, then `if show:`)."""
+        if isinstance(node, ast.Name) and node.id not in hidden:
+            v = env.get(node.id)
+            return self._value_truth(v, True), self._value_truth(v, False)
+        if isinstance(node, ast.IfExp):
+            test = self.inline_parts(node.test, env, hidden)
+            then, orelse = self.inline_parts(node.body, env, hidden), self.inline_parts(node.orelse, env, hidden)
+            yes, no = may_be(test, True), may_be(test, False)
+            return (
+                f_or(f_and(yes, may_be(then, True)), f_and(no, may_be(orelse, True))),
+                f_or(f_and(yes, may_be(then, False)), f_and(no, may_be(orelse, False))),
+            )
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool" and len(node.args) == 1:
+            return self._truth(node.args[0], env, hidden)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.comparators[0], ast.Constant):
+            # `show is True` is only true when show is (and may be false whatever show is)
+            wanted, op = node.comparators[0].value, node.ops[0]
+            if isinstance(wanted, bool):
+                held = may_be(self.inline_parts(node.left, env, hidden), wanted)
+                if isinstance(op, (ast.Is, ast.Eq)):
+                    return held, True
+                if isinstance(op, (ast.IsNot, ast.NotEq)):
+                    return True, held
+        return True, True
+
+    def _value_truth(self, v: Any, outcome: bool) -> Formula:
+        if not isinstance(v, (Leaf, Cond)):
+            return True
+        if (v, outcome) not in self._truths:
+            if isinstance(v, Leaf):
+                out = may_be(self.inline_parts(v.expr, v.env, set(), v), outcome)  # type: ignore[arg-type]
+            else:
+                then, orelse = self._value_truth(v.then, outcome), self._value_truth(v.orelse, outcome)
+                out = f_or(f_and(v.guard(True), then), f_and(v.guard(False), orelse))
+            self._truths[(v, outcome)] = out
+        return self._truths[(v, outcome)]
+
     def _plain(self, node: ast.AST, env: dict[str, Any], hidden: set[str]) -> bool:
+        """Whether the server can evaluate code of the browser's once more: a call is of a helper or a builtin that
+        works in the browser too (or the component doesn't compile)."""
         for n in ast.walk(node):
             if isinstance(n, ast.Call):
                 f = n.func
-                named = isinstance(f, ast.Name) and f.id in _PLAIN_CALLS and f.id not in env
-                if not named and not (isinstance(f, ast.Attribute) and f.attr in _PLAIN_METHODS):
+                if not isinstance(f, ast.Name) and not (isinstance(f, ast.Attribute) and f.attr not in MUTATING_METHODS):
                     return False
-            elif isinstance(n, (ast.NamedExpr, ast.Lambda, ast.Await, ast.Yield, ast.YieldFrom)):
+            elif isinstance(n, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
                 return False
-        times: dict[str, int] = {}
-        for name, _ in self._assigned:
-            times[name] = times.get(name, 0) + 1
         for name, _, _ in self.reader.reads(node):
             v = env.get(name)
-            # (the server decides with the locals as they are at the end: one that changes may not be what is read here)
-            if name in hidden or self._is_late(v) or times.get(name, 0) > (0 if isinstance(v, Base) else 1):
+            if name in hidden or self._is_late(v):
+                return False
+            if isinstance(v, Base) and v.kind == "handler" and not (v.node is not None and self._plain(v.node, {**env, name: None}, hidden)):
                 return False
         return True
+
+    def unsure(self, d: Decision) -> bool:
+        """Whether the server may decide an inline one with other values than the browser: a local it reads is
+        assigned again, and the decision isn't made where the value is."""
+        if not d.inline or d.expr is None or any(d in made for made in self.made_at.values()):
+            return False
+        born = {name: getattr(d.env.get(name), "born", 0) for name, _, _ in self.reader.reads(d.expr)}
+        return any(name in born and seq > born[name] for name, seq in self._assigned)
 
     # --- what can't be followed ---
 

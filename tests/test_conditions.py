@@ -385,6 +385,44 @@ class RuledOutOnTheServerTest(_Case):
             return <p>{secret} INC</p>
         """)
 
+    def test_conditions_held_in_a_local(self) -> None:
+        shown = "{if_}\n    return <p>{{secret}} INC</p>\nreturn <div>INC</div>"
+        inline = "return <div>{shown}INC</div>"
+        for held, use in (
+            ("show = admin and n > 0", "if show:"),
+            ("show = n > 0 and admin", "if show:"),
+            ("hidden = not (admin and n > 0)", "if not hidden:"),
+            ("hide = not admin or n == 0", "if not hide:"),
+            ("show = admin and n > 0\nboth = show and n < 9", "if both:"),
+            ("hide = not admin or n == 0\nboth = not hide", "if both:"),
+            ("guest = not admin\nshow = not guest and n > 0", "if show is True:"),
+            ("show = admin\nshow = show and n > 0\nadmin = True", "if show:"),
+            ("show = False\nif admin:\n    show = n > 0", "if show:"),
+            ("show = n > 0 if admin else False", "if bool(show):"),
+            ("show = may(user, admin) and n > 0", "if show:"),
+            ("hidden = not (admin and n > 0)", "{None if hidden else <b>{secret}</b>}"),
+            ("show = admin and n > 0", "{show and <b>{secret}</b>}"),
+            ("show = admin and n > 0\nlabel = secret if show else '-'", "{label}"),
+        ):
+            with self.subTest(held + " / " + use):
+                end = shown.format(if_=use) if use.startswith("if") else inline.replace("{shown}", use)
+                app = self.check(f"n = state(start)\n{held}\n{end}", head="def may(user, admin):\n    return admin and len(user['name']) > 0")
+                for admin in "01":
+                    seen = self.drive(app, f"n=0&admin={admin}", ["b"])
+                    self.assertNotIn(SECRET, seen[0]["html"])
+                    self.assertEqual(SECRET in seen[1]["html"], admin == "1")
+
+    def test_a_condition_does_not_send_what_it_reads(self) -> None:
+        app = self.app(component("""
+            n = state(start)
+            show = user["hash"] == "x" and n > 0
+            if show:
+                return <p>INC</p>
+            return <div>{"a" if user["hash"] and n > 0 else "b"} INC</div>
+        """))
+        self.assertNotIn(SECRET, self.get(app, "n=0&admin=1").body_string)
+        self.assertIn("<div>a ", self.drive(app, "n=0&admin=1", ["b"])[1]["html"])
+
     def test_the_condition_itself(self) -> None:
         for cond in ("admin and str(n) == secret", "n == 0 and admin and str(n) != secret"):
             with self.subTest(cond):

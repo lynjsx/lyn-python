@@ -13,7 +13,7 @@ from typing import Any
 
 from ..errors import CompileError
 from .analyzer import CALL_STATE_SLOTS, ComponentDef, FileAnalysis, FunctionDef
-from .flow import Formula, f_lits, f_ways, has_return, in_scope
+from .flow import Formula, f_and, f_lit, f_lits, f_or, f_ways, has_return, in_scope
 from .jsx_ast import (
     VOID_TAGS,
     ComponentNode,
@@ -72,6 +72,7 @@ def prop_line(component: str, prop: str) -> str:
 _SETUP_MARK = "# lyn:setup"
 _SEND_MARK = "# lyn:send"
 _REACHED_MARK = "# lyn:reached="
+_LOCAL_MARK = "# lyn:local="
 _TEST_RE = re.compile(r"__LYN_TEST_(\d+)__")
 
 
@@ -80,6 +81,20 @@ def _py_formula(f: Formula) -> str:
         return repr(f)
     ways = [" and ".join(f"__lyn_decided({k}) is {v}" for k, v in way) for way in f_ways(f)]
     return f"({' or '.join(ways)})"
+
+
+def _sure(f: Formula, flow: Any) -> Formula:
+    """A formula without the answers the server can't be sure of: then what it guards is sent whatever they are."""
+    if isinstance(f, bool):
+        return f
+    out: Formula = False
+    for way in f_ways(f):
+        one: Formula = True
+        for k, wanted in way:
+            if not flow.unsure(flow.decisions[k]):
+                one = f_and(one, f_lit(k, wanted))
+        out = f_or(out, one)
+    return out
 
 
 def finish_component(code: str, plan: IslandPlan) -> str:
@@ -93,12 +108,13 @@ def finish_component(code: str, plan: IslandPlan) -> str:
     prunable = {sv.name for sv in plan.component.state_vars} | {lv.name for lv in plan.component.live_vars}
     prunable |= {cs.vars["data"] for cs in plan.component.call_specs if "data" in cs.vars}
 
+    uses = {what: _sure(guard, flow) for what, guard in plan.uses.items()}
     setup: list[str] = []
     send: list[str] = []
     raw: list[str] = []
     asked: set[int] = set()
     for p in plan.component.params:
-        guard = plan.uses.get(("prop", p.name), False)
+        guard = uses.get(("prop", p.name), False)
         if guard is True:
             setup.append(prop_line(plan.component.name, p.name))
         elif guard is not False:
@@ -106,11 +122,11 @@ def finish_component(code: str, plan: IslandPlan) -> str:
             value = f"__lyn_given[{p.name!r}]"
             send.append(f"if {_py_formula(guard)} and __LynCtx.json_safe({value}): __lyn_props[{p.name!r}] = {value}")
             asked |= f_lits(guard)
-    for (kind, name), guard in plan.uses.items():
+    for (kind, name), guard in uses.items():
         if kind == "state" and name in prunable and not isinstance(guard, bool):
             send.append(f"if not {_py_formula(guard)}: __lyn_state.pop({name!r}, None); __lyn_live.pop({name!r}, None)")
             asked |= f_lits(guard)
-    for (kind, k), guard in sorted(((u, g) for u, g in plan.uses.items() if u[0] == "if"), key=lambda x: x[0][1]):
+    for (kind, k), guard in sorted(((u, g) for u, g in uses.items() if u[0] == "if"), key=lambda x: x[0][1]):
         if guard is False:
             continue
         test = "" if guard is True else f"{_py_formula(guard)} and "
@@ -159,6 +175,10 @@ def finish_component(code: str, plan: IslandPlan) -> str:
             k = int(bare[len(_REACHED_MARK) :])
             if k in asked:
                 out.append(f"{indent}__lyn_ifs[{k}] = True")
+        elif bare.startswith(_LOCAL_MARK):
+            # (its own decisions, made with the locals it is computed from: they may be assigned again)
+            made = flow.made_at.get(plan.locals[int(bare[len(_LOCAL_MARK) :])], [])
+            out.extend(f"{indent}__lyn_decided({d.id})" for d in made if d.id in asked)
         else:
             out.append(line)
 
@@ -184,6 +204,7 @@ class IslandPlan:
     tests: list[tuple[str, str, set[int]]] = field(default_factory=list)
     decisions: dict[int, str] = field(default_factory=dict)
     root_slot: int | None = None
+    locals: list[int] = field(default_factory=list)  # the id() of each statement that gives a local its value
 
 
 @dataclass
@@ -481,13 +502,17 @@ class PyEmitter:
             return self._emit_compound(stmt, comp, plan, state_var_names)
 
         # 6. Regular statement (may contain inline JSX in a variable)
+        mark = ""
         if self._flow is not None:
             self._enter(stmt)
             self._binding["handler_env"] = self._flow.final
             self._binding["guard"] = self._flow.shown_when(stmt)
+            if plan is not None and isinstance(stmt, (ast.Assign, ast.Expr)):
+                plan.locals.append(id(stmt))
+                mark = f"{_LOCAL_MARK}{len(plan.locals) - 1}\n"
             if id(stmt) in self._flow.promoted:
                 plan = None  # the browser renders this markup itself
-        return self._replace_jsx_in_python(self._slice(stmt), plan, is_root=False)
+        return mark + self._replace_jsx_in_python(self._slice(stmt), plan, is_root=False)
 
     def _enter(self, stmt: ast.AST) -> None:
         """Bindings made from here on are those of markup in stmt."""
