@@ -36,6 +36,7 @@ from urllib.parse import urlsplit
 from ._net import rate_limit_address
 from .admin import Admin
 from .auth import Auth
+from .cache import Cache
 from .db import Db
 from .env import Env
 from .errors import AuthError, LynError, RateLimitError, RpcError, ValidationError
@@ -45,8 +46,6 @@ from .http.uploaded_file import UploadedFile
 from .permissions import Permissions
 from .runtime.server_registry import check_auth, check_permissions, finite_float, user_can
 
-# Roles that manage everything in Access Control, like a holder of the `*` permission.
-_FULL_ACCESS_ROLES = frozenset({"admin", "super", "superadmin", "super_admin"})
 _ADMIN_ROLES = frozenset({"admin", "super", "superadmin", "super_admin", "owner"})
 log = logging.getLogger("lyn")
 
@@ -86,9 +85,13 @@ class _LoginLimiter:
                 return False, retry
             bucket.append(now)
             self._buckets[key] = bucket
-            return True, 0
+        # With a shared Cache store (file, Redis) the limit holds for all processes together
+        if Cache.within_limit(key, max_attempts, decay_seconds) is False:
+            return False, decay_seconds
+        return True, 0
 
-    def clear(self, key: str) -> None:
+    def clear(self, key: str, decay_seconds: int = 60) -> None:
+        Cache.clear_limit(key, decay_seconds)
         with self._lock:
             self._buckets.pop(key, None)
             self._windows.pop(key, None)
@@ -137,6 +140,8 @@ class AdminPanel:
     HEADER = "X-Lyn-Admin"
     HOSTS_ENV = "LYN_ADMIN_HOSTS"
     COOKIE_NAME = "_lyn_admin_session"
+    # Lets somebody who isn't an administrator manage roles and groups, within the permissions they hold
+    RBAC_ABILITY = "admin.rbac"
 
     _login_limiter = _LoginLimiter()
     _dummy_hash: str | None = None
@@ -848,30 +853,26 @@ class AdminPanel:
             msg = str(exc) if (self.allow_loopback_dev or self.project.config.debug_enabled()) else "Internal Server Error"
             return Response.json({"ok": False, "error": msg}, status=500)
 
-    def _rbac_access(self, request: Request, *, write: bool = False) -> _RbacAccess:
+    def _rbac_access(self, request: Request) -> _RbacAccess:
         """What the caller may do in Access Control; raises AuthError 403 without the right to open it.
 
         Entering the console is not enough: a support account let in by `ability="support.console"` could give
         itself the `*` role.
         """
         user = self._active_admin_user(request)
-        role = str((user or {}).get("role") or "").strip().lower()
-        if self.allow_loopback_dev:
-            full = True  # localhost development: whoever is there can sign in as any admin anyway
-        elif user is None:
-            full = self.guard is not None  # the app's own guard let in somebody it doesn't name
+        if user is None:
+            # The app's own guard let in somebody it doesn't name, or the developer is on their own machine.
+            full = self.guard is not None or self.allow_loopback_dev
         else:
             full = (
-                role in _FULL_ACCESS_ROLES
-                or user_can(user, "*")
-                # The console itself is for admins only (`ability="admin"`), or for whoever `authenticate` accepts
-                # without telling accounts apart.
-                or (self.ability or "").lower() in _FULL_ACCESS_ROLES
-                or (self.authenticate is not None and self.ability is None and self.guard is None and not role)
+                self._is_console_admin(user)
+                or (self.allow_loopback_dev and not self._should_require_login())
+                # `authenticate` vouches for its users when it doesn't tell them apart by role.
+                or (self.authenticate is not None and self.ability is None and self.guard is None and not user.get("role"))
             )
         access = _RbacAccess(user, full)
-        if not full and not user_can(user, "rbac.manage") and (write or not user_can(user, "rbac.view")):
-            raise AuthError(f"Access Control needs the '{'rbac.manage' if write else 'rbac.view'}' permission", 403)
+        if not full and not user_can(user, self.RBAC_ABILITY):
+            raise AuthError(f"Access Control needs an admin role or the '{self.RBAC_ABILITY}' permission", 403)
         return access
 
     def _api_rbac_state(self, request: Request) -> Response:
@@ -904,7 +905,7 @@ class AdminPanel:
 
     def _api_rbac_permissions(self, request: Request) -> Response:
         self.project.boot()
-        access = self._rbac_access(request, write=True)
+        access = self._rbac_access(request)
         if request.method == "POST":
             body = request.json
             if not isinstance(body, dict):
@@ -926,7 +927,7 @@ class AdminPanel:
 
     def _api_rbac_roles(self, request: Request) -> Response:
         self.project.boot()
-        access = self._rbac_access(request, write=True)
+        access = self._rbac_access(request)
         if request.method == "POST":
             body = request.json
             if not isinstance(body, dict):
@@ -962,7 +963,7 @@ class AdminPanel:
 
     def _api_rbac_groups(self, request: Request) -> Response:
         self.project.boot()
-        access = self._rbac_access(request, write=True)
+        access = self._rbac_access(request)
         if request.method == "POST":
             body = request.json
             if not isinstance(body, dict):
@@ -1291,6 +1292,10 @@ class AdminPanel:
                         return Response.html(self._render_login_html(request, raw_peer), status=200)
                     return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
                 return Response.json({"ok": False, "error": "Unauthenticated"}, status=401)
+            if self.authenticate is None and not self._is_console_admin(admin_session):
+                if is_api:
+                    return Response.json({"ok": False, "error": "Forbidden"}, status=403)
+                return Response.html(self._render_forbidden_html("Signed-in account is not an administrator."), status=403)
             return None
 
         if self.allow_loopback_dev:
@@ -1305,6 +1310,14 @@ class AdminPanel:
             return None
 
         return Response.json({"ok": False, "error": "Forbidden"}, status=403)
+
+    @staticmethod
+    def _is_console_admin(user: Any) -> bool:
+        """An administrator of the whole console: an admin role, the `admin` ability or the `*` permission."""
+        if user is None:
+            return False
+        role = str(user.get("role") or "").strip().lower() if isinstance(user, dict) else ""
+        return role in _ADMIN_ROLES or user_can(user, "admin") or user_can(user, "*")
 
     @staticmethod
     def _user_satisfies_ability(user: Any, ability: str) -> bool:
@@ -1475,8 +1488,15 @@ class AdminPanel:
                 status=403,
             )
 
-        self._login_limiter.clear(bucket)
-        self._login_limiter.clear(account)
+        if self.ability is None and self.guard is None and self.authenticate is None and not self._is_console_admin(user):
+            # An account in the app's users table is not an administrator for having a password.
+            Auth.logout()
+            return Response.json(
+                {"ok": False, "error": "This account is not an administrator (its role, or the 'admin' ability)."}, status=403
+            )
+
+        self._login_limiter.clear(bucket, 60)
+        self._login_limiter.clear(account, 900)
         token = self.encode_session(user, source=source)
         cookie = self.session_cookie(token, secure=request.is_secure or Env.is_production())
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
@@ -1545,7 +1565,18 @@ class AdminPanel:
             return False
         if Env.is_production():
             return False
+        # Whatever else guards the console: a website whose name resolves to 127.0.0.1 is on localhost too.
+        # (Browsers always send a Host.)
+        host = request.header("host").strip()
+        if host and not self._is_local_host_name(host):
+            return False
         return self._dev_peer_ok(request, raw_peer)
+
+    def _is_local_host_name(self, raw: str) -> bool:
+        name = self._host_name(raw)
+        return name is not None and (
+            name == "localhost" or name.endswith(".localhost") or self._is_valid_ip(name) or name in self._allowed_host_names()
+        )
 
     def _dev_admin_accounts(self, request: Request, raw_peer: str | None) -> list[dict[str, Any]]:
         if not self._is_local_dev_quick_login_allowed(request, raw_peer):
