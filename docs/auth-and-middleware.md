@@ -47,11 +47,14 @@ return Response.json({"ok": True}, headers={"set-cookie": Auth.session_cookie(to
 
 # at logout: the token stops working at once, not only when it expires
 Auth.revoke_session(req.cookies.get("lyn_session"))
+
+# when the password changes or the account is disabled: every token made for this user so far (payload "id")
+Auth.revoke_user_sessions(user["id"])
 ```
 
 Every token has its own id (`_sid`), so each login makes a new one. `Auth.revoke_session()` keeps the id in
 `Cache` until the token would have expired: with several processes, use a shared store (`Cache.use(...)` with
-Redis or a shared folder). While `App` handles a request, `Auth.login()` / `Auth.logout()` change only that
+Redis or a shared folder). `Cache.flush()` leaves these entries in place. While `App` handles a request, `Auth.login()` / `Auth.logout()` change only that
 request's user, never other requests'.
 
 ## Protecting RPCs & Endpoints (`@auth`, `@rate_limit`)
@@ -72,7 +75,7 @@ who opens an `@auth` page is redirected to `Auth.login_redirect()`; a user witho
 has an ability when `user.can(ability)` is true, or, for a dict user, when it is in `user["abilities"]` or equals
 `user["role"]` (`role == "admin"` has every ability). Rate limits count per function and client IP
 (`Request.client_ip`: behind a reverse proxy, list it in `trusted_proxies` or `LYN_TRUSTED_PROXIES`, or every
-visitor shares the proxy's address).
+visitor shares the proxy's address). An IPv6 client counts by its /64 network.
 
 ### Cross-site requests
 

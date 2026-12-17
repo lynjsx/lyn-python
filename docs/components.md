@@ -9,6 +9,7 @@ In `.lynpy`, **Capitalized functions** (`def Counter(...)`) are UI components an
 
 - If a component declares **no** `state()`, `context()`, `live()`, `call()`, reactive `Page.*`, or `on*` event handlers, it is **static** and ships **0 bytes of JavaScript**.
 - If it uses any of those, `lyn-python` hydrates it as a lightweight island (`data-pe-id` + JSON state script) and bundles only the JS runtime modules it uses.
+- An island's page state holds the props its browser code reads, and no others. A prop that a handler or a reactive part does read is in the page's source in full: pass `name={user["name"]}` rather than the whole `user` row.
 
 ## Reactive State (`state()`) & Derived Locals
 

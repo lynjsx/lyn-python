@@ -293,12 +293,14 @@ When an `Admin.TABLE` and an `Admin.IMPORT` share the same `group`, the table to
 
 ## 7. Built-in Login, Localhost Picker & Production Security
 
-`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with per-IP brute-force rate limiting (`10` attempts / `60s`), signed purpose-separated HttpOnly cookies, and a Sign Out button in the topbar.
+`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (`10` attempts / `60s` from one address, `30` / 15 minutes on one account from all addresses), signed purpose-separated HttpOnly cookies, and a Sign Out button in the topbar.
 
 Credentials are verified automatically in this priority order:
 1. **Custom verifier**: `app.admin(authenticate=lambda email, password, req: ...)`
 2. **Environment credentials**: `LYN_ADMIN_PASSWORD_HASH` (or `LYN_ADMIN_PASSWORD`) + optional `LYN_ADMIN_EMAIL` / `LYN_ADMIN_USER` (defaults to `admin`)
 3. **Database `users` table (`Auth`)**: verifies email/username against `Auth.table_name()` and `Auth.password_column()` with constant-time dummy-hash protection
+
+A session lasts 24 hours and follows its login: for a database account, the row is read again on each request, so a changed role counts at once and a changed password or a deleted row ends the session. A changed `LYN_ADMIN_PASSWORD*` ends sessions made with the old one. The framework can't recheck an `authenticate=` login: call `Auth.revoke_user_sessions(user_id)` to end those.
 
 ### Localhost Quick Admin Sign-In (Development Only)
 
@@ -343,6 +345,16 @@ Security guarantees enforced on every request:
 ## 8. Granular RBAC — Permission Objects, Roles & User Groups
 
 Lyn Admin includes a built-in **Access Control** tab (`/_lyn/admin#rbac/roles`) where administrators create **Roles**, assign granular **Permission Objects** via categorized checkboxes (or wildcards like `*` and `tasks.*`), create **User Groups**, assign Roles to User Groups, manage group members, and inspect any user's effective permissions live.
+
+### Who may change roles
+
+Getting into the console isn't enough to use Access Control, or a support account could give itself every permission:
+
+- **Full access**: `role` is `admin`, `super`, `superadmin` or `super_admin`; the user holds `*`; the console itself is gated with `ability="admin"`; the console is in its localhost development mode; a `guard` let in somebody who isn't a signed-in user; or `authenticate` returned a user without a role.
+- **`rbac.manage`**: may edit roles and groups, but only give, take away or edit permissions they hold themselves.
+- **`rbac.view`**: may look.
+
+Everybody else gets a `403` on that tab. The inspector shows a user's id, name, email and role, never the row's other columns.
 
 ### 4 Ways Developers Define & Check Permission Objects
 

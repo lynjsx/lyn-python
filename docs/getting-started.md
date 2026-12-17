@@ -72,6 +72,8 @@ my-app/
 | `debug` | on with hot reload | Put real exception messages in 500 responses. Off: clients see `Internal Server Error` and the error is logged. Always off in production |
 | `max_body_bytes` | `16777216` | Largest request body read; bigger requests get HTTP 413 |
 | `max_json_bytes` | `1048576` | Largest JSON body (RPC calls, JSON endpoints); bigger ones get HTTP 413. JSON nested deeper than 64 levels is refused, and forms are limited to 1000 fields / parts |
+| `max_live_streams` | `200` | `live()` event streams open at once in one process; more get HTTP 503 |
+| `max_live_streams_per_client` | `20` | The same for one client address (an IPv6 /64 network); more get HTTP 429 |
 | `security_headers` | see below | Headers added to every response that doesn't set its own: `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`. Set one to `null` to leave it out (for example COOP, for an OAuth popup) |
 | `hsts` | production only | `Strict-Transport-Security` on HTTPS responses: `null` sends `max-age=31536000` in production, `false` never, `true` or a value always |
 | `trusted_proxies` | `LYN_TRUSTED_PROXIES` | Reverse proxies (addresses or CIDR ranges) whose `X-Forwarded-For` names the client (`Request.client_ip`, rate limits). With none, the socket peer is the client and the header is ignored |
