@@ -150,12 +150,15 @@ class UiRegistryKitStudioCoverageTest(unittest.TestCase):
         sha = "a" * 40
 
         redir = _SameHostRedirects()
-        req = urllib.request.Request("https://secure.test/y")
-        for elsewhere in ("http://secure.test/x", "https://other.test/x", "https://secure.test:8443/x"):
+        req = urllib.request.Request("https://secure.test/repos/o/r/commits/main")
+        for elsewhere in (
+            "http://secure.test/o/r/x", "https://other.test/o/r/x", "https://secure.test:8443/o/r/x",
+            "https://secure.test/repos/evil/r/commits/main", "https://secure.test/repositories/7/commits/main",
+        ):
             with self.assertRaises(urllib.error.HTTPError):
                 redir.redirect_request(req, None, 302, "Found", {}, elsewhere)
         with patch("urllib.request.HTTPRedirectHandler.redirect_request", return_value="ok") as msup:
-            self.assertEqual(redir.redirect_request(req, None, 302, "Found", {}, "https://secure.test/x"), "ok")
+            self.assertEqual(redir.redirect_request(req, None, 302, "Found", {}, "https://secure.test/repos/O/r/commits/v2"), "ok")
             msup.assert_called_once()
 
         with tempfile.TemporaryDirectory() as tmp:

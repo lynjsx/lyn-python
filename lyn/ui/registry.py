@@ -56,13 +56,19 @@ Fetcher = Callable[[str], "dict[str, Any]"]
 
 
 class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
-    """GitHub redirects a renamed repository to the same host. Anywhere else could be a server of the network this
-    machine is in."""
+    """Follows a redirect only to the same owner and repository on the same host. Elsewhere could be a server of the
+    network this machine is in, or somebody else's repository (GitHub redirects a transferred one to a numeric id)."""
+
+    @staticmethod
+    def _repository(path: str) -> list[str]:
+        return [p.lower() for p in path.split("/") if p and p != "repos"][:2]
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         to = urlsplit(str(newurl))
         if to.scheme != "https" or to.netloc.lower() != urlsplit(req.full_url).netloc.lower():
             raise urllib.error.HTTPError(newurl, code, "Refusing a redirect to another host", headers, fp)
+        if self._repository(to.path) != self._repository(urlsplit(req.full_url).path):
+            raise urllib.error.HTTPError(newurl, code, "The repository has moved: use its new name", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
