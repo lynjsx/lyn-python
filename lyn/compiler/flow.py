@@ -20,6 +20,8 @@ handlers that only a branch the server ruled out needs are left out of the page 
 from __future__ import annotations
 
 import ast
+import copy
+import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Callable, Iterator, Union
@@ -461,6 +463,34 @@ def _at(node: Any, where: ast.AST) -> Any:
         if not hasattr(n, "lineno") and isinstance(n, (ast.expr, ast.stmt)):
             n.lineno, n.col_offset = where.lineno, where.col_offset  # type: ignore[attr-defined]
     return node
+
+
+def _replaced(node: Any, old: ast.AST, new: ast.AST) -> Any:
+    """A copy of node with new where old is."""
+    if node is old:
+        return new
+    if isinstance(node, list):
+        return [_replaced(x, old, new) for x in node]
+    if not isinstance(node, ast.AST):
+        return node
+    out = copy.copy(node)
+    for name, value in ast.iter_fields(node):
+        if isinstance(value, (ast.AST, list)):
+            setattr(out, name, _replaced(value, old, new))
+    return out
+
+
+def _against(node: ast.AST) -> tuple[ast.expr, bool | None, bool] | None:
+    """(x, the literal, whether they are the same when node is true) for x compared with True, False or None."""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+        return None
+    op = node.ops[0]
+    if not isinstance(op, (ast.Is, ast.IsNot, ast.Eq, ast.NotEq)):
+        return None
+    for x, other in ((node.left, node.comparators[0]), (node.comparators[0], node.left)):
+        if isinstance(other, ast.Constant) and (other.value is None or isinstance(other.value, bool)):
+            return x, other.value, isinstance(op, (ast.Is, ast.Eq))
+    return None
 
 
 def branches_as_ifs(stmts: list[ast.stmt], reader: Reader, counter: list[int]) -> None:
@@ -907,15 +937,16 @@ class Flow:
         open`: `leaf` is its value), split like an if's. The browser evaluates it, so it stays as it is: its parts only
         say what the browser can come to read. One the server can't decide as well (it reads a local of the code around
         it, `hidden`, or changes something) counts as state."""
-        if isinstance(node, ast.Constant):
-            return ("known", bool(node.value))
+        known = self._known(node, env)
+        if known is not None:
+            return ("known", known)
         if isinstance(node, ast.BoolOp):
             kind = "and" if isinstance(node.op, ast.And) else "or"
             return (kind, [self.inline_parts(x, env, hidden, leaf) for x in node.values])
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return ("not", self.inline_parts(node.operand, env, hidden, leaf))
         if self.expr_reactive(node, env) or not self._plain(node, env, hidden):
-            return ("state", node, self._truth(node, env, hidden))
+            return ("state", node, self._truth(node, env, hidden, leaf))
         there = leaf if leaf is not None and leaf.stmt is not None and not leaf.late else None
         names = {name: env.get(name) for name, _, _ in self.reader.reads(node)}
         key = (ast.dump(node), id(there), tuple((n, id(v)) for n, v in sorted(names.items(), key=lambda x: x[0])))
@@ -927,32 +958,155 @@ class Flow:
                 self.made_at.setdefault(id(there.stmt), []).append(d)
         return ("decided", self._inline[key])
 
-    def _truth(self, node: ast.expr, env: dict[str, Any], hidden: set[str]) -> tuple[Formula, Formula]:
-        """The formulas under which a condition that reads state can be true, and false: seen through the local that
-        holds it (`show = admin and open`, then `if show:`)."""
-        if isinstance(node, ast.Name) and node.id not in hidden:
+    def _truth(
+        self, node: ast.expr, env: dict[str, Any], hidden: set[str], leaf: Any = None, steps: list[int] | None = None
+    ) -> tuple[Formula, Formula]:
+        """The formulas under which a condition that reads state can be true, and false. It is followed through what
+        it reads can be (`show = admin and open`, then `if show is not False:`): each end of an and/or, of an `a if c
+        else b`, and of an if that assigned the local. What it can't tell is (True, True): either may happen, so what
+        both sides read is sent."""
+        steps = steps if steps is not None else [0]
+        steps[0] += 1
+        if steps[0] > self.MAX_PATHS:
+            return True, True
+
+        def truth(x: ast.expr) -> tuple[Formula, Formula]:
+            parts = self.inline_parts(x, env, hidden, leaf)
+            return may_be(parts, True), may_be(parts, False)
+
+        def follow(x: ast.expr, made: Any = leaf) -> tuple[Formula, Formula]:
+            if isinstance(x, (ast.BoolOp, ast.UnaryOp, ast.Constant)) or not self.expr_reactive(x, env):
+                parts = self.inline_parts(x, env, hidden, made)
+                return may_be(parts, True), may_be(parts, False)
+            return self._truth(x, env, hidden, made, steps)
+
+        def either(ways: list[tuple[Formula, tuple[Formula, Formula]]]) -> tuple[Formula, Formula]:
+            yes: Formula = False
+            no: Formula = False
+            for when, (t, f) in ways:
+                yes, no = f_or(yes, f_and(when, t)), f_or(no, f_and(when, f))
+            return yes, no
+
+        def put(n: ast.Name, v: Any) -> tuple[Formula, Formula]:
+            """node, with a value of the local in its place."""
+            if isinstance(v, Cond):
+                return either([(v.guard(True), put(n, v.then)), (v.guard(False), put(n, v.orelse))])
+            if isinstance(v, Unset):
+                return False, False  # (reading it raises)
+            expr = self._moved(v, env, hidden) if isinstance(v, Leaf) else None
+            if expr is None:
+                return True, True
+            new = _replaced(node, n, expr)
+            same = all(env.get(name) is v.env.get(name) for name, _, _ in self.reader.reads(new))
+            return follow(new, v if same else None)
+
+        if isinstance(node, ast.Name):
+            if node.id in hidden:
+                return True, True
             v = env.get(node.id)
             return self._value_truth(v, True), self._value_truth(v, False)
-        if isinstance(node, ast.IfExp):
-            test = self.inline_parts(node.test, env, hidden)
-            then, orelse = self.inline_parts(node.body, env, hidden), self.inline_parts(node.orelse, env, hidden)
-            yes, no = may_be(test, True), may_be(test, False)
-            return (
-                f_or(f_and(yes, may_be(then, True)), f_and(no, may_be(orelse, True))),
-                f_or(f_and(yes, may_be(then, False)), f_and(no, may_be(orelse, False))),
-            )
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool" and len(node.args) == 1:
-            return self._truth(node.args[0], env, hidden)
-        if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.comparators[0], ast.Constant):
-            # `show is True` is only true when show is (and may be false whatever show is)
-            wanted, op = node.comparators[0].value, node.ops[0]
-            if isinstance(wanted, bool):
-                held = may_be(self.inline_parts(node.left, env, hidden), wanted)
-                if isinstance(op, (ast.Is, ast.Eq)):
-                    return held, True
-                if isinstance(op, (ast.IsNot, ast.NotEq)):
-                    return True, held
-        return True, True
+        if self._called(node, env) == "bool":
+            return truth(node.args[0])  # type: ignore[attr-defined]
+
+        inside = list(in_scope(node, into_comps=False))
+        for n in inside:
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id not in hidden:
+                v = env.get(n.id)
+                if isinstance(v, (Leaf, Cond)) and self.value_reactive(v):
+                    return put(n, v)
+        choice = next((n for n in inside if isinstance(n, (ast.IfExp, ast.BoolOp))), None)
+        if isinstance(choice, ast.IfExp):
+            yes, no = truth(choice.test)
+            return either([(yes, follow(_replaced(node, choice, choice.body))), (no, follow(_replaced(node, choice, choice.orelse)))])
+        if choice is not None:
+            ways: list[tuple[Formula, tuple[Formula, Formula]]] = []
+            before: Formula = True
+            ends_or = isinstance(choice.op, ast.Or)
+            sides = _against(node)
+            for x in choice.values[:-1]:
+                yes, no = truth(x)
+                on, stop = (no, yes) if ends_or else (yes, no)
+                # What ends an `or` is true, so neither False nor None; what ends an `and` isn't True. A bool is the other
+                if sides is not None and sides[0] is choice and (not sides[1] if ends_or else sides[1] is True):
+                    outcome: tuple[Formula, Formula] = (False, True) if sides[2] else (True, False)
+                else:
+                    end = _at(ast.Constant(value=ends_or), x) if self._is_bool(x, env) else x
+                    outcome = follow(_replaced(node, choice, end))
+                ways.append((f_and(before, stop), outcome))
+                before = f_and(before, on)
+            return either([*ways, (before, follow(_replaced(node, choice, choice.values[-1])))])
+        return self._compared(node, env, truth)
+
+    def _compared(
+        self, node: ast.expr, env: dict[str, Any], truth: Callable[[ast.expr], tuple[Formula, Formula]]
+    ) -> tuple[Formula, Formula]:
+        """`x is True`, `x != False`, `None is x`, ... where x reads state itself."""
+        sides = _against(node)
+        if sides is None:
+            return True, True
+        x, wanted, equal = sides
+        if wanted is None:
+            yes, no = (False, True) if self._never_none(x, env) else (True, True)
+        else:
+            t = truth(x)
+            # What isn't surely a bool can be neither True nor False: only `x is True` says that x is true
+            yes, no = t[0 if wanted else 1], t[1 if wanted else 0] if self._is_bool(x, env) else True
+        return (yes, no) if equal else (no, yes)
+
+    def _called(self, node: ast.AST, env: dict[str, Any]) -> str | None:
+        """The builtin a call is of, when it is one that gives a bool."""
+        f = node.func if isinstance(node, ast.Call) else None
+        if isinstance(f, ast.Name) and f.id in ("bool", "any", "all") and f.id not in env and len(node.args) == 1:  # type: ignore[attr-defined]
+            return f.id
+        return None
+
+    def _is_bool(self, x: ast.AST, env: dict[str, Any]) -> bool:
+        """Whether an expression can only be True or False."""
+        if isinstance(x, ast.Constant):
+            return isinstance(x.value, bool)
+        if isinstance(x, ast.BoolOp):
+            return all(self._is_bool(v, env) for v in x.values)
+        if isinstance(x, ast.IfExp):
+            return self._is_bool(x.body, env) and self._is_bool(x.orelse, env)
+        not_ = isinstance(x, ast.UnaryOp) and isinstance(x.op, ast.Not)
+        return not_ or isinstance(x, ast.Compare) or self._called(x, env) is not None
+
+    def _never_none(self, x: ast.AST, env: dict[str, Any]) -> bool:
+        if isinstance(x, ast.Constant):
+            return x.value is not None
+        made = (ast.Compare, ast.UnaryOp, ast.BinOp, ast.JoinedStr, ast.List, ast.Tuple, ast.Dict, ast.Set, ast.Lambda, *_COMPS)
+        return isinstance(x, made) or jsx_id(x) is not None or self._called(x, env) is not None
+
+    def _known(self, node: ast.expr, env: dict[str, Any]) -> bool | None:
+        """What a condition is whoever asks: `None is not None`, `"a" == "b"`, `[...] is None`."""
+        if isinstance(node, ast.Constant):
+            return bool(node.value)
+        sides = _against(node)
+        if sides is not None and sides[1] is None and self._never_none(sides[0], env):
+            return not sides[2]
+        if isinstance(node, ast.Compare) and all(isinstance(x, ast.Constant) for x in (node.left, *node.comparators)):
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")  # ("a" is None)
+                    return bool(eval(compile(ast.Expression(body=_at(node, node)), "<condition>", "eval"), {"__builtins__": {}}))
+            except Exception:
+                return None
+        return None
+
+    def _moved(self, v: Leaf, env: dict[str, Any], hidden: set[str]) -> ast.expr | None:
+        """The expression of a local's value as it can stand where the locals are env: one that changed since is
+        written out."""
+        expr: ast.expr = v.expr  # type: ignore[assignment]
+        for name, n, _ in list(self.reader.reads(v.expr)):
+            old = v.env.get(name)
+            if name in hidden:
+                return None
+            if old is not env.get(name):
+                inner = self._moved(old, env, hidden) if isinstance(old, Leaf) else None
+                if inner is None:
+                    return None
+                expr = _replaced(expr, n, inner)
+        return expr
 
     def _value_truth(self, v: Any, outcome: bool) -> Formula:
         if not isinstance(v, (Leaf, Cond)):
@@ -975,6 +1129,8 @@ class Flow:
                 if not isinstance(f, ast.Name) and not (isinstance(f, ast.Attribute) and f.attr not in MUTATING_METHODS):
                     return False
             elif isinstance(n, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+                return False
+            if jsx_id(n) is not None:
                 return False
         for name, _, _ in self.reader.reads(node):
             v = env.get(name)

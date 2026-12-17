@@ -94,7 +94,8 @@ def Salaries(is_admin: bool):
 
 A visitor who isn't an admin gets no `rows`. The same goes for values assigned in branches (`if is_admin: label =
 secret`), for `Page.title()` after such a return, and for the part of a condition that reads no state (`if shown and
-is_admin`, in any order, also behind `not` or in a local: `show = shown and is_admin`, then `if show:`). Written in the
+is_admin`, in any order, also behind `not` or in a local: `show = shown and is_admin`, then `if show:` or
+`if show is not False:`). Written in the
 `if` itself, such a condition can use anything Python can, as it never runs in the browser.
 
 What it doesn't cover:
