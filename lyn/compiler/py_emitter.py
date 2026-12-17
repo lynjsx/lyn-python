@@ -27,6 +27,23 @@ EVENT_ATTR_RE = re.compile(r"^on([A-Z].*)$")
 LYN_DECORATORS = frozenset({"route", "auth", "rate_limit", "service"})
 
 
+def prop_line(component: str, prop: str) -> str:
+    """The line that sends a prop to the browser; `keep_used_props` drops it again when no browser code reads it."""
+    return f"if __LynCtx.json_safe({prop}): __lyn_props[{prop!r}] = {prop}  # {component}"
+
+
+def keep_used_props(python_code: str, plans: dict[str, IslandPlan]) -> str:
+    """Leaves out of the page every prop an island's browser code never reads: `<UserCard user={user}/>` shows the
+    name, and the rest of the row (a password hash, an API token) must not be in the page's source."""
+    unused = {
+        "    " + prop_line(name, p.name)
+        for name, plan in plans.items()
+        for p in plan.component.params
+        if p.name not in plan.used_props
+    }
+    return "\n".join(line for line in python_code.split("\n") if line not in unused)
+
+
 @dataclass
 class IslandPlan:
     component: ComponentDef
@@ -153,9 +170,7 @@ class PyEmitter:
             for p in comp.params:
                 if p.kind in ("rest", "keyrest"):
                     continue
-                compiled.append(
-                    f"if __LynCtx.json_safe({p.name}): __lyn_props[{p.name!r}] = {p.name}"
-                )
+                compiled.append(prop_line(comp.name, p.name))
 
         state_var_names = self._state_var_names(comp)
         for stmt in comp.ast_node.body:

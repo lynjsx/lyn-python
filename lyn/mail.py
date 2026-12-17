@@ -5,6 +5,7 @@ LogDriver (dev), and stdlib smtplib SmtpDriver (with STARTTLS / SSL / AUTH).
 from __future__ import annotations
 
 import ipaddress
+import re
 import smtplib
 import ssl
 import sys
@@ -45,12 +46,17 @@ class ArrayDriver:
         self.sent.clear()
 
 
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
 class LogDriver:
     def __init__(self, io: TextIO | None = None) -> None:
         self._io = io or sys.stdout
 
     def deliver(self, msg: Message) -> bool:
-        self._io.write(f"[Lyn.Mail] To: {msg.to} | From: {msg.from_addr} | Subject: {msg.subject}\n")
+        line = f"[Lyn.Mail] To: {msg.to} | From: {msg.from_addr} | Subject: {msg.subject}"
+        # A line break (or a terminal escape) in a subject must not write a log line of its own.
+        self._io.write(_CONTROL_RE.sub(lambda m: ascii(m.group(0))[1:-1], line) + "\n")
         self._io.flush()
         return True
 

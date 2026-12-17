@@ -24,7 +24,7 @@ from lyn.integrations.wsgi import wsgi_app
 from lyn.lsp.server import LspServer
 from lyn.studio import RequestProfiler, Studio
 from lyn.ui.kit import MAX_BUNDLE_BYTES, UiError, UiKit
-from lyn.ui.registry import MAX_RESPONSE_BYTES, RemoteRegistry, _HttpsOnlyRedirects
+from lyn.ui.registry import MAX_RESPONSE_BYTES, RemoteRegistry, _SameHostRedirects
 from lyn.ui import studio as ui_studio
 
 
@@ -149,12 +149,13 @@ class UiRegistryKitStudioCoverageTest(unittest.TestCase):
     def test_remote_registry_edges_and_http_fetch(self) -> None:
         sha = "a" * 40
 
-        # _HttpsOnlyRedirects
-        redir = _HttpsOnlyRedirects()
-        with self.assertRaises(urllib.error.HTTPError):
-            redir.redirect_request(MagicMock(), None, 302, "Found", {}, "http://insecure.test/x")
+        redir = _SameHostRedirects()
+        req = urllib.request.Request("https://secure.test/y")
+        for elsewhere in ("http://secure.test/x", "https://other.test/x", "https://secure.test:8443/x"):
+            with self.assertRaises(urllib.error.HTTPError):
+                redir.redirect_request(req, None, 302, "Found", {}, elsewhere)
         with patch("urllib.request.HTTPRedirectHandler.redirect_request", return_value="ok") as msup:
-            self.assertEqual(redir.redirect_request(MagicMock(), None, 302, "Found", {}, "https://secure.test/x"), "ok")
+            self.assertEqual(redir.redirect_request(req, None, 302, "Found", {}, "https://secure.test/x"), "ok")
             msup.assert_called_once()
 
         with tempfile.TemporaryDirectory() as tmp:

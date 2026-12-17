@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .kit import BUNDLE_EXTENSION, EXTENSION, UiError, UiKit
 
@@ -45,20 +45,24 @@ CACHE_TTL = 300  # seconds a listing is reused from the cache folder
 COMMIT_TTL = 60  # seconds a branch's resolved commit is reused: one Studio action sees one commit
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_BRANCH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
-_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", re.IGNORECASE)
-_IMAGE_RE = re.compile(r"\.(svg|png|jpe?g|webp)$", re.IGNORECASE)
+_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_BRANCH_RE = re.compile(r"[A-Za-z0-9_./-]+\Z")
+_SHA_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z", re.IGNORECASE)
+_IMAGE_RE = re.compile(r"\.(svg|png|jpe?g|webp)\Z", re.IGNORECASE)
 _NESTED_RE = re.compile(r"^components/([A-Za-z0-9_-]+)/([A-Za-z0-9_-]+)/(component|demo|docs|faq|preview)/(.+)$")
 _FLAT_RE = re.compile(r"^(?:components/)?([A-Za-z0-9_-]+)/(component|demo|docs|faq|preview)/(.+)$")
 
 Fetcher = Callable[[str], "dict[str, Any]"]
 
 
-class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+class _SameHostRedirects(urllib.request.HTTPRedirectHandler):
+    """GitHub redirects a renamed repository to the same host. Anywhere else could be a server of the network this
+    machine is in."""
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        if not str(newurl).startswith("https://"):
-            raise urllib.error.HTTPError(newurl, code, "Refusing a redirect away from https", headers, fp)
+        to = urlsplit(str(newurl))
+        if to.scheme != "https" or to.netloc.lower() != urlsplit(req.full_url).netloc.lower():
+            raise urllib.error.HTTPError(newurl, code, "Refusing a redirect to another host", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -541,7 +545,7 @@ class RemoteRegistry:
     def _fetch(cls, url: str) -> dict[str, Any]:
         if cls._fetcher is not None:
             return cls._fetcher(url)
-        opener = urllib.request.build_opener(_HttpsOnlyRedirects())
+        opener = urllib.request.build_opener(_SameHostRedirects())
         last: dict[str, Any] = {"status": 503, "body": ""}
         for attempt in range(1, 4):
             req = urllib.request.Request(url, headers={"User-Agent": "lyn-studio", "Accept": "application/vnd.github+json"})

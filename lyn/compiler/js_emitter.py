@@ -29,6 +29,7 @@ class JsEmitter:
         self._used_modules: set[str] = set()
         self._used_py: set[str] = set()
         self._component_js: dict[str, str] = {}
+        self._used_props: set[str] = set()
         self._referenced_components: set[str] = set()
 
     def emit(self) -> JsEmitResult:
@@ -107,6 +108,7 @@ class JsEmitter:
         component_names: set[str],
     ) -> str:
         comp = plan.component
+        self._used_props: set[str] = set()
 
         state_vars: set[str] = set()
         for sv in comp.state_vars:
@@ -233,6 +235,7 @@ class JsEmitter:
         if comp.uses_nav:
             self._used_modules.add("nav")
 
+        plan.used_props = {name: True for name in sorted(self._used_props)}
         return f"__lyn.register({json.dumps(comp.name)}, {{ {', '.join(def_fields)} }});"
 
     def _emit_call_spec_js(self, cs: CallSpec, make_trans: Any) -> str:
@@ -288,5 +291,6 @@ class JsEmitter:
 
     def _merge_usage(self, trans: PyToJs) -> None:
         self._used_py.update(trans.used_py)
+        self._used_props.update(trans.used_props)
         self._used_modules.update(trans.used_modules)
         self._referenced_components.update(trans.used_components)

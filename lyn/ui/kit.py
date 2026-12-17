@@ -153,7 +153,7 @@ class UiKit:
             raise UiError(f"UI bundle is larger than {MAX_BUNDLE_BYTES} bytes")
         try:
             bundle = json.loads(raw)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise UiError(f"Invalid .lyn-ui.json bundle: {exc}") from exc
 
         if not isinstance(bundle, dict) or bundle.get("schema") != SCHEMA:
@@ -209,8 +209,11 @@ class UiKit:
         safe = cls.sanitize_name(name)
         os.makedirs(dest_dir, exist_ok=True)
         path = os.path.join(dest_dir, safe + EXTENSION)
-        if os.path.exists(path) and not overwrite:
+        # lexists: a dangling symlink counts too, or the component would be written wherever it points.
+        if os.path.lexists(path) and not overwrite:
             raise UiError(f"Component already exists: {path} (pass --force to overwrite)")
+        if os.path.islink(path):
+            raise UiError(f"{path} is a symlink: refusing to write through it")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(source)
         return path

@@ -190,6 +190,7 @@ class PyToJs:
         self._state_vars = set(state_vars or ())
         self._derived_vars = dict(derived_vars or {})
         self._prop_vars = set(prop_vars or ())
+        self.used_props: set[str] = set()
         self._local_handlers = dict(local_handlers or {})
         self._call_runners = dict(call_runners or {})
         self._server_fns = set(server_fns or ())
@@ -570,6 +571,7 @@ class PyToJs:
         if name in self._state_vars:
             return f"s.{name}"
         if name in self._prop_vars:
+            self.used_props.add(name)
             return f"p.{name}"
         return name
 
@@ -583,6 +585,7 @@ class PyToJs:
         if name in self._derived_vars:
             return f"({self.emit_expr(self._derived_vars[name])})"
         if name in self._prop_vars:
+            self.used_props.add(name)
             return f"p.{name}"
         if name in self._call_runners:
             self.used_modules.add("call")
