@@ -66,7 +66,10 @@ component's name (a `lyn:error` event on `window`, `{ detail: { error, component
 keeps what it showed, and the page's other islands keep working: while its code registers (`where` is
 `"registering"`), hydrates (`"hydrating"`, or `"rendering block 0"` for one block of markup it renders), or updates
 (`"updating"`, `"updating text binding 0"`, `"updating block 0"`). Each block of an island is its own: one that
-throws leaves the island's others working.
+throws leaves the island's others working. After an SPA navigation or a hot reload, each component's code runs on its
+own too, as on a first load: one whose code fails is reported (`"navigating"`, `"hot reload"`) and the components
+after it still get theirs. Markup never makes a `<script>` or `<base>` element in the browser, whatever gives its
+name; compiled markup names its tags in its source, so this only matters to hand-written browser code.
 
 `<textarea value={text}>` works like `<input value={...}>`: the server renders the value as the textarea's content,
 and the browser keeps it in step with the state.

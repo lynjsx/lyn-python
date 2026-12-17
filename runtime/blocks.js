@@ -59,7 +59,40 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     }
   }
 
+  // Elements never made here, whatever gives their name, in any case and in SVG too: a <script> made and added
+  // runs its text as code, and a <base> sends the page's relative URLs (the RPC endpoint, the scripts navigation
+  // loads) to another site. The rest stay: what could run in them (srcdoc, on* attributes, javascript: and data:
+  // URLs) is already left out by applyAttr(), as the server does, and <style> text is CSS, which the server renders
+  // too. Compiled markup names its tags in its source, but a port could pass one from data: such an element renders
+  // nothing, and is reported once.
+  const REFUSED_TAGS = new Set(['script', 'base']);
+  const refusals = new Set();
+  const allowedTags = new Set(); // the names already checked and fine (h() is called for every element)
+
+  /** Whether tag is no element to make here (see REFUSED_TAGS, or not a tag name at all); reports it the first time. */
+  function refused(tag) {
+    if (allowedTags.has(tag)) return false;
+    const name = typeof tag === 'string' ? tag.toLowerCase() : '';
+    const local = name.slice(name.lastIndexOf(':') + 1); // svg:script is an SVG script
+    if (local !== '' && local.charAt(0) !== '#' && !REFUSED_TAGS.has(local)) {
+      allowedTags.add(tag);
+      return false;
+    }
+    const comp = activeContext ? activeContext.component : null;
+    const seen = (comp || '') + ' ' + name;
+    if (!refusals.has(seen)) {
+      refusals.add(seen);
+      const what = REFUSED_TAGS.has(local)
+        ? 'a <' + local + '> element made in the browser could run data as code, so it is not rendered'
+        : String(tag) + ' is not a tag name, so nothing is rendered for it';
+      report(new Error(what), comp, 'rendering <' + String(tag) + '>');
+    }
+    return true;
+  }
+
+  // The only maker of element VNodes: a refused tag gives none (null renders nothing)
   const h = function (tag, attrs) {
+    if (refused(tag)) return null;
     const children = [];
     for (let i = 2; i < arguments.length; i++) add(children, arguments[i]);
     const key = attrs && attrs.key !== undefined && attrs.key !== null ? attrs.key : undefined;
@@ -177,6 +210,12 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     if (typeof node === 'string') return document.createTextNode(node);
     if (node === 0) return document.createTextNode(''); // a hole
     const tag = node[0];
+    if (refused(tag)) {
+      // A <template> in its place keeps the template's shape (its parts' paths) and never renders or runs
+      const inert = document.createElement('template');
+      for (let i = 2; i < node.length; i++) inert.appendChild(build(node[i], false));
+      return inert;
+    }
     const ns = svg || tag === 'svg';
     const el = ns ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
     const attrs = node[1];

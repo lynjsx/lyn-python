@@ -4,7 +4,9 @@ with lyn-python's own lyn.js on pages the framework rendered (tests/js/runtime_s
 - call()'s 7th and 8th values, error_data and code: what a failed response said beyond its message (a 422's
   per-field errors) and the HTTP status of the last response
 - hydration keeps the server's text of a number the browser writes another way (2.0, an int past 2^53) in blocks
-- one island that throws doesn't stop the others (lyn.guard(), register(), update(), extend())
+- one island that throws doesn't stop the others (lyn.guard(), register(), update(), extend()), nor one component
+  script that fails after an SPA navigation or a hot reload (lyn-python's own nav.js runScript())
+- __pe.h never makes a <script> or <base>, nor anything for what isn't a tag name
 """
 
 from __future__ import annotations
@@ -175,6 +177,71 @@ class RuntimeSyncTest(unittest.TestCase):
         state_at = body.index('{"state": {"items": [{"name": "server"}]}', start)
         body = body[:state_at] + '{"state": {"items": [5]}' + body[state_at + len('{"state": {"items": [{"name": "server"}]}'):]
         self.assertEqual(self._scenario("isolation", {"/": {**self._page(page), "body": body}}), "ok")
+
+    # Pages as the framework writes them for SPA navigation (<lyn-slot>, lyn-layouts, lyn-version, each island's state
+    # script right after it), with the components' code in three scripts, as while debugging. The component code has the shape the compiler gives it (see
+    # test_call_error_data_and_code_slots_compile: __lyn.guard("Name", () => { __lyn.register("Name", {...}); })).
+    _HTML = {"status": 200, "headers": {"Content-Type": "text/html; charset=utf-8"}}
+    _NAV = ('<script data-lyn-runtime src="/_lyn/assets/lyn.js"></script>'
+            '<script data-lyn-runtime src="/_lyn/assets/nav.js"></script>')
+
+    @staticmethod
+    def _nav_page(head: str, runtime: str, islands: str, scripts: str) -> str:
+        return ('<!DOCTYPE html><html><head><meta name="lyn-navigation" content="spa"><meta name="lyn-layouts" content="">'
+                f'<meta name="lyn-version" content="1">{head}<title>T</title></head>'
+                '<body><a href="/">Home</a> <a href="/eval">Eval</a> <a href="/browser">Browser</a>'
+                f'<lyn-slot data-pe-slot="">{islands}</lyn-slot>{runtime}{scripts}</body></html>')
+
+    @staticmethod
+    def _three(suffix: str, broken: str) -> tuple[str, str]:
+        """Islands First, Broken and Third (names ending in suffix), each a counter button; Broken's script is broken."""
+        islands = scripts = ""
+        for i, name in enumerate(["First", "Broken", "Third"]):
+            comp, pe_id = name + suffix, f"i{i + 1}"
+            islands += (f'<div data-pe-id="{pe_id}" data-pe-comp="{comp}"><button data-pe-e="0">0</button></div>'
+                        f'<script type="application/json" data-pe-state="{pe_id}">{{"state": {{"n": 0}}, "props": {{}}}}</script>')
+            code = broken if name == "Broken" else (
+                f'__lyn.guard("{comp}", () => {{ __lyn.register("{comp}", '
+                '{ events: [{ el: 0, event: "click", fn: (s) => { s.n++; } }], texts: {} }); });')
+            scripts += f"<script data-lyn-components>{code}</script>"
+        return islands, scripts
+
+    def test_one_broken_component_script_does_not_stop_the_others_after_navigation(self) -> None:
+        """nav.js runs each component script of the new page on its own, as a browser does on a first load: one that
+        throws (here, one that doesn't parse) is reported once as "<Name> navigating", and the islands after it still
+        get their code. Through lyn.evalScript, and through an added <script> (the window's error event)."""
+        syntax_error = lambda s: f'__lyn.guard("Broken{s}", () => {{ __lyn.register("Broken{s}", {{ ) }});'  # noqa: E731
+        pages = {
+            "/": {**self._HTML, "body": self._nav_page("", self._NAV, "<p>home</p>", "")},
+            "/eval": {**self._HTML, "body": self._nav_page("", self._NAV, *self._three("E", syntax_error("E")))},
+            "/browser": {**self._HTML, "body": self._nav_page("", self._NAV, *self._three("B", syntax_error("B")))},
+        }
+        self.assertEqual(self._scenario("brokenScripts", pages), "ok")
+
+    def test_one_broken_component_script_does_not_stop_the_others_after_a_hot_reload(self) -> None:
+        hmr = '<meta name="lyn-hmr" content="/_lyn/hmr">'
+        runtime = self._NAV + '<script data-lyn-runtime src="/_lyn/assets/hmr.js"></script>'
+        throws = 'window.__brokenRuns = (window.__brokenRuns || 0) + 1; throw new Error("broken");'
+        pages = {
+            "/": {**self._HTML, "body": self._nav_page(hmr, runtime, *self._three("H", "/* fine for now */"))},
+            "edited": {**self._HTML, "body": self._nav_page(hmr, runtime, *self._three("Hot", throws))},
+            "/_lyn/hmr": {"status": 200, "headers": {"Content-Type": "application/json"}, "body": '{"code":"a","css":"a"}'},
+        }
+        self.assertEqual(self._scenario("brokenScriptsHot", pages), "ok")
+
+    def test_tag_names_from_data_never_make_a_script_or_base(self) -> None:
+        """blocks.js __pe.h: compiled Python names its tags in its source (the parser takes only tag names), but an
+        island's blocks given a tag from state never make a <script> (any case, SVG too) or a <base>, nor anything for
+        what is not a tag name; each is reported once."""
+        island = ('<div data-pe-id="pe-port" data-pe-comp="Port">'
+                  '<!--pe:b:0--><p>hi</p><!--/pe:b:0--><!--pe:b:1--><b>before</b><p>hi</p><i>after</i><!--/pe:b:1-->'
+                  '<!--pe:b:2--><!--/pe:b:2--><svg><!--pe:b:3--><circle></circle><!--/pe:b:3--></svg></div>'
+                  '<script type="application/json" data-pe-state="pe-port">'
+                  '{"state": {"tag": "p", "text": "hi", "on": false, "svgTag": "circle"}, "props": {}}</script>')
+        runtime = ('<script data-lyn-runtime src="/_lyn/assets/lyn.js"></script>'
+                   '<script data-lyn-runtime src="/_lyn/assets/blocks.js"></script>')
+        body = f"<!DOCTYPE html><html><head><title>T</title></head><body>{island}{runtime}</body></html>"
+        self.assertEqual(self._scenario("tagsFromData", {"/": {**self._HTML, "body": body}}), "ok")
 
 
 if __name__ == "__main__":
