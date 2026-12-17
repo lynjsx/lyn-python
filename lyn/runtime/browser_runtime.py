@@ -130,11 +130,15 @@ class BrowserRuntime:
                     if cf.js_code.strip():
                         island_scripts.append(cf.js_code)
 
-        parts.append(f'<script data-lyn-runtime src="{assets_path}/lyn.js"></script>')
+        def asset(name: str) -> str:
+            # With the version in the address, a browser that kept an older runtime loads this one
+            return f'<script data-lyn-runtime src="{assets_path}/{name}.js?v={cls.version()}"></script>'
+
+        parts.append(asset("lyn"))
         if spa or "nav" in used_mods or hot:
-            parts.append(f'<script data-lyn-runtime src="{assets_path}/nav.js"></script>')
+            parts.append(asset("nav"))
         if hot:
-            parts.append(f'<script data-lyn-runtime src="{assets_path}/hmr.js"></script>')
+            parts.append(asset("hmr"))
 
         inline: list[str] = []
         for mod in INLINE_MODULES:

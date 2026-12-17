@@ -30,6 +30,10 @@ def _write(path: str, content: str, *, bump_ns: int = 0) -> None:
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + bump_ns))
 
 
+def runtime_tag(name: str) -> str:
+    return f'<script data-lyn-runtime src="/_lyn/assets/{name}.js?v={BrowserRuntime.version()}"></script>'
+
+
 class HmrTest(unittest.TestCase):
     def setUp(self) -> None:
         self._env_backup = {k: os.environ.get(k) for k in ("LYN_ENV", "APP_ENV")}
@@ -89,15 +93,28 @@ def About():
         cfg.navigation = navigation
         return App(Project(cfg))
 
+    def test_a_browser_keeps_the_runtime_only_under_its_own_address(self) -> None:
+        """After an upgrade, an older lyn.js that a browser kept must not run with a newer page."""
+        app = self._make_app(hot=False)
+
+        def cache(query: str) -> str:
+            res = app.handle(Request(method="GET", path="/_lyn/assets/lyn.js", query_string=query))
+            self.assertEqual(res.status, 200)
+            return res.headers["cache-control"]
+
+        self.assertEqual(cache(f"v={BrowserRuntime.version()}"), "public, max-age=31536000, immutable")
+        self.assertEqual(cache("v=older"), "no-cache")
+        self.assertEqual(cache(""), "no-cache")
+
     def test_dev_mode_html_meta_and_script_attributes(self) -> None:
         # Interactive page in dev SPA mode
         app = self._make_app(hot=True, navigation="spa")
         html = AppTester(app).get("/").assert_ok().body
 
         self.assertIn('<meta name="lyn-hmr" content="/_lyn/hmr">', html)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/lyn.js"></script>', html)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/nav.js"></script>', html)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/hmr.js"></script>', html)
+        self.assertIn(runtime_tag('lyn'), html)
+        self.assertIn(runtime_tag('nav'), html)
+        self.assertIn(runtime_tag('hmr'), html)
         self.assertIn("<script data-lyn-components>", html)
 
         # nav.js MUST come before hmr.js
@@ -109,9 +126,9 @@ def About():
         mpa_dev = self._make_app(hot=True, navigation="mpa")
         about_html = AppTester(mpa_dev).get("/about").assert_ok().body
         self.assertIn('<meta name="lyn-hmr" content="/_lyn/hmr">', about_html)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/lyn.js"></script>', about_html)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/nav.js"></script>', about_html)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/hmr.js"></script>', about_html)
+        self.assertIn(runtime_tag('lyn'), about_html)
+        self.assertIn(runtime_tag('nav'), about_html)
+        self.assertIn(runtime_tag('hmr'), about_html)
         self.assertLess(about_html.index("/_lyn/assets/nav.js"), about_html.index("/_lyn/assets/hmr.js"))
         self.assertNotIn("data-lyn-components", about_html)
 
@@ -120,9 +137,9 @@ def About():
 
         # MPA + hot=True still loads nav.js before hmr.js
         hot_only = BrowserRuntime.scripts_for(compiled_files=[], islands=[], spa=False, hot=True)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/lyn.js"></script>', hot_only)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/nav.js"></script>', hot_only)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/hmr.js"></script>', hot_only)
+        self.assertIn(runtime_tag('lyn'), hot_only)
+        self.assertIn(runtime_tag('nav'), hot_only)
+        self.assertIn(runtime_tag('hmr'), hot_only)
         self.assertLess(hot_only.index("nav.js"), hot_only.index("hmr.js"))
         self.assertNotIn("data-lyn-components", hot_only)
 
@@ -133,7 +150,7 @@ def About():
         home_off = tester_off.get("/").assert_ok().body
         self.assertNotIn('name="lyn-hmr"', home_off)
         self.assertNotIn("hmr.js", home_off)
-        self.assertIn('<script data-lyn-runtime src="/_lyn/assets/lyn.js"></script>', home_off)
+        self.assertIn(runtime_tag('lyn'), home_off)
         self.assertIn("<script data-lyn-components>", home_off)
 
         # Static page in MPA + hot=False ships 0 bytes of JS!
