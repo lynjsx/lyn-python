@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import platform
 import sys
 import time
-from typing import Any
+from typing import Any, TextIO
 
 from .compiler.file_compiler import FileCompiler
 from .config import Config
@@ -86,6 +87,14 @@ class Cli:
             i += 1
         return pos, opts
 
+    @staticmethod
+    def _new_file(path: str) -> TextIO:
+        """A new file to write to. One that is there already keeps its content: `lynpy new .` in an app is a slip."""
+        if os.path.lexists(path):
+            print(f"Kept existing {path}")
+            return io.StringIO()
+        return open(path, "x", encoding="utf-8")
+
     def _cmd_new(self) -> int:
         pos, _opts = self._parse_opts(self._argv)
         if not pos:
@@ -96,7 +105,7 @@ class Cli:
         os.makedirs(os.path.join(target, "ui", "pages"), exist_ok=True)
         os.makedirs(os.path.join(target, "public"), exist_ok=True)
 
-        with open(os.path.join(target, "lyn.json"), "w", encoding="utf-8") as fh:
+        with self._new_file(os.path.join(target, "lyn.json")) as fh:
             json.dump(
                 {
                     "sources": ["ui"],
@@ -110,7 +119,7 @@ class Cli:
             )
             fh.write("\n")
 
-        with open(os.path.join(target, "public", "style.css"), "w", encoding="utf-8") as fh:
+        with self._new_file(os.path.join(target, "public", "style.css")) as fh:
             fh.write(
                 "body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }\n"
                 "header { background: #1e293b; border-bottom: 1px solid #334155; padding: 14px 24px; display: flex; gap: 16px; align-items: center; }\n"
@@ -121,7 +130,7 @@ class Cli:
                 "input { background: #0f172a; border: 1px solid #475569; color: #f8fafc; padding: 8px 12px; border-radius: 6px; }\n"
             )
 
-        with open(os.path.join(target, "ui", "pages", "layout.lynpy"), "w", encoding="utf-8") as fh:
+        with self._new_file(os.path.join(target, "ui", "pages", "layout.lynpy")) as fh:
             fh.write(
                 'def Layout(children=None):\n'
                 '    Page.head(\'<link rel="stylesheet" href="/style.css">\')\n'
@@ -137,7 +146,7 @@ class Cli:
                 '    )\n'
             )
 
-        with open(os.path.join(target, "ui", "pages", "index.lynpy"), "w", encoding="utf-8") as fh:
+        with self._new_file(os.path.join(target, "ui", "pages", "index.lynpy")) as fh:
             fh.write(
                 'import platform\n'
                 'from datetime import datetime\n\n'
@@ -168,7 +177,7 @@ class Cli:
                 '    )\n'
             )
 
-        with open(os.path.join(target, "ui", "pages", "about.lynpy"), "w", encoding="utf-8") as fh:
+        with self._new_file(os.path.join(target, "ui", "pages", "about.lynpy")) as fh:
             fh.write(
                 'def About():\n'
                 '    Page.title("About — lyn-python")\n'
