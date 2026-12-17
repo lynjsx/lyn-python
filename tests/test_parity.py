@@ -161,13 +161,14 @@ JSON_TEXTS: list[str] = [
 COMPONENT = """
 def Parity():
     tick = state(0)
-    return <div data-tick={tick}></div>
+    return <div data-tick={[tick, CALLS]}></div>
 """
 
 
 def _source(bodies: list[str]) -> str:
     fns = [f"def t{i}():\n{textwrap.indent(body, '    ')}\n" for i, body in enumerate(bodies)]
-    return "\n".join(fns) + COMPONENT
+    # (the attribute calls each one: a page only gets the helpers its browser code reaches)
+    return "\n".join(fns) + COMPONENT.replace("CALLS", ", ".join(f"t{i}()" for i in range(len(bodies))))
 
 
 def browser_key(k: Any) -> str:

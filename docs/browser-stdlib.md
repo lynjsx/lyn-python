@@ -30,6 +30,8 @@ When an interactive `.lynpy` component uses Python built-ins, comprehensions, f-
 
 Any pure lowercase Python function in a `.lynpy` file that isn't called as a server RPC (e.g., `def col_label(col: str) -> str:`) is automatically compiled to `__pe.fn.col_label` so markup can call it synchronously in both Python SSR and the browser with zero network round trips.
 
+Only the helpers that the page's browser code calls are sent, with the ones those call in turn. A helper used only on the server stays there. One that is sent can be read by every visitor, so keep keys and rules out of it.
+
 ## Where the browser differs
 
 JavaScript can't tell some Python values apart, so a few things come out differently in the browser. `tests/test_parity.py`
