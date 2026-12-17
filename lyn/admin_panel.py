@@ -33,17 +33,20 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from ._net import rate_limit_address
 from .admin import Admin
 from .auth import Auth
 from .db import Db
 from .env import Env
-from .errors import LynError, RateLimitError, RpcError, ValidationError
+from .errors import AuthError, LynError, RateLimitError, RpcError, ValidationError
 from .http.request import Request
 from .http.response import Response
 from .http.uploaded_file import UploadedFile
 from .permissions import Permissions
-from .runtime.server_registry import check_auth, check_permissions, user_can
+from .runtime.server_registry import check_auth, check_permissions, finite_float, user_can
 
+# Roles that manage everything in Access Control, like a holder of the `*` permission.
+_FULL_ACCESS_ROLES = frozenset({"admin", "super", "superadmin", "super_admin"})
 _ADMIN_ROLES = frozenset({"admin", "super", "superadmin", "super_admin", "owner"})
 log = logging.getLogger("lyn")
 
@@ -53,25 +56,29 @@ _PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip
 
 
 class _LoginLimiter:
-    """Per-IP sliding-window brute-force limiter for `/_lyn/admin/api/login` (10 / 60s). At most MAX_KEYS
-    addresses are tracked: idle ones are dropped first, then the oldest."""
+    """Sliding-window brute-force limiter for `/_lyn/admin/api/login`: 10 tries a minute from one address, and 30 in
+    15 minutes on one account from all addresses together. At most MAX_KEYS of them are tracked: idle ones are
+    dropped first, then the oldest."""
 
     MAX_KEYS = 10_000
 
     def __init__(self) -> None:
         self._buckets: dict[str, list[float]] = {}
+        self._windows: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def attempt(self, key: str, max_attempts: int = 10, decay_seconds: int = 60) -> tuple[bool, int]:
         now = time.monotonic()
         with self._lock:
             if key not in self._buckets and len(self._buckets) >= self.MAX_KEYS:
-                for k in [k for k, b in self._buckets.items() if not b or now - b[-1] >= decay_seconds]:
+                for k in [k for k, b in self._buckets.items() if not b or now - b[-1] >= self._windows.get(k, 0.0)]:
                     del self._buckets[k]
                 if len(self._buckets) >= self.MAX_KEYS:
                     oldest = sorted(self._buckets, key=lambda k: self._buckets[k][-1] if self._buckets[k] else 0.0)
                     for k in oldest[: len(oldest) // 2]:
                         del self._buckets[k]
+                self._windows = {k: w for k, w in self._windows.items() if k in self._buckets}
+            self._windows[key] = decay_seconds
             bucket = [t for t in self._buckets.get(key, []) if now - t < decay_seconds]
             if len(bucket) >= max_attempts:
                 retry = max(1, int(decay_seconds - (now - bucket[0])))
@@ -84,10 +91,45 @@ class _LoginLimiter:
     def clear(self, key: str) -> None:
         with self._lock:
             self._buckets.pop(key, None)
+            self._windows.pop(key, None)
 
     def reset(self) -> None:
         with self._lock:
             self._buckets.clear()
+            self._windows.clear()
+
+
+class _RbacAccess:
+    """What one caller may change in Access Control. Without full access nobody can hand out, take away or edit a
+    permission they don't hold themselves."""
+
+    def __init__(self, user: Any, full: bool) -> None:
+        self.user = user
+        self.full = full
+
+    def require(self, keys: list[str]) -> None:
+        if self.full:
+            return
+        for raw in keys:
+            for key in Permissions.split_keys(raw):
+                if not user_can(self.user, key):
+                    raise AuthError(f"You don't hold the '{key}' permission yourself", 403)
+
+    def require_role(self, role_id: int) -> None:
+        if self.full:
+            return
+        role = Permissions.get_role(role_id)
+        if role is None:
+            raise AuthError(f"Role #{role_id} not found", 403)
+        self.require(role["permissions"])
+
+    def require_group(self, group_id: int) -> None:
+        if self.full:
+            return
+        group = Permissions.get_user_group(group_id)
+        if group is None:
+            raise AuthError(f"User group #{group_id} not found", 403)
+        self.require(group["effectivePermissions"])
 
 
 class AdminPanel:
@@ -146,8 +188,12 @@ class AdminPanel:
         return False
 
     @classmethod
-    def encode_session(cls, user: dict[str, Any], *, ttl: int = 86_400) -> str:
-        data = {"user": user, "_exp": int(time.time()) + int(ttl), "_sid": secrets.token_hex(16)}
+    def encode_session(cls, user: dict[str, Any], *, ttl: int = 86_400, source: dict[str, Any] | None = None) -> str:
+        """`source` names the credential the login used (see `_credential`): the session ends when it changes."""
+        now = time.time()
+        data = {"user": user, "_exp": int(now) + int(ttl), "_iat": now, "_sid": secrets.token_hex(16)}
+        if source is not None:
+            data["src"] = source
         raw = json.dumps(data, separators=(",", ":"), default=str).encode("utf-8")
         b64 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
         sig = hmac.new(Auth.derived_key("admin_session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
@@ -173,11 +219,62 @@ class AdminPanel:
             if Auth.is_revoked(parsed.get("_sid")):
                 return None
             user = parsed.get("user")
-            return user if isinstance(user, dict) else None
+            if not isinstance(user, dict) or Auth.is_cut_off(user.get("id"), parsed.get("_iat")):
+                return None
+            return user if parsed.get("src") is None else cls._recheck(user, parsed["src"])
         except LynError:
             raise
         except Exception:
             return None
+
+    @staticmethod
+    def _credential(kind: str, value: str | None, **extra: Any) -> dict[str, Any]:
+        """What a session's login rests on: an account row or the LYN_ADMIN_* variables, with a keyed digest of the
+        password hash, so that a changed password ends the session."""
+        raw = str(value or "").encode("utf-8")
+        mark = hmac.new(Auth.derived_key("admin_credential"), raw, hashlib.sha256).hexdigest()[:32]
+        return {"kind": kind, "mark": mark, **extra}
+
+    @classmethod
+    def _env_credential(cls) -> dict[str, Any]:
+        who = cls._env_str("LYN_ADMIN_EMAIL") or cls._env_str("LYN_ADMIN_USER") or "admin"
+        secret = cls._env_str("LYN_ADMIN_PASSWORD_HASH") or cls._env_str("LYN_ADMIN_PASSWORD")
+        return cls._credential("env", f"{who}\n{secret}" if secret else None)
+
+    @staticmethod
+    def _stored_password(row: dict[str, Any]) -> str | None:
+        for col in (Auth.password_column(), "password_hash", "password"):
+            if isinstance(row.get(col), str) and row[col]:
+                return row[col]
+        return None
+
+    @classmethod
+    def _db_credential(cls, row: dict[str, Any], **extra: Any) -> dict[str, Any] | None:
+        id_col = Auth.id_column() if Auth.id_column() in row else "id"
+        if row.get(id_col) is None:
+            return None
+        fresh = Db.table(Auth.table_name()).where(id_col, row[id_col]).first()
+        if fresh is None:
+            return None
+        return cls._credential("db", cls._stored_password(dict(fresh)), col=id_col, id=row[id_col], **extra)
+
+    @classmethod
+    def _recheck(cls, user: dict[str, Any], source: Any) -> dict[str, Any] | None:
+        """The session's user as of now, or None when the account is gone or its password has changed since. A role
+        taken away in the database counts at the next request, not when the session ends a day later."""
+        if not isinstance(source, dict):
+            return None
+        if source.get("kind") == "env":
+            same = hmac.compare_digest(cls._env_credential()["mark"], str(source.get("mark")))
+            return user if same and cls.has_env_credentials() else None
+        if source.get("kind") != "db" or (source.get("dev") and Env.is_production()):
+            return None
+        row = Db.table(Auth.table_name()).where(str(source["col"]), source["id"]).first()
+        if row is None:
+            return None
+        row = dict(row)
+        mark = cls._credential("db", cls._stored_password(row))["mark"]
+        return cls._normalize_user(row) if hmac.compare_digest(mark, str(source.get("mark"))) else None
 
     @classmethod
     def revoke_session(cls, token: str | None) -> bool:
@@ -743,11 +840,39 @@ class AdminPanel:
             if action == "rbac/inspect":
                 return self._api_rbac_inspect(request)
             return Response.json({"ok": False, "error": "Unknown admin API endpoint"}, status=404)
+        except RpcError as exc:
+            return Response.json({"ok": False, "error": str(exc)}, status=exc.status)
         except ValueError as exc:
             return Response.json({"ok": False, "error": str(exc)}, status=422)
         except Exception as exc:
             msg = str(exc) if (self.allow_loopback_dev or self.project.config.debug_enabled()) else "Internal Server Error"
             return Response.json({"ok": False, "error": msg}, status=500)
+
+    def _rbac_access(self, request: Request, *, write: bool = False) -> _RbacAccess:
+        """What the caller may do in Access Control; raises AuthError 403 without the right to open it.
+
+        Entering the console is not enough: a support account let in by `ability="support.console"` could give
+        itself the `*` role.
+        """
+        user = self._active_admin_user(request)
+        role = str((user or {}).get("role") or "").strip().lower()
+        if self.allow_loopback_dev:
+            full = True  # localhost development: whoever is there can sign in as any admin anyway
+        elif user is None:
+            full = self.guard is not None  # the app's own guard let in somebody it doesn't name
+        else:
+            full = (
+                role in _FULL_ACCESS_ROLES
+                or user_can(user, "*")
+                # The console itself is for admins only (`ability="admin"`), or for whoever `authenticate` accepts
+                # without telling accounts apart.
+                or (self.ability or "").lower() in _FULL_ACCESS_ROLES
+                or (self.authenticate is not None and self.ability is None and self.guard is None and not role)
+            )
+        access = _RbacAccess(user, full)
+        if not full and not user_can(user, "rbac.manage") and (write or not user_can(user, "rbac.view")):
+            raise AuthError(f"Access Control needs the '{'rbac.manage' if write else 'rbac.view'}' permission", 403)
+        return access
 
     def _api_rbac_state(self, request: Request) -> Response:
         if request.method != "GET":
@@ -755,6 +880,7 @@ class AdminPanel:
         if self.project.config.hot_reload:
             self.project.refresh()
         self.project.boot()
+        self._rbac_access(request)
         db_available = Db.has_connection()
         if db_available and not Permissions.has_tables():
             try:
@@ -778,6 +904,7 @@ class AdminPanel:
 
     def _api_rbac_permissions(self, request: Request) -> Response:
         self.project.boot()
+        access = self._rbac_access(request, write=True)
         if request.method == "POST":
             body = request.json
             if not isinstance(body, dict):
@@ -792,12 +919,14 @@ class AdminPanel:
         if request.method == "DELETE":
             body = request.json
             key = str(body.get("key") or "") if isinstance(body, dict) else str(request.query.get("key") or "")
+            access.require([key])  # this takes the key away from every role
             deleted = Permissions.delete_custom_permission(key)
             return Response.json({"ok": True, "deleted": deleted})
         return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "POST, DELETE"})
 
     def _api_rbac_roles(self, request: Request) -> Response:
         self.project.boot()
+        access = self._rbac_access(request, write=True)
         if request.method == "POST":
             body = request.json
             if not isinstance(body, dict):
@@ -808,6 +937,9 @@ class AdminPanel:
             slug = str(body["slug"]) if isinstance(body.get("slug"), str) else None
             description = str(body.get("description") or "")
             perms = [str(p) for p in body["permissions"]] if isinstance(body.get("permissions"), list) else []
+            access.require(perms)
+            if rid is not None:
+                access.require_role(rid)
 
             role = (
                 Permissions.update_role(rid, name, description, perms, slug)
@@ -824,11 +956,13 @@ class AdminPanel:
                 rid = 0
             if rid <= 0:
                 return Response.json({"ok": False, "error": "Role id is required"}, status=400)
+            access.require_role(rid)
             return Response.json({"ok": True, "deleted": Permissions.delete_role(rid)})
         return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "POST, DELETE"})
 
     def _api_rbac_groups(self, request: Request) -> Response:
         self.project.boot()
+        access = self._rbac_access(request, write=True)
         if request.method == "POST":
             body = request.json
             if not isinstance(body, dict):
@@ -840,6 +974,10 @@ class AdminPanel:
             description = str(body.get("description") or "")
             role_ids = [int(x) for x in body["roleIds"]] if isinstance(body.get("roleIds"), list) else []
             member_ids = [str(x) for x in body["memberIds"]] if isinstance(body.get("memberIds"), list) else []
+            for role_id in role_ids:
+                access.require_role(role_id)
+            if gid is not None:
+                access.require_group(gid)
 
             group = (
                 Permissions.update_user_group(gid, name, description, role_ids, member_ids, slug)
@@ -856,6 +994,7 @@ class AdminPanel:
                 gid = 0
             if gid <= 0:
                 return Response.json({"ok": False, "error": "User group id is required"}, status=400)
+            access.require_group(gid)
             return Response.json({"ok": True, "deleted": Permissions.delete_user_group(gid)})
         return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "POST, DELETE"})
 
@@ -863,6 +1002,7 @@ class AdminPanel:
         if request.method != "GET":
             return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "GET"})
         self.project.boot()
+        self._rbac_access(request)
         user_id = str(request.query.get("userId") or "").strip()
         if not user_id:
             return Response.json({"ok": False, "error": "Specify userId"}, status=400)
@@ -874,6 +1014,9 @@ class AdminPanel:
                 "key": check_key,
                 "allowed": Permissions.allowed(check_key, info["user"]),
             }
+        # The row may hold anything (API tokens, TOTP secrets, reset codes): the inspector shows who it is, no more.
+        shown = (Auth.id_column(), "id", "name", "fullName", "username", "email", "role")
+        info["user"] = {k: v for k, v in info["user"].items() if k in shown}
         return Response.json({"ok": True, **info})
 
     def _rbac_users(self) -> list[dict[str, Any]]:
@@ -1088,10 +1231,10 @@ class AdminPanel:
             if py_type == "int" and not isinstance(val, bool):
                 return int(val)
             if py_type == "float" and not isinstance(val, bool):
-                return float(val)
+                return finite_float(val)
             if py_type == "str":
                 return str(val)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise RpcError(f"Invalid argument '{pname}': expected {py_type}", 400) from exc
         return val
 
@@ -1232,8 +1375,16 @@ class AdminPanel:
         if request.method != "POST":
             return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "POST"})
 
-        bucket = f"lyn_admin_login:{request.client_ip}"
+        payload = request.json
+        identity = str(payload.get("email") or payload.get("username") or "").strip() if isinstance(payload, dict) else ""
+        password = str(payload.get("password") or "") if isinstance(payload, dict) else ""
+
+        bucket = f"lyn_admin_login:{rate_limit_address(request.client_ip)}"
         ok_rate, retry = self._login_limiter.attempt(bucket, 10, 60)
+        # And per account: many addresses (a botnet) get no more guesses at one password than one does.
+        account = "lyn_admin_account:" + hashlib.sha256(identity.lower().encode("utf-8", "replace")).hexdigest()
+        if ok_rate and identity and password:
+            ok_rate, retry = self._login_limiter.attempt(account, 30, 900)
         if not ok_rate:
             return Response.json(
                 {"ok": False, "error": f"Too many login attempts. Try again in {retry}s."},
@@ -1241,14 +1392,12 @@ class AdminPanel:
                 headers={"retry-after": str(retry)},
             )
 
-        payload = request.json
-        identity = str(payload.get("email") or payload.get("username") or "").strip() if isinstance(payload, dict) else ""
-        password = str(payload.get("password") or "") if isinstance(payload, dict) else ""
         if not identity or not password:
             return Response.json({"ok": False, "error": "Email/username and password are required."}, status=422)
 
         self.project.boot()
         user: dict[str, Any] | None = None
+        source: dict[str, Any] | None = None
 
         # 1. Custom authenticate callback
         if self.authenticate is not None:
@@ -1282,10 +1431,10 @@ class AdminPanel:
                 pass_ok = hmac.compare_digest(env_pass.encode("utf-8"), password.encode("utf-8"))
             if user_ok and pass_ok:
                 user = {"id": "env-admin", "name": env_user, "email": env_user, "role": "admin"}
+                source = self._env_credential()
         elif self._has_db_users_table():
             # 3. Database users table via Auth
             table = Auth.table_name()
-            pw_col = Auth.password_column()
             cols = {str(c.get("name") or "").lower() for c in Db.columns(table)}
             row: dict[str, Any] | None = None
             if "email" in cols:
@@ -1295,12 +1444,7 @@ class AdminPanel:
             if row is None and "username" in cols:
                 row = Db.table(table).where("username", identity).first()
 
-            stored_pw: str | None = None
-            if row is not None:
-                for cand in (pw_col, "password_hash", "password"):
-                    if isinstance(row.get(cand), str) and row[cand]:
-                        stored_pw = row[cand]
-                        break
+            stored_pw = self._stored_password(row) if row is not None else None
             if row is None or stored_pw is None:
                 # Same cost as a real check, so the answer time doesn't tell which accounts exist.
                 if AdminPanel._dummy_hash is None:
@@ -1310,6 +1454,7 @@ class AdminPanel:
                 Auth.login(row)
                 user = self._normalize_user(row)
                 self._rehash_if_needed(table, row, password, stored_pw)
+                source = self._db_credential(row)
         else:
             return Response.json(
                 {
@@ -1331,7 +1476,8 @@ class AdminPanel:
             )
 
         self._login_limiter.clear(bucket)
-        token = self.encode_session(user)
+        self._login_limiter.clear(account)
+        token = self.encode_session(user, source=source)
         cookie = self.session_cookie(token, secure=request.is_secure or Env.is_production())
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
 
@@ -1390,7 +1536,7 @@ class AdminPanel:
         Auth.login(picked)
         user = self._normalize_user(picked) or {"id": target_id, "role": "admin"}
         Auth.clear_cache()
-        token = self.encode_session(user)
+        token = self.encode_session(user, source=self._db_credential(picked, dev=True))
         cookie = self.session_cookie(token, secure=request.is_secure or Env.is_production())
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
 
@@ -4684,13 +4830,19 @@ function tablePage(id, page) {
 }
 window.tablePage = tablePage;
 
+function csvCell(v) {
+  let s = String(v ?? '');
+  // A spreadsheet runs a cell that starts with one of these as a formula: quote it, unless it's a plain number.
+  if (typeof v !== 'number' && /^[=+\-@\t\r\n]/.test(s) && !/^[+-]?\d+(\.\d+)?$/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
 function exportCsv(id) {
   const it = (schema.items || []).find(x => x.id === id);
   const rows = extractRows(stOf(id).result);
   if (!rows || !rows.length || typeof rows[0] !== 'object') return;
   const cols = Object.keys(rows[0]);
-  const escCsv = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
-  const lines = [cols.map(escCsv).join(','), ...rows.map(r => cols.map(c => escCsv(typeof r[c] === 'object' && r[c] !== null ? JSON.stringify(r[c]) : r[c])).join(','))];
+  const lines = [cols.map(csvCell).join(','), ...rows.map(r => cols.map(c => csvCell(typeof r[c] === 'object' && r[c] !== null ? JSON.stringify(r[c]) : r[c])).join(','))];
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);

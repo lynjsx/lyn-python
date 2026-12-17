@@ -20,11 +20,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from .auth import Auth
+from .auth import Auth, _request_permissions
 from .db import Db
 
 _UNSET = object()
-_PERM_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._:*-]{0,188}$")
+_PERM_KEY_RE = re.compile(r"[a-z0-9][a-z0-9._:*-]{0,188}")
 _JSX_PERM_TAG_RE = re.compile(
     r"""<([A-Za-z][A-Za-z0-9_.:-]*)\b[^>]*?\bpermission\s*=\s*(?:"([^"]+)"|'([^']+)')""",
     re.DOTALL,
@@ -101,7 +101,6 @@ class Permissions:
     _defined: dict[str, dict[str, str]] = {}
     _resolver: Callable[[Any], list[str]] | None = None
     _granted_override: list[str] | None = None
-    _cache: dict[str, list[str]] = {}
     _tables_ensured: bool = False
 
     @classmethod
@@ -147,14 +146,18 @@ class Permissions:
 
     @classmethod
     def clear_cache(cls) -> None:
-        cls._cache = {}
+        """Forgets this request's answers. Nothing is kept between requests: a role taken away by another process
+        must stop working here too."""
+        cache = _request_permissions.get()
+        if cache is not None:
+            cache.clear()
 
     @classmethod
     def reset(cls) -> None:
         cls._defined = {}
         cls._resolver = None
         cls._granted_override = None
-        cls._cache = {}
+        cls.clear_cache()
         cls._tables_ensured = False
 
     @classmethod
@@ -197,9 +200,10 @@ class Permissions:
         if target is None:
             return []
 
-        cache_key = cls._user_cache_key(target)
-        if cache_key is not None and cache_key in cls._cache:
-            return list(cls._cache[cache_key])
+        cache = _request_permissions.get()
+        cache_key = cls._user_cache_key(target) if cache is not None else None
+        if cache is not None and cache_key is not None and cache_key in cache:
+            return list(cache[cache_key])
 
         perms: list[str] = []
         if isinstance(target, dict) and isinstance(target.get("permissions"), (list, tuple, set)):
@@ -217,8 +221,8 @@ class Permissions:
                         perms.append(k)
 
         result = cls._normalize_list(perms)
-        if cache_key is not None:
-            cls._cache[cache_key] = result
+        if cache is not None and cache_key is not None:
+            cache[cache_key] = result
         return list(result)
 
     @classmethod
@@ -508,7 +512,7 @@ class Permissions:
     ) -> dict[str, Any]:
         cls.ensure_tables()
         clean = cls.normalize_key(key)
-        if not clean or not _PERM_KEY_RE.match(clean):
+        if not clean or not _PERM_KEY_RE.fullmatch(clean):
             raise ValueError(
                 f"Invalid permission key '{key}'. Use lowercase letters, numbers, dots, colons, underscores, or hyphens (e.g. 'tasks.delete')."
             )

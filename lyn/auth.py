@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -28,7 +29,11 @@ _request_user_var: ContextVar[Any] = ContextVar("lyn_auth_request_user", default
 # current_user_resolver's answer is cached for this request only, never for the whole process.
 _in_request: ContextVar[bool] = ContextVar("lyn_auth_in_request", default=False)
 _request_resolved: ContextVar[Any] = ContextVar("lyn_auth_request_resolved", default=_UNSET)
+# Permissions.effective_permissions() answers for this request; None outside one.
+_request_permissions: ContextVar[dict[str, list[str]] | None] = ContextVar("lyn_auth_permissions", default=None)
 MIN_SECRET_BYTES = 32
+_COOKIE_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_COOKIE_VALUE_RE = re.compile(r"[!#-+\--:<-\[\]-~]*")
 # PBKDF2 iteration counts accepted from a stored hash: a huge count would make verifying it a denial of service.
 MIN_PASSWORD_ITERATIONS = 1_000
 MAX_PASSWORD_ITERATIONS = 10_000_000
@@ -96,12 +101,18 @@ class Auth:
         _request_user_var.reset(token)
 
     @classmethod
-    def begin_request(cls) -> tuple[Token[bool], Token[Any], Token[Any]]:
+    def begin_request(cls) -> tuple[Token[Any], ...]:
         """Marks the start of a request (App does this): user changes stay inside it. Pass the result to end_request."""
-        return (_in_request.set(True), _request_user_var.set(_UNSET), _request_resolved.set(_UNSET))
+        return (
+            _in_request.set(True),
+            _request_user_var.set(_UNSET),
+            _request_resolved.set(_UNSET),
+            _request_permissions.set({}),
+        )
 
     @classmethod
-    def end_request(cls, tokens: tuple[Token[bool], Token[Any], Token[Any]]) -> None:
+    def end_request(cls, tokens: tuple[Token[Any], ...]) -> None:
+        _request_permissions.reset(tokens[3])
         _request_resolved.reset(tokens[2])
         _request_user_var.reset(tokens[1])
         _in_request.reset(tokens[0])
@@ -315,6 +326,7 @@ class Auth:
         one is made at every login and revoke_session() can end one before it expires."""
         data = dict(payload)
         data["_exp"] = int(time.time()) + int(ttl)
+        data["_iat"] = time.time()
         data["_sid"] = secrets.token_hex(16)
         raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
         b64 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
@@ -338,7 +350,7 @@ class Auth:
                 return None
             if time.time() > float(parsed["_exp"]):
                 return None
-            if cls.is_revoked(parsed.get("_sid")):
+            if cls.is_revoked(parsed.get("_sid")) or cls.is_cut_off(parsed.get("id"), parsed.get("_iat")):
                 return None
             return parsed
         except LynError:
@@ -376,6 +388,29 @@ class Auth:
 
         return bool(Cache.get(cls.REVOKED_PREFIX + sid))
 
+    CUTOFF_PREFIX = "lyn:session-cutoff:"
+
+    @classmethod
+    def revoke_user_sessions(cls, user_id: Any) -> None:
+        """Ends every session token made so far for the user with this id (the payload's `id`): call it when a
+        password changes or an account is disabled. Like revoke_session(), it needs a shared Cache store when several
+        processes serve the app."""
+        from .cache import Cache
+
+        Cache.put(cls.CUTOFF_PREFIX + str(user_id), time.time())
+
+    @classmethod
+    def is_cut_off(cls, user_id: Any, issued_at: Any) -> bool:
+        """True for a token made before revoke_user_sessions(user_id); one without an issue time counts as older."""
+        if not isinstance(user_id, (str, int)) or isinstance(user_id, bool):
+            return False
+        from .cache import Cache
+
+        cutoff = Cache.get(cls.CUTOFF_PREFIX + str(user_id))
+        if cutoff is None:
+            return False
+        return not isinstance(issued_at, (int, float)) or float(issued_at) <= float(cutoff)
+
     @classmethod
     def _token_sid(cls, token: str | None, purpose: str) -> tuple[str | None, float]:
         """The `_sid` and `_exp` of a validly signed token for `purpose`, else (None, 0)."""
@@ -405,6 +440,11 @@ class Auth:
         same_site: str = "Lax",
     ) -> str:
         """A `Set-Cookie` value for a session token: HttpOnly, SameSite=Lax and Secure by default."""
+        # A `;` or a line break in any of them would add cookie attributes or headers.
+        if not _COOKIE_NAME_RE.fullmatch(str(name)) or not _COOKIE_VALUE_RE.fullmatch(str(token)):
+            raise ValueError("Invalid cookie name or value")
+        if same_site not in ("Lax", "Strict", "None"):
+            raise ValueError("same_site must be Lax, Strict or None")
         parts = [f"{name}={token}", "Path=/", f"Max-Age={int(ttl)}", "HttpOnly", f"SameSite={same_site}"]
         if secure:
             parts.append("Secure")
