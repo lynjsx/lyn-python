@@ -29,10 +29,17 @@ from typing import Any, Callable, Iterator, Union
 from ..errors import CompileError
 from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode
 
-# --- formulas over decisions -----------------------------------------------------------------------------------------
+# --- formulas over decisions and conditions on state -----------------------------------------------------------------
 
-# True, False, or the ways it can be true: sets of (decision id, wanted answer) that all hold
+# True, False, or the ways it can be true: sets of (id, wanted answer) that all hold. An id is a Decision's, or a
+# negative number for a condition that reads state (Flow._atom): asked twice while the browser renders, it gives one
+# answer, so after `if open and not admin: return ...` a guest can't come to what is behind `if open:`. Only the
+# server's answers are known when the page is sent: f_decided() leaves the others out, at the end.
 Formula = Union[bool, "frozenset[frozenset[tuple[int, bool]]]"]
+
+
+# Beyond this many ways, what state says is forgotten: then more is sent, never less
+MAX_WAYS = 400
 
 
 def f_lit(decision: int, wanted: bool) -> Formula:
@@ -67,6 +74,8 @@ def f_and(a: Formula, b: Formula) -> Formula:
     if b is True:
         return a
     assert isinstance(a, frozenset) and isinstance(b, frozenset)
+    if len(a) * len(b) > MAX_WAYS and (f_decided(a) != a or f_decided(b) != b):
+        return f_and(f_decided(a), f_decided(b))
     both = {x | y for x in a for y in b}
     return _formula({w for w in both if not any((k, not v) in w for k, v in w)})
 
@@ -80,7 +89,17 @@ def f_or(a: Formula, b: Formula) -> Formula:
     if b is False:
         return a
     assert isinstance(a, frozenset) and isinstance(b, frozenset)
+    if len(a) + len(b) > MAX_WAYS and (f_decided(a) != a or f_decided(b) != b):
+        return f_or(f_decided(a), f_decided(b))
     return _formula({*a, *b})
+
+
+@lru_cache(maxsize=4096)
+def f_decided(f: Formula) -> Formula:
+    """What the server must have answered for a formula to be true in some state."""
+    if isinstance(f, bool):
+        return f
+    return _formula({frozenset((k, v) for k, v in way if k >= 0) for way in f})
 
 
 def f_ways(f: Formula) -> list[list[tuple[int, bool]]]:
@@ -90,7 +109,7 @@ def f_ways(f: Formula) -> list[list[tuple[int, bool]]]:
 
 def f_lits(f: Formula) -> set[int]:
     """The decisions a formula asks for."""
-    return {k for way in f_ways(f) for k, _ in way}
+    return {k for way in f_ways(f) for k, _ in way if k >= 0}
 
 
 # --- values ----------------------------------------------------------------------------------------------------------
@@ -195,7 +214,7 @@ class Test:
 
 
 def may_be(parts: Any, outcome: bool) -> Formula:
-    """The decisions under which a condition can come out as `outcome`, whatever the state is."""
+    """The answers with which a condition can come out as `outcome`."""
     if parts[0] == "decided":
         return f_lit(parts[1].id, outcome)
     if parts[0] == "state":
@@ -225,6 +244,8 @@ _DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 _COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 _LOOPS = (ast.For, ast.AsyncFor, ast.While)
 _TRY = tuple(t for t in (ast.Try, getattr(ast, "TryStar", None)) if t is not None)
+# What code for the browser can read that changes by itself
+_OF_THE_BROWSER = frozenset({"window", "document", "navigator", "location", "history", "localStorage", "sessionStorage", "Math", "Date", "next"})
 PAGE_EFFECTS = ("title", "head", "redirect")
 
 
@@ -493,6 +514,70 @@ def _against(node: ast.AST) -> tuple[ast.expr, bool | None, bool] | None:
     return None
 
 
+def _leaves(stmts: list[ast.stmt]) -> bool:
+    """Whether the end of the statements is never reached."""
+    return any(
+        isinstance(st, (ast.Return, ast.Raise)) or isinstance(st, ast.If) and _leaves(st.body) and _leaves(st.orelse)
+        for st in stmts
+    )
+
+
+def _number(node: ast.AST) -> float | None:
+    """The value of a number written in the code."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        v = _number(node.operand)
+        return None if v is None else -v
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    return None
+
+
+_MIRRORED: dict[type, type] = {ast.Lt: ast.Gt, ast.Gt: ast.Lt, ast.LtE: ast.GtE, ast.GtE: ast.LtE}
+_SWAPS = (ast.Eq, ast.NotEq, ast.Is, ast.IsNot, *_MIRRORED)
+_OPPOSITES: dict[type, type] = {ast.NotEq: ast.Eq, ast.IsNot: ast.Is, ast.NotIn: ast.In, ast.LtE: ast.Gt, ast.GtE: ast.Lt}
+
+
+def _positive(node: ast.expr) -> tuple[ast.expr, bool]:
+    """A comparison with what is written in the code on the right and without a negation, and whether it is then the
+    opposite of node. (`<=` is only `not >` for what has an order: where a number is written, not for sets.)"""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+        return node, False
+    left, op, right = node.left, type(node.ops[0]), node.comparators[0]
+    if isinstance(left, ast.Constant) and not isinstance(right, ast.Constant) and op in _SWAPS:
+        left, op, right = right, _MIRRORED.get(op, op), left
+    other = _OPPOSITES.get(op)
+    if other is None or op in _MIRRORED and _number(right) is None:
+        return ast.Compare(left=left, ops=[op()], comparators=[right]), False
+    return ast.Compare(left=left, ops=[other()], comparators=[right]), True
+
+
+def _says(node: ast.expr) -> tuple[ast.expr, bool, bool] | None:
+    """(x, o, t): when a comparison of x with something written in the code comes out as o, x is true (t) or not."""
+    plain, flipped = _positive(node)
+    if not isinstance(plain, ast.Compare) or len(plain.ops) != 1:
+        return None
+    x, op, right = plain.left, plain.ops[0], plain.comparators[0]
+    number = _number(right)
+    if isinstance(op, (ast.Eq, ast.Is)) and (isinstance(right, ast.Constant) or number is not None):
+        return x, not flipped, bool(right.value) if isinstance(right, ast.Constant) else bool(number)
+    if number is not None and (isinstance(op, ast.Gt) and number >= 0 or isinstance(op, ast.Lt) and number <= 0):
+        return x, not flipped, True
+    return None
+
+
+def _asks_length(node: ast.expr) -> tuple[ast.expr, bool] | None:
+    """(x, whether node is true when x isn't 0) for a comparison that asks if a length x is 0: `x > 0`, `x < 1`."""
+    plain, flipped = _positive(node)
+    if not isinstance(plain, ast.Compare) or len(plain.ops) != 1:
+        return None
+    op, number = plain.ops[0], _number(plain.comparators[0])
+    if isinstance(op, ast.Gt) and number == 0:
+        return plain.left, not flipped
+    if isinstance(op, ast.Eq) and number == 0 or isinstance(op, ast.Lt) and number == 1:
+        return plain.left, flipped
+    return None
+
+
 def branches_as_ifs(stmts: list[ast.stmt], reader: Reader, counter: list[int]) -> None:
     """Statements that choose without an `if`, written as one, in place: `return <A/> if c else <B/>`,
     `label = a if c else b`, `Page.title(x) if c else None`, and a `match` on plain values."""
@@ -605,7 +690,10 @@ class Flow:
         bases: dict[int, list[tuple[str, Base]]],
         reader: Reader,
         file: str,
+        helpers: dict[str, ast.FunctionDef] | None = None,
     ) -> None:
+        self._helpers = helpers or {}  # the functions of the module
+        self._atoms: dict[Any, int] = {}
         self.reader = reader
         self._file = file
         self._name = def_node.name
@@ -634,7 +722,7 @@ class Flow:
 
         env: dict[str, Any] = {p: Base("prop") for p in params}
         self.final, falls, _ = self._run(def_node.body, env, True, False)
-        self.falls_through = falls is not False
+        self.falls_through = not _leaves(def_node.body)
         self._check_decisions()
         self.root: Any = None
         self.pages: list[PageTree] = []
@@ -1004,8 +1092,10 @@ class Flow:
             if node.id in hidden:
                 return True, True
             v = env.get(node.id)
+            if not isinstance(v, (Leaf, Cond)):
+                return self._atom(node, env, hidden)
             return self._value_truth(v, True), self._value_truth(v, False)
-        if self._called(node, env) == "bool":
+        if self._called(node, env) in ("bool", "len"):  # (a text or a list is true when it has a length)
             return truth(node.args[0])  # type: ignore[attr-defined]
 
         inside = list(in_scope(node, into_comps=False))
@@ -1035,28 +1125,90 @@ class Flow:
                 ways.append((f_and(before, stop), outcome))
                 before = f_and(before, on)
             return either([*ways, (before, follow(_replaced(node, choice, choice.values[-1])))])
-        return self._compared(node, env, truth)
+        return self._compared(node, env, hidden, truth)
 
     def _compared(
-        self, node: ast.expr, env: dict[str, Any], truth: Callable[[ast.expr], tuple[Formula, Formula]]
+        self,
+        node: ast.expr,
+        env: dict[str, Any],
+        hidden: set[str],
+        truth: Callable[[ast.expr], tuple[Formula, Formula]],
     ) -> tuple[Formula, Formula]:
-        """`x is True`, `x != False`, `None is x`, ... where x reads state itself."""
+        """`x is True`, `x != False`, `None is x`, `x > 0`, ... where x reads state itself."""
         sides = _against(node)
-        if sides is None:
+        if sides is not None:
+            x, wanted, equal = sides
+            if wanted is None and self._never_none(x, env):
+                return (False, True) if equal else (True, False)
+            if wanted is not None and self._is_bool(x, env):
+                t = truth(x)
+                return t if wanted is equal else (t[1], t[0])
+        asked = _asks_length(node)
+        if asked is not None and self._called(asked[0], env) == "len":
+            t = truth(asked[0])
+            return t if asked[1] else (t[1], t[0])
+        yes, no = self._atom(node, env, hidden)
+        # `x is None` or `x > 0` also says whether x itself is true (but `x != 1` doesn't)
+        said = _says(node)
+        if said is not None:
+            x, when, is_true = said
+            t = truth(x)[0 if is_true else 1]
+            yes, no = (f_and(yes, t), no) if when else (yes, f_and(no, t))
+        return yes, no
+
+    def _atom(self, node: ast.expr, env: dict[str, Any], hidden: set[str]) -> tuple[Formula, Formula]:
+        """The formulas under which a condition on state that can't be split is true, and false. The same code that
+        reads the same values is the same condition; `n != 0` is `not (n == 0)`, and `n <= 0` is `not (n > 0)`."""
+        names = {name: env.get(name) for name, _, _ in self.reader.reads(node)}
+        if hidden & names.keys() or not self._repeats(node, env, frozenset()):
             return True, True
-        x, wanted, equal = sides
-        if wanted is None:
-            yes, no = (False, True) if self._never_none(x, env) else (True, True)
-        else:
-            t = truth(x)
-            # What isn't surely a bool can be neither True nor False: only `x is True` says that x is true
-            yes, no = t[0 if wanted else 1], t[1 if wanted else 0] if self._is_bool(x, env) else True
-        return (yes, no) if equal else (no, yes)
+        node, flipped = _positive(node)
+        key = (ast.dump(node), tuple(sorted((name, id(v)) for name, v in names.items())))
+        k = self._atoms.setdefault(key, -1 - len(self._atoms))
+        yes, no = f_lit(k, True), f_lit(k, False)
+        return (no, yes) if flipped else (yes, no)
+
+    def _repeats(self, node: ast.AST, env: dict[str, Any], own: frozenset[str], seen: tuple[str, ...] = ()) -> bool:
+        """Whether code gives the same result when it runs again with the same values: it calls nothing but helpers of
+        this file, builtins and methods that only look, and reads nothing of the browser (Date, Math.random())."""
+        for n in ast.walk(node):
+            if isinstance(n, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom, ast.Global, ast.Nonlocal)):
+                return False
+            if jsx_id(n) is not None:
+                return False
+            if isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load) or isinstance(n, ast.Subscript) and not isinstance(n.ctx, ast.Load):
+                return False
+            if isinstance(n, ast.Call) and not isinstance(n.func, (ast.Name, ast.Attribute)):
+                return False
+            if isinstance(n, ast.Attribute) and n.attr in MUTATING_METHODS:
+                return False
+            if not isinstance(n, ast.Name) or n.id in own:
+                continue
+            v = env.get(n.id)
+            if v is None and n.id in self._helpers:
+                if n.id in seen:
+                    continue
+                fn = self._helpers[n.id]
+                if not self._repeats_fn(fn, {}, (*seen, n.id)):
+                    return False
+            elif v is None and n.id in _OF_THE_BROWSER:
+                return False
+            elif isinstance(v, Base) and v.kind != "prop" and v.kind != "state":
+                if n.id not in seen and (v.node is None or not self._repeats_fn(v.node, env, (*seen, n.id))):
+                    return False
+        return True
+
+    def _repeats_fn(self, fn: Any, env: dict[str, Any], seen: tuple[str, ...]) -> bool:
+        a = fn.args
+        own = {x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if x is not None}
+        body = fn.body if isinstance(fn.body, list) else [fn.body]
+        own |= {n.id for x in body for n in ast.walk(x) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)}
+        return all(self._repeats(x, env, frozenset(own), seen) for x in body)
 
     def _called(self, node: ast.AST, env: dict[str, Any]) -> str | None:
-        """The builtin a call is of, when it is one that gives a bool."""
+        """The builtin a call is of, when it is one of these."""
         f = node.func if isinstance(node, ast.Call) else None
-        if isinstance(f, ast.Name) and f.id in ("bool", "any", "all") and f.id not in env and len(node.args) == 1:  # type: ignore[attr-defined]
+        if isinstance(f, ast.Name) and f.id in ("bool", "any", "all", "len") and f.id not in env and len(node.args) == 1:  # type: ignore[attr-defined]
             return f.id
         return None
 
@@ -1069,7 +1221,7 @@ class Flow:
         if isinstance(x, ast.IfExp):
             return self._is_bool(x.body, env) and self._is_bool(x.orelse, env)
         not_ = isinstance(x, ast.UnaryOp) and isinstance(x.op, ast.Not)
-        return not_ or isinstance(x, ast.Compare) or self._called(x, env) is not None
+        return not_ or isinstance(x, ast.Compare) or self._called(x, env) in ("bool", "any", "all")
 
     def _never_none(self, x: ast.AST, env: dict[str, Any]) -> bool:
         if isinstance(x, ast.Constant):

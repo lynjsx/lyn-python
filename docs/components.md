@@ -95,8 +95,14 @@ def Salaries(is_admin: bool):
 A visitor who isn't an admin gets no `rows`. The same goes for values assigned in branches (`if is_admin: label =
 secret`), for `Page.title()` after such a return, and for the part of a condition that reads no state (`if shown and
 is_admin`, in any order, also behind `not` or in a local: `show = shown and is_admin`, then `if show:` or
-`if show is not False:`). Written in the
-`if` itself, such a condition can use anything Python can, as it never runs in the browser.
+`if show is not False:`). Written in the `if` itself, such a condition can use anything Python can, as it never runs in
+the browser.
+
+A condition on state that is asked twice has one answer, so a guard may come first: after `if shown and not is_admin:
+return ...`, what is behind the next `if shown:` isn't sent to a visitor who isn't an admin. `n == 0` and `n != 0`, or
+`n > 0` and `n <= 0`, count as each other's opposite. The compiler doesn't link other conditions (`n > 5` with `n > 0`,
+or `n > 0` with a function that tests it): what either can lead to is sent. The safest guard reads no state: `if not
+is_admin: return ...`.
 
 What it doesn't cover:
 

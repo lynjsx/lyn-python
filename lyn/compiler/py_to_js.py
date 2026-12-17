@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..errors import CompileError
-from .flow import Base, Cond, Flow, Formula, Halt, Leaf, Opaque, Unset, f_and, f_lit, f_or, f_ways, may_be, jsx_id
+from .flow import Base, Cond, Flow, Formula, Halt, Leaf, Opaque, Unset, f_and, f_decided, f_lit, f_or, f_ways, may_be, jsx_id
 from .jsx_ast import VOID_TAGS, ComponentNode, ElementNode, ExprNode, FragmentNode, TextNode
 
 EVENT_ATTR_RE = re.compile(r"^on[A-Z]")
@@ -504,7 +504,7 @@ class PyToJs:
 
     def _use(self, kind: str, name: Any) -> None:
         if self._place is not None:
-            self.uses[(kind, name)] = f_or(self.uses.get((kind, name), False), self._place.guard)
+            self.uses[(kind, name)] = f_or(self.uses.get((kind, name), False), f_decided(self._place.guard))
 
     def _when(self, guard: Formula):
         """Narrows the decisions under which the code compiled inside is on the page."""
@@ -1005,6 +1005,16 @@ class PyToJs:
 
     def emit_handler_fn(self, node: ast.AST | None, default_param: str = "e") -> dict[str, Any]:
         """Compiles an event handler attribute expression into `{ code: '(s, p, e) => ...', async: bool }`."""
+        if self._place is None:
+            return self._emit_handler_fn(node, default_param)
+        # It runs later, and may change state first: what state said where its element was rendered no longer holds
+        guard, self._place.guard = self._place.guard, f_decided(self._place.guard)
+        try:
+            return self._emit_handler_fn(node, default_param)
+        finally:
+            self._place.guard = guard
+
+    def _emit_handler_fn(self, node: ast.AST | None, default_param: str) -> dict[str, Any]:
         prev_async = self.needs_async
         self.needs_async = False
 

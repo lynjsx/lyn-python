@@ -14,7 +14,7 @@ from typing import Any
 
 from ..errors import CompileError
 from .analyzer import CALL_STATE_SLOTS, CallSpec, ComponentDef, FileAnalysis, FunctionDef, is_browser_pure_expr
-from .flow import Base, Cond, Formula, Leaf, Unset, f_or, stored_names
+from .flow import Base, Cond, Formula, Leaf, Unset, f_decided, f_or, stored_names
 from .py_emitter import IslandPlan
 from .py_to_js import Place, PyToJs, js_local
 
@@ -302,7 +302,7 @@ class JsEmitter:
             """For code at a binding `at` of the plan, or for the component as a whole."""
             at = at or {}
             env = at.get("env", flow.final)
-            place = Place(flow, env, at.get("handler_env", env), at.get("guard", True))
+            place = Place(flow, env, at.get("handler_env", env), f_decided(at.get("guard", True)))
             return self._trans(
                 async_ok=async_ok,
                 state_vars=state_vars,
@@ -472,6 +472,7 @@ class JsEmitter:
             else:
                 fields.append(f"lazy: {'true' if method_val != 'GET' else 'false'}")
 
+        guard = f_decided(guard)
         if guard is not True:
             lazy = next(i for i, f in enumerate(fields) if f.startswith("lazy: "))
             js = fields[lazy].removeprefix("lazy: ").removeprefix("(s, p) => ")
