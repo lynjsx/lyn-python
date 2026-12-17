@@ -1080,6 +1080,26 @@ class HardeningRound2Test(unittest.TestCase):
             Mail.deliver(to=good, subject="s", text="t")
         self.assertEqual(len(box.sent), 5)
 
+    @unittest.skipIf(shutil.which("node") is None, "node not installed")
+    def test_browser_runtime_html_content_leaves_islands_alone(self) -> None:
+        """A form in html={...} content whose controls are named like DOM properties doesn't stop the page's islands.
+        (Pages are always loaded whole here, so nothing is swapped in.)"""
+        root, app = make_app({"ui/pages/counter.lynpy": """\
+            def Counter():
+                n = state(0)
+                bio = '<form data-pe-id="x" data-pe-comp="y"><input name="getAttribute"><i data-pe-e="9"></i><!--c--></form>' + '<form data-pe-e="8"><input name="closest"></form>'
+                return <div><section html={bio}></section><button onClick={lambda: (n := n + 1)}>{n}</button></div>
+            """})
+        self._dirs.append(root)
+        res = call(app, "GET", "/counter")
+        self.assertEqual(res.status, 200, res.body_string)
+        pages = os.path.join(root, "pages.json")
+        with open(pages, "w", encoding="utf-8") as fh:
+            json.dump({"/counter": {"status": 200, "headers": dict(res.headers), "body": res.body_string}}, fh)
+        script = os.path.join(REPO, "tests", "js", "runtime_hardening.js")
+        out = subprocess.run(["node", script, "forms", pages, os.path.join(REPO, "runtime", "dist")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

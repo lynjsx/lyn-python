@@ -2,7 +2,7 @@
 
 A second security pass over lyn-python on branch `hardening-round-2` (2026-12-17), starting from `3ef44f5`. It looked for
 weaknesses [round 1](hardening-baseline.md) missed. Each fix has a test in `tests/test_hardening_round2.py`. Against the
-old code 66 of its 71 tests fail (three of those because the method or attribute they test didn't exist). The other 5
+old code 67 of its 72 tests fail (three of those because the method or attribute they test didn't exist). The other 5
 pass there too: they check that a new limit spares visitors behind an unlisted proxy and goes on without its store, and
 pin down three things that were sound already. All pass now:
 
@@ -65,6 +65,7 @@ Severity is for an app in production unless it says "dev". Test names leave out 
 | - | Low | A short `LYN_SERVICE_SECRET` was accepted (left open in round 1) | 32 bytes at least, in production | `short_mesh_secret_...` |
 | H-52 | Medium | The wheel installed a top-level `runtime/` folder in site-packages. Another package with a folder of that name could overwrite the JavaScript sent to visitors, without a warning from pip | Installed as `lyn/runtime/dist` | `h52_everything_...` |
 | H-52 | Low | CI actions were named by tag, and checkout left its token on disk | Pinned to commits, `persist-credentials: false` | `h52_ci_...` |
+| H-48 | Low | Browser runtime: a form in `html={...}` content with a control named like a DOM property (`<input name="getAttribute">`) stopped every island of the page; an element with the id `__lynZ` became the store of `z_index` | Ported from lyn-php (`runtime/*.js`). Its other fixes there, for pages swapped in while navigating and for clicks inside rows, came along but can't be reached here: pages are always loaded whole, and rows have their own listeners | `browser_runtime_html_content_...` (the z-index store has no test) |
 
 ## Checked, nothing to fix
 

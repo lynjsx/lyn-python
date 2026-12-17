@@ -18,6 +18,7 @@
   "pyError": "function pyError(r,n){const o=new Error(n);return o.name=r,o}",
   "pycmp": "function pycmp(r,e){const n=typeof r,t=typeof e;if(!(\"number\"!==n&&\"boolean\"!==n||\"number\"!==t&&\"boolean\"!==t))return+r<+e?-1:+r>+e?1:0;if(\"string\"===n&&\"string\"===t)return r<e?-1:r>e?1:0;if(Array.isArray(r)&&Array.isArray(e)){const n=Math.min(r.length,e.length);for(let t=0;t<n;t++)if(!py.eq(r[t],e[t]))return pycmp(r[t],e[t]);return r.length<e.length?-1:r.length>e.length?1:0}throw pyError(\"TypeError\",\"'<' not supported between instances of '\"+typeName(r)+\"' and '\"+typeName(e)+\"'\")}",
   "escapeRe": "function escapeRe(e){return e.replace(/[.*+?^${}()|[\\]\\\\]/g,\"\\\\$&\")}",
+  "zStore": "function zStore(){const t=global.__lynZ;return t&&Object.getPrototypeOf(t)===Object.prototype||(global.__lynZ={}),global.__lynZ}",
   "lynPermissions": "function lynPermissions(){if(Array.isArray(global.__lyn_permissions))return global.__lyn_permissions;if(global.document&&\"function\"==typeof global.document.querySelector){const r=global.document.querySelector('meta[name=\"lyn-permissions\"]');if(r)try{const e=JSON.parse(r.getAttribute(\"content\")||\"[]\");if(Array.isArray(e))return e}catch(r){}}return[]}"
  },
  "functions": {
@@ -95,8 +96,8 @@
   "copy": "copy:r=>Array.isArray(r)?r.slice():isDict(r)?dcopy(r):r",
   "index": "index:(r,i)=>\"string\"==typeof r?r.indexOf(String(i)):Array.isArray(r)?r.findIndex(r=>py.eq(r,i)):-1",
   "z_index": "z_index:(o,e)=>(({base:0,dropdown:1e3,sticky:1100,overlay:1200,modal:1300,popover:1400,toast:1500,tooltip:1600}[String(o||\"base\")]??0)+(Number(e)||0))",
-  "z_index_next": "z_index_next(n){const l=global.__lynZ||(global.__lynZ={}),_=String(n||\"modal\"),o=(void 0!==l[_]?l[_]:py.z_index(_,0))+1;return l[_]=o,o}",
-  "z_index_release": "z_index_release(l,n){const a=global.__lynZ||(global.__lynZ={}),_=String(l||\"modal\");return a[_]===n&&(a[_]=Math.max(py.z_index(_,0),n-1)),null}",
+  "z_index_next": "z_index_next(n){const e=zStore(),o=String(n||\"modal\"),r=(void 0!==e[o]?e[o]:py.z_index(o,0))+1;return e[o]=r,r}",
+  "z_index_release": "z_index_release(e,n){const r=zStore(),a=String(e||\"modal\");return r[a]===n&&(r[a]=Math.max(py.z_index(a,0),n-1)),null}",
   "is_allowed": "is_allowed(t){const r=String(t??\"\").trim().toLowerCase();if(!r)return!1;const e=r.split(/[|,]+/).map(t=>t.trim()).filter(Boolean);if(!e.length)return!1;const i=lynPermissions();for(let t=0;t<e.length;t++){const r=e[t];for(let t=0;t<i.length;t++){const e=String(i[t]||\"\").trim().toLowerCase();if(e){if(\"*\"===e||e===r)return!0;if(e.endsWith(\".*\")&&r.startsWith(e.slice(0,-1)))return!0;if(e.endsWith(\":*\")&&r.startsWith(e.slice(0,-1)))return!0}}}return!1}"
  },
  "needs": {
@@ -141,6 +142,7 @@
    "pyError"
   ],
   "escapeRe": [],
+  "zStore": [],
   "lynPermissions": [],
   "bool": [
    "isTruthy"
@@ -357,10 +359,12 @@
   ],
   "z_index": [],
   "z_index_next": [
-   "z_index"
+   "z_index",
+   "zStore"
   ],
   "z_index_release": [
-   "z_index"
+   "z_index",
+   "zStore"
   ],
   "is_allowed": [
    "lynPermissions"

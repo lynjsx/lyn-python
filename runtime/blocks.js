@@ -5,7 +5,7 @@
  * markers. A page brings this module with its components when one of them has such markup (see
  * Lyn\Runtime\BrowserRuntime).
  */
-__lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPlainObject, raw, writes, mount, unmount }) => {
+__lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPlainObject, raw, writes, mount, unmount, closestOf, parentElementOf }) => {
   const VOID_TAGS = new Set([
     'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
     'link', 'meta', 'param', 'source', 'track', 'wbr'
@@ -864,11 +864,18 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     'scroll', 'load', 'error'
   ]);
 
-  // The listener is only added with its map, and an event's target and the nodes above it are elements
+  // The listener is only added with its map, and an event's target and the nodes above it are elements.
+  // data-pe-re inside html={...} content came with that HTML, which sanitizers keep, not from Lyn: the walk starts at
+  // the outermost element that holds such content, or a click there could run any handler of the row (its delete)
   function delegatedDispatch(e) {
     const parent = e.currentTarget;
     const map = parent.__lynDel.get(e.type);
     let cur = e.target;
+    for (let up = closestOf(cur, '[data-pe-html]'); up && up !== parent && parent.contains(up);) {
+      cur = up;
+      const above = parentElementOf(up);
+      up = above ? closestOf(above, '[data-pe-html]') : null;
+    }
     while (cur && cur !== parent && !e.cancelBubble) {
       const attr = cur.getAttribute('data-pe-re');
       if (attr) {
@@ -890,14 +897,14 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
           }
         }
       }
-      cur = cur.parentNode;
+      cur = parentElementOf(cur);
     }
   }
 
   /** Runs the handler of the row targetEl is in: of the list (slots showing this template here) that has it. */
   function invokeRowHandler(parent, targetEl, slots, hIdx, e) {
     let rowEl = targetEl;
-    while (rowEl.parentNode !== parent) rowEl = rowEl.parentNode;
+    while (parentElementOf(rowEl) !== parent) rowEl = parentElementOf(rowEl);
     for (let i = 0; i < slots.length; i++) {
       const slot = slots[i];
       const idx = slot.els ? slot.els.indexOf(rowEl) : -1; // els is null once the block shows something else
