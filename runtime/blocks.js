@@ -427,7 +427,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     }
     v.el = node;
     if (v.tag === null) {
-      if (node.nodeValue !== v.text) node.nodeValue = v.text;
+      if (!keepsServerText(node.nodeValue, v.text)) node.nodeValue = v.text;
       return;
     }
     const attrs = v.attrs || {};
@@ -581,7 +581,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       return;
     }
     if (hasKeys(oldCh) || hasKeys(newCh)) {
-      if (patchKeyed(parent, oldCh, newCh, start, before, mounts)) return;
+      if (keepingFocus(parent, () => patchKeyed(parent, oldCh, newCh, start, before, mounts))) return;
     }
     // By position
     const common = Math.min(oldCh.length, newCh.length);
@@ -634,6 +634,32 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       if (list[i].key !== undefined) return true;
     }
     return false;
+  }
+
+  /**
+   * Runs fn, which moves rows inside parent, keeping the focus where it was. A browser takes the focus away from an
+   * element that is moved (or that a moved row holds), and a keyed row keeps its focus and caret when it moves.
+   */
+  function keepingFocus(parent, fn) {
+    const active = document.activeElement;
+    if (!active || active === document.body || typeof parent.contains !== 'function' || !parent.contains(active)) return fn();
+    let caret = null;
+    try {
+      if (typeof active.selectionStart === 'number') caret = [active.selectionStart, active.selectionEnd, active.selectionDirection];
+    } catch (_) { /* (an input type without a caret) */ }
+    try {
+      return fn();
+    } finally {
+      // Not a row that went away: nothing else takes its focus
+      if (document.activeElement !== active && active.isConnected && typeof active.focus === 'function') {
+        active.focus({ preventScroll: true });
+        if (caret && typeof active.setSelectionRange === 'function') {
+          try {
+            active.setSelectionRange(caret[0], caret[1], caret[2] || undefined);
+          } catch (_) { /* (as above) */ }
+        }
+      }
+    }
   }
 
   /** key={...} lists: rows keep their elements and move with their data. False if keys repeat. */
@@ -1185,12 +1211,51 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     let focusRow = -1;
     let focus = null;
     // (the server writes rows next to each other: each node is a row)
-    for (let cur = slot.start.nextSibling, i = 0; cur !== slot.end && focusRow < 0; cur = cur.nextSibling, i++) {
-      if ((focus = focusPath(cur))) focusRow = i;
+    const served = [];
+    for (let cur = slot.start.nextSibling, i = 0; cur !== slot.end; cur = cur.nextSibling, i++) {
+      served.push(cur);
+      if (focusRow < 0 && (focus = focusPath(cur))) focusRow = i;
     }
     if (slot.start.nextSibling !== slot.end) clearBetween(parent, slot.start, slot.end, null);
     if (items.length > 0) fillNewList(parent, slot, tpl, items, list.keyFn, list.fillFn, mounts);
+    // Each row shows the text the server wrote, as adopt() keeps it, until its values change
+    if (served.length === slot.els.length) {
+      for (let i = 0; i < served.length; i++) keepText(served[i], slot.els[i]);
+    }
     if (focus) refocus(slot.els[focusRow], focus); // (nothing to focus when the row is gone)
+  }
+
+  const NUMBER = /^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/;
+
+  /**
+   * Whether the server's text a and the browser's b are the same, or the same number written another way: PHP's
+   * 1.0E+25 for 1e+25, or an integer past 2^53 the browser holds rounded. Hydration keeps the server's text then, so
+   * the page doesn't change on load; text that differs otherwise (a page cached before a change) is brought up to date.
+   */
+  function sameNumber(a, b) {
+    return a === b || (NUMBER.test(a) && NUMBER.test(b) && Number(a) === Number(b));
+  }
+
+  /**
+   * Whether hydration keeps the server's text a where the browser would write b. With lyn.keepServerText set (a
+   * server whose formatting the browser can't always match sets it before the components' code), always: the
+   * text changes only when its value does. Otherwise only for the same number (see sameNumber()).
+   */
+  function keepsServerText(a, b) {
+    return lyn.keepServerText === true || sameNumber(a, b);
+  }
+
+  /** Copies the text of the server's row from into its copy to, where the two have the same shape. */
+  function keepText(from, to) {
+    if (from.nodeType === 3 && to.nodeType === 3) {
+      if (from.nodeValue !== to.nodeValue && keepsServerText(from.nodeValue, to.nodeValue)) to.nodeValue = from.nodeValue;
+      return;
+    }
+    if (from.nodeType !== 1 || to.nodeType !== 1 || from.tagName !== to.tagName || from.hasAttribute('data-pe-html')) return;
+    const a = from.childNodes;
+    const b = to.childNodes;
+    if (a.length !== b.length) return;
+    for (let i = 0; i < a.length; i++) keepText(a[i], b[i]);
   }
 
   function patchList(parent, slot, list, mounts) {
@@ -1526,55 +1591,64 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
         }
         const parent = slot.end.parentNode;
         const mounts = [];
-        if (slot.fn !== defs[slotId]) {
-          slot.fn = defs[slotId]; // other code (a hot reload): every row is rendered again
-          slot.deps = null;
-        }
-        if (res instanceof ListDesc) {
-          if (slot.vnodes === undefined && !slot.list) {
-            adoptList(parent, slot, res, mounts);
-          } else {
-            if (!slot.list) {
-              clear(parent, slot.vnodes, slot.start, slot.end);
-              slot.vnodes = undefined;
-              slot.list = true;
-              slot.els = [];
-              slot.keys = [];
-              slot.vals = [];
-              slot.items = [];
-              slot.holes = null;
-              slot.rowNodes = null;
-            }
-            patchList(parent, slot, res, mounts);
-          }
-        } else {
-          if (slot.list) {
-            clearBetween(parent, slot.start, slot.end, slot.els);
-            slot.list = false;
-            slot.els = null;
-            slot.keys = null;
-            slot.vals = null;
-            slot.items = null;
-            slot.holes = null;
-            slot.rowNodes = null;
-            slot.tpl = null;
-            slot.deps = null;
-            slot.vnodes = [];
-          }
-          const vnodes = [];
-          add(vnodes, res);
-          if (slot.vnodes === undefined) {
-            adoptChildren(parent, slot.start, slot.end, vnodes, mounts);
-          } else {
-            patchChildren(parent, slot.vnodes, vnodes, slot.start, slot.end, mounts);
-          }
-          slot.vnodes = vnodes;
+        try {
+          patchSlot(parent, slot, slotId, res, mounts);
+        } catch (err) {
+          report(err, compName, 'updating block ' + slotId);
         }
         if (mounts.length > 0) runMounts(mounts);
       }
       return sawNewDom;
     } finally {
       activeContext = prevCtx;
+    }
+
+    /** Makes the slot show res: the rows or markup its block rendered. */
+    function patchSlot(parent, slot, slotId, res, mounts) {
+      if (slot.fn !== defs[slotId]) {
+        slot.fn = defs[slotId]; // other code (a hot reload): every row is rendered again
+        slot.deps = null;
+      }
+      if (res instanceof ListDesc) {
+        if (slot.vnodes === undefined && !slot.list) {
+          adoptList(parent, slot, res, mounts);
+        } else {
+          if (!slot.list) {
+            clear(parent, slot.vnodes, slot.start, slot.end);
+            slot.vnodes = undefined;
+            slot.list = true;
+            slot.els = [];
+            slot.keys = [];
+            slot.vals = [];
+            slot.items = [];
+            slot.holes = null;
+            slot.rowNodes = null;
+          }
+          keepingFocus(parent, () => patchList(parent, slot, res, mounts));
+        }
+      } else {
+        if (slot.list) {
+          clearBetween(parent, slot.start, slot.end, slot.els);
+          slot.list = false;
+          slot.els = null;
+          slot.keys = null;
+          slot.vals = null;
+          slot.items = null;
+          slot.holes = null;
+          slot.rowNodes = null;
+          slot.tpl = null;
+          slot.deps = null;
+          slot.vnodes = [];
+        }
+        const vnodes = [];
+        add(vnodes, res);
+        if (slot.vnodes === undefined) {
+          adoptChildren(parent, slot.start, slot.end, vnodes, mounts);
+        } else {
+          patchChildren(parent, slot.vnodes, vnodes, slot.start, slot.end, mounts);
+        }
+        slot.vnodes = vnodes;
+      }
     }
   }
 

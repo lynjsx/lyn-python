@@ -47,7 +47,7 @@ def _run_island_js(source: str, file: str, body: str) -> dict:
 const window = globalThis;
 const __pe = {{ fn: {{}}, h: (tag, attrs, ...kids) => ({{ tag, attrs, kids }}), frag: (...k) => k }};
 let registered = null;
-const __lyn = {{ register: (name, def) => {{ registered = {{ name, def }}; }} }};
+const __lyn = {{ register: (name, def) => {{ registered = {{ name, def }}; }}, guard: (name, fn) => fn() }};
 {py_bundle}
 {cf.js_code}
 const out = {{}};
