@@ -23,7 +23,7 @@ MAX_MULTIPART_PARTS = 1000
 def _finite_float(text: str) -> float:
     val = float(text)
     if val in (float("inf"), float("-inf")):
-        raise ValueError("number out of range")
+        raise ValueError(f"number {text} is too big for a float")
     return val
 
 
@@ -31,10 +31,56 @@ def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
 
+_LONE_SURROGATE_ESCAPE_RE = re.compile(r"\\u[dD][89a-fA-F]")
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _well_formed(value: Any) -> Any:
+    """`value` with each lone surrogate (only a `\\udc00`-style escape makes one) replaced by U+FFFD: such a str
+    can't be written out as UTF-8, so it would fail later, far from the request that sent it."""
+    if isinstance(value, str):
+        return _SURROGATE_RE.sub("\ufffd", value)
+    if isinstance(value, list):
+        return [_well_formed(v) for v in value]
+    if isinstance(value, dict):
+        return {_well_formed(k): _well_formed(v) for k, v in value.items()}
+    return value
+
+
 def parse_json(text: str) -> Any:
     """Strict JSON from a client: `NaN`, `Infinity` and numbers that overflow to it (`1e999`) are ValueErrors.
-    Python's own parser accepts them, and NaN passes every `<` / `>` check (a price, a `min` / `max` rule)."""
-    return json.loads(text, parse_constant=_no_constant, parse_float=_finite_float)
+    Python's own parser accepts them, and NaN passes every `<` / `>` check (a price, a `min` / `max` rule).
+    A lone surrogate (`"\\udc00"`) reads as U+FFFD."""
+    value = json.loads(text, parse_constant=_no_constant, parse_float=_finite_float)
+    if _LONE_SURROGATE_ESCAPE_RE.search(text):
+        value = _well_formed(value)
+    return value
+
+
+class JsonBodyError(RpcError):
+    """A request body sent as JSON that isn't valid JSON, or nests too deep (HTTP 400)."""
+
+    def __init__(self, detail: str = "") -> None:
+        super().__init__("Invalid JSON payload" + (f": {detail}" if detail else ""), 400)
+
+
+def decode_json_body(body: bytes) -> Any:
+    """The JSON value of a request body, or JsonBodyError (400): not UTF-8, malformed, NaN / Infinity / a number too
+    big for a float, or nested deeper than MAX_JSON_DEPTH lists and objects (an RPC's envelope counts too)."""
+    too_deep = f"nested deeper than {MAX_JSON_DEPTH} levels"
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise JsonBodyError("not UTF-8") from None
+    try:
+        value = parse_json(text)
+    except RecursionError:
+        raise JsonBodyError(too_deep) from None
+    except ValueError as exc:
+        raise JsonBodyError(str(exc)) from None
+    if not json_depth_ok(value):
+        raise JsonBodyError(too_deep)
+    return value
 
 
 def json_depth_ok(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
@@ -80,6 +126,7 @@ def is_json_type(content_type: str) -> bool:
 _BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
 _CD_NAME_RE = re.compile(r'\bname="([^"]+)"')
 _CD_FILENAME_RE = re.compile(r'\bfilename="([^"]*)"')
+_CD_FILENAME_EXT_RE = re.compile(r"\bfilename\*=([A-Za-z0-9_-]*)'[^']*'([^;\s]+)")
 
 
 class Request:
@@ -105,6 +152,9 @@ class Request:
         self.trusted_proxies: list[str] = []
         self.user: Any = None
         self._query_cache: dict[str, str] | None = None
+        self._query_lists_cache: dict[str, list[str]] | None = None
+        self._json_error: JsonBodyError | None = None
+        self._field_lists: dict[str, list[str]] = {}
         self._cookies_cache: dict[str, str] | None = None
         self._json_parsed: bool = False
         self._json_cache: Any = None
@@ -274,15 +324,39 @@ class Request:
         return self._cookies_cache
 
     @property
+    def query_lists(self) -> dict[str, list[str]]:
+        """Every value of each query key, in order: `?tag=a&tag=b` is `{"tag": ["a", "b"]}` (`query` keeps the last)."""
+        if self._query_lists_cache is None:
+            self._query_lists_cache = parse_qs(self.query_string, keep_blank_values=True)
+        return self._query_lists_cache
+
+    def values(self, name: str) -> list[Any]:
+        """Every value sent under `name`: the query string's, then a form body's (repeated keys), or the JSON body's
+        value (a list as it is, anything else as one item)."""
+        out: list[Any] = list(self.query_lists.get(name, []))
+        if self.is_json:
+            body = self.json
+            if isinstance(body, dict) and name in body:
+                val = body[name]
+                out.extend(val if isinstance(val, list) else [val])
+        elif self.media_type in ("multipart/form-data", "application/x-www-form-urlencoded"):
+            self._parse_form_if_needed()
+            out.extend(self._field_lists.get(name, []))
+        return out
+
+    @property
     def json(self) -> Any:
+        """The body as JSON (None without a body). A body sent as JSON (Content-Type `application/json`) that isn't
+        valid JSON, or nests deeper than 64 levels, raises JsonBodyError: an HTTP 400 with the usual error shape."""
         if not self._json_parsed:
             self._json_parsed = True
             if self.body:
                 try:
-                    parsed = parse_json(self.body.decode("utf-8"))
-                    self._json_cache = parsed if json_depth_ok(parsed) else None
-                except Exception:
-                    self._json_cache = None
+                    self._json_cache = decode_json_body(self.body)
+                except JsonBodyError as exc:
+                    self._json_error = exc
+        if self._json_error is not None and self.is_json:
+            raise self._json_error
         return self._json_cache
 
     @property
@@ -320,6 +394,7 @@ class Request:
                 raise RpcError(f"Form has more than {MAX_FORM_FIELDS} fields", 413) from exc
             for k, vals in parsed.items():
                 self._fields_cache[k] = vals[-1]
+                self._field_lists[k] = list(vals)
             return
 
         if low_ct == "multipart/form-data":
@@ -352,7 +427,13 @@ class Request:
                 if sep_idx == -1:
                     continue
 
-                raw_headers = chunk[:sep_idx].decode("latin-1", errors="replace")
+                # Browsers send a file name's UTF-8 bytes as they are (WHATWG HTML): read as Latin-1 they would turn
+                # résumé into rÃ©sumÃ©. Latin-1 is the fallback for headers that aren't UTF-8.
+                head_bytes = chunk[:sep_idx]
+                try:
+                    raw_headers = head_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    raw_headers = head_bytes.decode("latin-1")
                 content = chunk[sep_idx + sep_len :]
                 part_headers: dict[str, str] = {}
                 for hline in raw_headers.splitlines():
@@ -366,12 +447,22 @@ class Request:
                     continue
                 field_name = nm.group(1)
                 fnm = _CD_FILENAME_RE.search(cd)
-                if fnm is not None:
+                fnm_ext = _CD_FILENAME_EXT_RE.search(cd)
+                if fnm is not None or fnm_ext is not None:
+                    filename = fnm.group(1) if fnm is not None else ""
+                    if fnm_ext is not None:  # RFC 5987: filename*=UTF-8''r%C3%A9sum%C3%A9.txt wins over filename=
+                        charset = fnm_ext.group(1) or "utf-8"
+                        try:
+                            filename = unquote(fnm_ext.group(2), encoding=charset, errors="replace")
+                        except LookupError:
+                            filename = unquote(fnm_ext.group(2), errors="replace")
                     self._files_cache[field_name] = UploadedFile(
                         field_name=field_name,
-                        filename=fnm.group(1),
+                        filename=filename,
                         content_type=part_headers.get("content-type", "application/octet-stream"),
                         content=content,
                     )
                 else:
-                    self._fields_cache[field_name] = content.decode("utf-8", errors="replace")
+                    text = content.decode("utf-8", errors="replace")
+                    self._fields_cache[field_name] = text
+                    self._field_lists.setdefault(field_name, []).append(text)

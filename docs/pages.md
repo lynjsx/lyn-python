@@ -11,7 +11,31 @@
 | `ui/pages/blog/post.lynpy` | `def Post(slug: str):` | `/blog/post/:slug` |
 | `ui/pages/users/profile.lynpy` | `def Profile(user_id: int):` | `/users/profile/:user_id` |
 
-Required parameters of a page component become URL path segments automatically, with automatic `int` conversion when annotated `: int`.
+Required parameters of a page component become URL path segments automatically, converted when annotated `: int`,
+`: float` or `: bool`. A segment that isn't one (`/users/profile/abc` for `user_id: int`) doesn't match the page, so
+it is another route's URL or a 404.
+
+File and folder names become kebab-case URL segments: `ui/pages/exp/echo_rpc.lynpy` (`def EchoRpc():`) and
+`ui/pages/exp/EchoRpc.lynpy` are both served at `/exp/echo-rpc`, and `/exp/echo_rpc` is a 404.
+
+## The request: query string, cookies, the signed-in user
+
+A page reads the request through a parameter named `request` (give it the default `None`, or it would be a path
+segment). Its other parameters with defaults are never set from the URL, so a visitor can't switch on
+`def Report(show_all: bool = False)`: read the query string from `request.query` yourself.
+
+```python
+def Search(request=None):
+    q = request.query.get("q", "")
+    page = int(request.query.get("page", "1") or 1)
+    theme = request.cookies.get("theme", "light")
+    user = Auth.user()  # the signed-in user, or None (also request.user)
+    return <p>{q} page {page} ({theme})</p>
+```
+
+`request.query` has the last value of each key; `request.query_lists` has them all (`?tag=a&tag=b`). A server
+function (RPC) can take `request` the same way: `def who(x: int, request=None)` gets the request of the call, and
+the browser passes only `x`.
 
 ## Explicit `@route` Overrides
 
@@ -40,6 +64,18 @@ def Layout(children=None):
 ## Custom 404 Page (`not_found.lynpy`)
 
 Define `def NotFound():` in `ui/pages/not_found.lynpy` to render a custom HTTP 404 page wrapped in your layout.
+
+## Errors in a page
+
+An exception while a page renders answers `500` with an HTML page (`<title>Lyn error</title>`): in debug mode (the
+dev server) it shows the exception's type and message, HTML-escaped; in production only "Internal Server Error", and
+the traceback goes to the `lyn` logger. An `RpcError("message", status)` raised by a page answers with its status
+and message. A client that asks for JSON only (`Accept: application/json`) gets the JSON error
+`{"ok": false, "error": "..."}` instead. `Page.redirect()` to another host without `allow_external=True` raises, so
+it is such a 500 too.
+
+Rendering that nests too deep (a recursive component) fails that request only, with a 500, and the server goes on
+serving. Components can nest at least 150 levels: Python's recursion limit (1000 frames) is the bound.
 
 ## SPA Navigation & Shallow History
 

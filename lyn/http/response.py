@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from typing import Any, Callable, Iterable, Iterator
+
+from .._json import dumps as json_dumps
 
 # CR, LF and NUL end a header line: a value holding one could add headers or split the response.
 _BAD_HEADER_RE = re.compile(r"[\r\n\x00]")
@@ -94,7 +95,8 @@ class Response:
         hdrs = {"content-type": "application/json; charset=utf-8"}
         if headers:
             hdrs.update({k.lower(): v for k, v in headers.items()})
-        return cls(json.dumps(data, default=str), status=status, headers=hdrs)
+        # NaN and ±Infinity are written as null, as JSON.stringify does: never invalid JSON.
+        return cls(json_dumps(data), status=status, headers=hdrs)
 
     @classmethod
     def text(cls, text: Any, *, status: int = 200, headers: dict[str, str] | None = None) -> Response:

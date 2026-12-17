@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import logging
+import re
 import math
 import os
 import threading
@@ -243,15 +245,21 @@ class ServerRegistry:
         if svc is not None and svc.name in Service.registry() and os.environ.get("LYN_SPLIT_ROLE", "") != svc.name:
             return Service.call(svc.name, fn_name, args if isinstance(args, list) else list(args.values()), user=current_user)
 
-        return self._call_with_params(entry.mod, entry.fn_def, args)
+        return self._call_with_params(entry.mod, entry.fn_def, args, request)
 
     # Kept for callers of the old private API.
     def _enforce_rate_limit(self, fn_name: str, rl: Any, request: Any) -> None:
         self.rate_limiter.hit(fn_name, rl, request)
 
-    def _call_with_params(self, mod: Any, fn_def: Any, args: list[Any] | dict[str, Any]) -> Any:
+    def _call_with_params(
+        self, mod: Any, fn_def: Any, args: list[Any] | dict[str, Any], request: Any = None
+    ) -> Any:
         fn = getattr(mod, fn_def.name)
-        params = fn_def.params
+        # A parameter named `request` isn't one the browser passes: it gets the Request (None outside one).
+        injected = {p.name: request for p in fn_def.params if p.name == "request" and p.kind not in ("rest", "keyrest")}
+        params = [p for p in fn_def.params if p.name not in injected]
+        if injected:
+            fn = functools.partial(fn, **injected)
         if isinstance(args, dict):
             return self._call_with_named_params(fn, fn_def, params, args)
         pos_params = [p for p in params if p.kind in ("req", "opt")]
@@ -286,7 +294,12 @@ class ServerRegistry:
         if missing:
             raise RpcError(f"{fn_def.name}() missing keyword argument(s): {', '.join(missing)}", 400)
 
-        return fn(*self._coerce_positional(params, args), **kw)
+        coerced = self._coerce_positional(params, args)
+        if injected and not has_rest:
+            # By name: `request` may come before the parameters the browser passes
+            kw.update({p.name: v for p, v in zip(pos_params, coerced)})
+            coerced = []
+        return fn(*coerced, **kw)
 
     def _call_with_named_params(self, fn: Any, fn_def: Any, params: list[Any], named: dict[str, Any]) -> Any:
         by_name = {p.name: p for p in params if p.kind not in ("rest", "keyrest")}
@@ -314,16 +327,132 @@ class ServerRegistry:
 
     @staticmethod
     def _coerce(param: Any, val: Any) -> Any:
-        ann = (param.annotation or "").strip()
-        try:
-            if ann == "int" and not isinstance(val, bool) and val is not None:
-                return int(val)
-            if ann == "float" and not isinstance(val, bool) and val is not None:
-                return finite_float(val)
-            if ann == "bool" and val is not None:
-                return bool(val) if not isinstance(val, str) else val.lower() in ("1", "true", "yes")
-            if ann == "str" and val is not None:
-                return str(val)
-        except (ValueError, TypeError, OverflowError) as exc:
-            raise RpcError(f"Invalid argument '{param.name}': expected {ann}", 400) from exc
+        return coerce_argument(param, val)
+
+
+_INT_TEXT_RE = re.compile(r"[+-]?[0-9]+")
+_FLOAT_TEXT_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_TRUE_TEXT = frozenset({"1", "true", "yes", "on"})
+_FALSE_TEXT = frozenset({"0", "false", "no", "off", ""})
+_SCALARS = frozenset({"int", "float", "str", "bool", "list", "dict", "tuple"})
+_GENERIC_RE = re.compile(r"^(list|List|tuple|Tuple|dict|Dict|set|Set|Sequence)\s*\[(.*)\]$")
+
+
+def parse_annotation(ann: str | None) -> tuple[str | None, bool, str | None]:
+    """(base type, None allowed, item type) of a parameter annotation, for the types the framework checks: int,
+    float, str, bool, list (list[int], List[str]...), dict, tuple. Anything else gives a None base: not checked.
+    `X | None`, `Optional[X]` and `Union[X, None]` allow None."""
+    text = str(ann or "").strip().strip("'\"").strip()
+    if not text:
+        return None, True, None
+    optional = False
+    m = re.fullmatch(r"(?:typing\.)?Optional\[(.*)\]", text)
+    if m:
+        text, optional = m.group(1).strip(), True
+    m = re.fullmatch(r"(?:typing\.)?Union\[(.*)\]", text)
+    if m:
+        text = m.group(1).replace(",", "|")
+    parts = [p.strip() for p in _split_top(text)]
+    if "None" in parts:
+        optional = True
+        parts = [p for p in parts if p != "None"]
+    if len(parts) != 1:
+        return None, True, None
+    base = parts[0]
+    item: str | None = None
+    m = _GENERIC_RE.match(base)
+    if m:
+        kind = m.group(1).lower()
+        base = {"sequence": "list", "set": "list"}.get(kind, kind)
+        if base in ("list", "tuple"):
+            inner = [p.strip() for p in _split_top(m.group(2), ",")]
+            item = inner[0] if len(inner) == 1 and inner[0] in ("int", "float", "str", "bool") else None
+    elif base in ("List", "Dict", "Tuple"):
+        base = base.lower()
+    if base not in _SCALARS:
+        return None, True, None
+    return base, optional, item
+
+
+def _split_top(text: str, sep: str = "|") -> list[str]:
+    """`text` split at `sep` outside brackets."""
+    out, depth, cur = [], 0, ""
+    for ch in text:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if ch == sep and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    out.append(cur)
+    return out
+
+
+def _coerce_value(base: str, val: Any) -> Any:
+    """`val` (JSON, or text from a URL or form) as `base`; ValueError when it isn't one."""
+    if base == "int":
+        if isinstance(val, bool):
+            raise ValueError
+        if isinstance(val, int):
+            return val
+        if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+            return int(val)
+        if isinstance(val, str) and _INT_TEXT_RE.fullmatch(val.strip()):
+            return int(val.strip())
+        raise ValueError
+    if base == "float":
+        if isinstance(val, bool):
+            raise ValueError
+        if isinstance(val, (int, float)):
+            return finite_float(val)
+        if isinstance(val, str) and _FLOAT_TEXT_RE.fullmatch(val.strip()):
+            return finite_float(val.strip())
+        raise ValueError
+    if base == "str":
+        if isinstance(val, str):
+            return val
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return str(val)
+        raise ValueError
+    if base == "bool":
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, int) and val in (0, 1):
+            return bool(val)
+        if isinstance(val, str) and val.strip().lower() in _TRUE_TEXT | _FALSE_TEXT:
+            return val.strip().lower() in _TRUE_TEXT
+        raise ValueError
+    if base in ("list", "tuple"):
+        if not isinstance(val, list):
+            raise ValueError
+        return tuple(val) if base == "tuple" else val
+    if base == "dict":
+        if not isinstance(val, dict):
+            raise ValueError
         return val
+    return val
+
+
+def coerce_argument(param: Any, val: Any) -> Any:
+    """A client's value for `param`, checked against its annotation (see parse_annotation) and converted: "12" or
+    12.0 for an int, 3 for a str, "true" for a bool. None only where the annotation or a None default allows it.
+    Raises RpcError 400 `Invalid argument 'x': expected int`."""
+    base, optional, item = parse_annotation(getattr(param, "annotation", None))
+    if base is None:
+        return val
+    if val is None:
+        if optional or (getattr(param, "default_code", None) or "").strip() == "None":
+            return None
+        raise RpcError(f"Invalid argument '{param.name}': expected {base}, got null", 400)
+    try:
+        out = _coerce_value(base, val)
+        if item is not None and base in ("list", "tuple"):
+            items = [_coerce_value(item, v) for v in out]
+            out = tuple(items) if base == "tuple" else items
+        return out
+    except (ValueError, TypeError, OverflowError) as exc:
+        want = f"{base}[{item}]" if item else base
+        raise RpcError(f"Invalid argument '{param.name}': expected {want}", 400) from exc

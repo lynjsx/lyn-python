@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import os
@@ -16,6 +15,7 @@ import weakref
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import urlsplit
 
+from .._json import dumps as json_dumps
 from .._net import parse_ip, rate_limit_address
 from ..auth import Auth
 from ..config import Config
@@ -25,10 +25,10 @@ from ..project import EndpointRoute, PageRoute, Project
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
 from ..runtime.raw_html import RawHtml
-from ..runtime.server_registry import check_auth, check_permissions, finite_float, public_error
+from ..runtime.server_registry import check_auth, check_permissions, coerce_argument, parse_annotation, public_error
 from ..service import SIG_HEADER, Service
 from ..studio import RequestProfiler, Studio
-from .request import PayloadTooLarge, Request
+from .request import JsonBodyError, PayloadTooLarge, Request
 from .response import Response
 
 log = logging.getLogger("lyn")
@@ -162,6 +162,8 @@ class App:
         self._live_slots = _Slots()
         if project.config.hot_reload:
             self._enable_dev_admin()
+        # bootstrap.py's `app` is this App: what it added (app.use(...)) applies here
+        project.attach_app(self)
 
     def _enable_dev_admin(self) -> None:
         # The localhost-only dev console never runs in production; app.admin() with a guard is the way there.
@@ -309,6 +311,14 @@ class App:
         req.path = req.path.rstrip("/") or "/"
         auth_scope = Auth.begin_request()
         try:
+            if cfg.hmr_enabled() and req.path != "/_lyn/hmr":
+                # An edited bootstrap.py runs again before the middleware it adds is chained (see Project._load_bootstrap)
+                try:
+                    self.project.boot()
+                except Exception as exc:
+                    res = self._error_response(req, exc)
+                    self._add_security_headers(req, res)
+                    return res
             res = self._run_chain(req)
         finally:
             Auth.end_request(auth_scope)
@@ -393,6 +403,17 @@ class App:
             "</html>\n"
         )
         return Response.html(body, status=500, headers={"cache-control": "no-store"})
+
+    def _page_error(self, exc: BaseException) -> Response:
+        """The HTML answer when rendering a page raises: an RpcError's own status and message (they are meant for
+        the client), else the 500 page (details only in debug mode, always escaped)."""
+        if isinstance(exc, RpcError):
+            body = (
+                '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Lyn error</title>\n</head>\n'
+                f"<body>\n<p>{RawHtml.escape(str(exc))}</p>\n</body>\n</html>\n"
+            )
+            return Response.html(body, status=exc.status, headers={"cache-control": "no-store"})
+        return self._error_html(exc)
 
     def _error_response(self, req: Request, exc: BaseException) -> Response:
         if self._wants_html_error(req, exc):
@@ -496,7 +517,7 @@ class App:
                     try:
                         self._check_layouts(not_found, user, req)
                         self._check_component(not_found.mod, not_found.comp_def, user, req, "page")
-                        res = self.project.render_page_route(not_found, request_path=path)
+                        res = self.project.render_page_route(not_found, request_path=path, request=req)
                         return Response.html(res["html"], status=404)
                     except AuthError:
                         pass  # it or its layout isn't for this visitor: the plain page below
@@ -524,6 +545,10 @@ class App:
                 user = AdminPanel.decode_session(adm_tok)
         if user is None:
             user = Auth.user()
+        if req.user is None and user is not None:
+            # The one who is signed in, as `request.user` too: @auth already goes by the session cookie without
+            # middleware, and code reading request.user must see the same person.
+            req.user = user
         return user
 
     def _handle_rpc(self, req: Request) -> Response:
@@ -546,7 +571,10 @@ class App:
             )
             return Response.json(result, status=200)
 
-        payload = req.json
+        try:
+            payload = req.json
+        except JsonBodyError as exc:  # malformed, NaN / Infinity, or nested deeper than MAX_JSON_DEPTH
+            return Response.json({"ok": False, "error": str(exc)}, status=400)
         if not isinstance(payload, dict):
             return Response.json({"ok": False, "error": "Invalid JSON payload"}, status=400)
 
@@ -594,7 +622,7 @@ class App:
 
             def sse_stream() -> Iterator[bytes]:
                 for ev in initial["events"]:
-                    yield f"id: {ev['id']}\ndata: {json.dumps(ev, default=str)}\n\n".encode("utf-8")
+                    yield f"id: {ev['id']}\ndata: {json_dumps(ev)}\n\n".encode("utf-8")
                 q: queue.Queue[LiveEvent] = queue.Queue(maxsize=LiveHub.MAX_EVENTS)
                 LiveHub.register_sse_queue(q)
                 try:
@@ -608,7 +636,7 @@ class App:
                             ev_obj = q.get(timeout=min(0.25, rem))
                             if ev_obj.channel in allowed_set:
                                 payload = ev_obj.to_dict()
-                                yield f"id: {ev_obj.id}\ndata: {json.dumps(payload, default=str)}\n\n".encode("utf-8")
+                                yield f"id: {ev_obj.id}\ndata: {json_dumps(payload)}\n\n".encode("utf-8")
                         except queue.Empty:
                             if time.monotonic() - last_ping >= 15.0:
                                 # A comment line: a write to a closed connection fails, ending the stream.
@@ -653,65 +681,57 @@ class App:
             if rl is not None:
                 self.project.server_registry.rate_limiter.hit(f"route:{route.fn_def.name}", rl, req)
 
-            all_inputs: dict[str, Any] = dict(req.params)
-            all_inputs.update(path_params)
-
-            pos_args: list[Any] = []
-            kw_args: dict[str, Any] = {}
-            missing = object()
-
-            for p in route.fn_def.params:
-                ann = (p.annotation or "").strip()
-                if p.name in ("request", "req") or ann == "Request":
-                    val: Any = req
-                elif ann == "UploadedFile" or p.name in ("file", "upload"):
-                    val = req.file(p.name) or (
-                        next(iter(req.files.values()), None) if req.files else all_inputs.get(p.name, missing)
-                    )
-                elif p.name == "files":
-                    val = req.files
-                elif p.name in req.files:
-                    val = req.files[p.name]
-                elif p.name in all_inputs:
-                    val = all_inputs[p.name]
-                else:
-                    val = missing
-
-                if val is not missing and isinstance(val, str):
-                    if ann == "int":
-                        try:
-                            val = int(val)
-                        except ValueError:
-                            pass
-                    elif ann == "float":
-                        try:
-                            val = finite_float(val)
-                        except ValueError:
-                            pass
-                    elif ann == "bool":
-                        low = val.strip().lower()
-                        if low in ("1", "true", "yes", "on"):
-                            val = True
-                        elif low in ("0", "false", "no", "off", ""):
-                            val = False
-
-                if p.kind == "req":
-                    pos_args.append(None if val is missing else val)
-                elif p.kind == "opt":
-                    if val is not missing:
-                        pos_args.append(val)
-                elif p.kind == "keyreq":
-                    kw_args[p.name] = None if val is missing else val
-                elif p.kind == "keyopt":
-                    if val is not missing:
-                        kw_args[p.name] = val
-
-            result = fn(*pos_args, **kw_args)
+            kw_args = self._endpoint_arguments(route, path_params, req)
+            result = fn(**kw_args)
             if isinstance(result, Response):
                 return result
             return Response.json(result, status=200)
         finally:
             Auth.pop_request_user(tok)
+
+    @staticmethod
+    def _endpoint_arguments(route: EndpointRoute, path_params: dict[str, str], req: Request) -> dict[str, Any]:
+        """The endpoint's arguments, each matched by name: a path parameter, then the query string, a JSON body's key
+        or a form field. A parameter no request value names keeps its default (one without a default is a 400);
+        each value is checked and converted against the annotation, as RPC arguments are (coerce_argument). A
+        `list` parameter gets every value of a repeated key (`?tag=a&tag=b`)."""
+        inputs: dict[str, Any] = dict(req.params)  # (a body sent as JSON that isn't valid JSON: a 400 here)
+        inputs.update(path_params)
+        kwargs: dict[str, Any] = {}
+        missing: list[str] = []
+        for p in route.fn_def.params:
+            if p.kind in ("rest", "keyrest"):
+                continue
+            ann = (p.annotation or "").strip()
+            if p.name in ("request", "req") or ann == "Request":
+                kwargs[p.name] = req
+                continue
+            if ann == "UploadedFile" or p.name in ("file", "upload"):
+                val = req.file(p.name) or (next(iter(req.files.values()), None) if req.files else None)
+                if val is not None:
+                    kwargs[p.name] = val
+                    continue
+            if p.name == "files":
+                kwargs[p.name] = req.files
+                continue
+            if p.name in req.files:
+                kwargs[p.name] = req.files[p.name]
+                continue
+            base, _optional, _item = parse_annotation(ann)
+            if base in ("list", "tuple") and p.name not in path_params:
+                values = req.values(p.name)
+                if values:
+                    kwargs[p.name] = coerce_argument(p, values)
+                elif p.kind in ("req", "keyreq"):
+                    missing.append(p.name)
+                continue
+            if p.name in inputs:
+                kwargs[p.name] = coerce_argument(p, inputs[p.name])
+            elif p.kind in ("req", "keyreq"):
+                missing.append(p.name)
+        if missing:
+            raise RpcError(f"Missing parameter(s): {', '.join(missing)}", 400)
+        return kwargs
 
     def _check_component(self, mod: Any, comp_def: Any, user: Any, req: Request, kind: str) -> None:
         check_auth(comp_def, user)
@@ -745,12 +765,19 @@ class App:
             cookie_csrf = req.cookies.get("_lyn_csrf", "")
             fresh = not _CSRF_COOKIE_RE.fullmatch(cookie_csrf)
             csrf = secrets.token_hex(16) if fresh else cookie_csrf
-            rendered = self.project.render_page_route(
-                route,
-                params=path_params,
-                request_path=req.path,
-                csrf_token=csrf,
-            )
+            try:
+                rendered = self.project.render_page_route(
+                    route,
+                    params=path_params,
+                    request_path=req.path,
+                    csrf_token=csrf,
+                    request=req,
+                )
+            except Exception as exc:
+                if expects_json:
+                    raise
+                # A page is HTML, whatever the client accepts (curl sends */*): the error page, not JSON
+                return self._page_error(exc)
             if rendered.get("redirect"):
                 return Response.redirect(
                     rendered["redirect"], status=rendered["status"], allow_external=bool(rendered.get("allow_external"))

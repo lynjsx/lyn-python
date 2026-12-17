@@ -27,10 +27,12 @@ def upload_attachment(file):
 - `file.detected_type` reads the type from the content's first bytes (PNG, JPEG, GIF, WebP, PDF, ZIP, MP4,
   SVG, HTML, plain text), or is `None` when it can't tell.
 - `allowed_types=` must match both the declared type and, when known, the detected one. A file declared as an
-  image whose bytes aren't a known image format is refused.
+  image (other than SVG) whose bytes aren't a known image format (PNG, JPEG, GIF, WebP) is refused with `415`, even
+  when its real type is allowed too: a text file sent as `image/png` is refused although `text/plain` is allowed.
 - Content that would run script if served from your site (HTML, SVG, XML) is refused unless you allow that type
   by its exact name (`"image/svg+xml"`), not through `"image/*"`.
-- `file.filename` is reduced to a bare name (no directories, either slash, and no leading dots or control
+- `file.filename` is the name the browser sent, read as UTF-8 (`résumé 😀.txt`; an RFC 5987 `filename*=UTF-8''...`
+  wins over `filename=`). It is reduced to a bare name (no directories, either slash, and no leading dots or control
   characters). `file.safe_name()` gives a random name with an extension that fits the detected content.
 
 ## Local Disk Storage (`Storage.LocalDisk`)
