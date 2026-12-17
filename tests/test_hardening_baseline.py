@@ -199,7 +199,7 @@ class HardeningBaselineTest(unittest.TestCase):
             "ui/pages/out.lynpy": "def Out():\n    Page.redirect('https://partner.example/', allow_external=True)\n    return <p>x</p>\n",
         })
         self.assertEqual(call(app, "GET", "/go/home").headers.get("location"), "home")
-        res = call(app, "GET", "/go/%2F%2Fevil.example")
+        res = call(app, "GET", "/go/javascript:alert(1)")
         self.assertEqual(res.status, 500)
         self.assertNotIn("location", res.headers)
         self.assertEqual(call(app, "GET", "/out").headers.get("location"), "https://partner.example/")

@@ -19,11 +19,12 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from lyn import App, Auth, Cache, Db, DevServer, Live, Queue, Service
+from lyn import App, Auth, Cache, Db, DevServer, Live, Mail, Queue, Service
 from lyn import admin_panel as admin_mod
 from lyn.admin_panel import AdminPanel
 from lyn.cache import FileStore, MemoryStore, RedisStore
-from lyn.errors import RpcError, ValidationError
+from lyn.compiler.file_compiler import FileCompiler
+from lyn.errors import CompileError, RpcError, ValidationError
 from lyn.http import dev_server as dev_mod
 from lyn.http.request import Request
 from lyn.http.response import Response
@@ -109,13 +110,13 @@ class HardeningRound2Test(unittest.TestCase):
     def raw(self, srv: DevServer, data: bytes) -> bytes:
         """Everything the dev server answers to `data` on one connection."""
         with socket.create_connection(("127.0.0.1", srv.port), timeout=5) as sock:
-            sock.sendall(data)
-            sock.shutdown(socket.SHUT_WR)
             out = b""
             try:
+                sock.sendall(data)
+                sock.shutdown(socket.SHUT_WR)
                 while chunk := sock.recv(65536):
                     out += chunk
-            except ConnectionError:
+            except OSError:  # closed by the server, perhaps before the request was sent
                 pass
             return out
 
@@ -908,6 +909,176 @@ class HardeningRound2Test(unittest.TestCase):
             raise KeyError
         other.join()
         self.assertEqual([r["x"] for r in Db.table("t").get()], ["other"])
+
+    # --- Guards: each one on every kind of target
+
+    GUARDS = {
+        "@auth": (401, 401), "@auth('boss')": (401, 403), "@permission('a.b')": (401, 403), "@rate_limit(max=1, per=60)": (200, 200),
+        "@boss_only": (401, 403), "@once": (200, 200), "@deny": (403, 403),
+    }
+    GUARD_DEFS = (
+        "from lyn import RpcError\nboss_only = auth('boss')\nonce = rate_limit(1, 60)\n\n"
+        "def deny(f):\n    def w(*a, **k):\n        raise RpcError('no', 403)\n    return w\n\n"
+    )
+
+    def _guarded(self, target: str, guard: str) -> tuple[dict[str, str], tuple[str, str, object]]:
+        head, secret, idx = self.GUARD_DEFS + guard + "\n", "<b>SECRET</b>", "ui/pages/index.lynpy"
+        go = head + "def go():\n    return 'SECRET'\n\n"
+        page = "def Index():\n    return %s\n"
+        return {
+            "page": ({idx: head + page % secret}, ("GET", "/", None)),
+            "layout": ({idx: page % secret, "ui/pages/layout.lynpy": head + "def Layout(children=None):\n    return <div>{children}</div>\n"}, ("GET", "/", None)),
+            "not found": ({idx: page % "<p/>", "ui/pages/nf.lynpy": head + "def NotFound():\n    return " + secret + "\n"}, ("GET", "/zzz", None)),
+            "component": ({idx: page % "<div><Panel /></div>", "ui/Panel.lynpy": head + "def Panel():\n    return " + secret + "\n"}, ("GET", "/", None)),
+            "endpoint": ({idx: page % "<p/>", "ui/a.lynpy": self.GUARD_DEFS + "@route('/x')\n" + guard + "\ndef x():\n    return 'SECRET'\n"}, ("GET", "/x", None)),
+            "rpc": ({idx: go + BUTTON % "go()"}, ("POST", "/_lyn/rpc", {"fn": "go", "args": []})),
+            "batch": ({idx: go + BUTTON % "go()"}, ("POST", "/_lyn/rpc", {"batch": [{"fn": "go", "args": []}]})),
+            "admin": ({idx: page % "<p/>", "ui/a.lynpy": go.replace(guard, "@admin(title='T')\n" + guard)}, ("POST", "/_lyn/admin/api/invoke", {"id": ""})),
+        }[target]
+
+    def test_h45_every_guard_holds_on_every_target(self) -> None:
+        for target in ("page", "layout", "not found", "component", "endpoint", "rpc", "batch", "admin"):
+            for guard, statuses in self.GUARDS.items():
+                for user, refused in zip((None, {"id": 5, "role": "member"}), statuses):
+                    if guard == "@auth" and user is not None:
+                        continue
+                    with self.subTest(target=target, guard=guard, user=bool(user)):
+                        files, (method, path, body) = self._guarded(target, guard)
+                        limited = refused == 200
+                        if limited and target == "component":
+                            with self.assertRaises(CompileError):
+                                self.app(files)
+                            continue
+                        app = self.app(files)
+                        app.use(lambda req, nxt, user=user: (setattr(req, "user", user), nxt(req))[1])
+                        if target == "admin":
+                            app.admin(guard=lambda _r: True)
+                            body = {"id": app._admin.discover(filter_by_current_user=False, user=None)["items"][0]["id"]}
+                        send = lambda: call(app, method, path, {**ADMIN_HDRS, "x-lyn-rpc": "1"}, json.dumps(body) if body else "")
+                        if limited:
+                            self.assertIn("SECRET", send().body_string)
+                        res = send()
+                        self.assertNotIn("SECRET", res.body_string)
+                        if target in ("endpoint", "rpc"):
+                            self.assertEqual(res.status, 429 if limited else refused)
+
+    def test_h45_guards_that_could_not_work_are_errors(self) -> None:
+        fn = "\ndef x():\n    return 1\n"
+        for src in (
+            "A = 'admin'\n\n@route('/x')\n@auth(A)" + fn,
+            "@route('/x')\n@auth(role='admin')" + fn,
+            "@route('/x')\n@auth('staff', 'admin')" + fn,
+            "@route('/x')\n@auth('')" + fn,
+            "@route('/x')\n@auth('admin')\n@auth('staff')" + fn,
+            "auth('admin')\n@route('/x')\n@auth('staff')" + fn,
+            "@route('/x')\n@rate_limit" + fn,
+            "N = 5\n\n@route('/x')\n@rate_limit(N, 60)" + fn,
+            "@route('/x')\n@rate_limit(limit=5)" + fn,
+            "auth('admin')\nX = 1\n\n@route('/x')" + fn,
+            "@route('/x')" + fn + "\npermission('a.b')\n",
+            "M = ['POST']\n\n@route('/x', methods=M)" + fn,
+            "def save():\n    pass\n\ndef C():\n    n = state(0)\n    @auth('admin')\n    def go():\n        save()\n    return <p onClick={go}>{n}</p>\n",
+            "@auth('admin')" + fn + "\ndef C():\n    return <p title={x()}></p>\n",
+            "@permission('a.b')" + fn + "\n@route('/y')\ndef y():\n    return x()\n",
+            "@rate_limit(5, 60)\ndef C():\n    return <p/>\n",
+        ):
+            with self.subTest(src=src), self.assertRaises(CompileError):
+                self.app({"ui/pages/index.lynpy": INDEX, "ui/a.lynpy": src})
+        files = {"ui/pages/index.lynpy": INDEX, "ui/a.lynpy": "permission('a.b')\nroute('/x')" + fn}
+        self.assertEqual(call(self.app(files), "GET", "/x").status, 401)
+
+    def test_h45_a_misplaced_guard_is_refused_on_reload_too(self) -> None:
+        app = self.app({"ui/pages/index.lynpy": INDEX, "ui/a.lynpy": "def C():\n    return <p/>\n"})
+        path = os.path.join(app.project.config.root, "ui", "a.lynpy")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("@rate_limit(5, 60)\ndef C():\n    return <p/>\n")
+        for _ in range(2):  # the second time it must not pass for an unchanged project
+            with self.assertRaises(CompileError):
+                app.project.refresh()
+        self.assertEqual(len(app.project.check()), 1)
+
+    def test_h45_a_guarded_layout_leaves_the_sign_in_page_open(self) -> None:
+        app = self.app({
+            "ui/pages/layout.lynpy": "@auth\ndef Layout(children=None):\n    return <div>{children}</div>\n",
+            "ui/pages/index.lynpy": "def Index():\n    return <p>hi</p>\n",
+            "ui/pages/login.lynpy": "def Login():\n    return <p>sign in</p>\n",
+        })
+        res = call(app, "GET", "/")
+        self.assertEqual((res.status, res.headers["location"]), (302, Auth.login_redirect()))
+        self.assertIn("sign in", call(app, "GET", Auth.login_redirect()).body_string)
+
+    def test_h45_console_runs_the_guards_of_registered_handlers_and_the_rpc_guard(self) -> None:
+        from lyn import Admin
+        from lyn.runtime.helpers import auth, rate_limit
+
+        self.addCleanup(Admin.reset)
+        Admin.register("wipe", auth("boss")(lambda: "SECRET"))
+        Admin.register("once", rate_limit(1, 60)(lambda: 1))
+        app = self.app()
+        app.admin(guard=lambda _r: True)
+        app.use(lambda req, nxt: (setattr(req, "user", {"id": 5, "role": "member"}), nxt(req))[1])
+
+        def invoke(name: str) -> int:
+            return call(app, "POST", "/_lyn/admin/api/invoke", ADMIN_HDRS, json.dumps({"id": "registered:" + name})).status
+
+        self.assertEqual([invoke("wipe"), invoke("once"), invoke("once")], [403, 200, 429])
+        app.project.server_registry.rate_limiter = RateLimiter()
+        asked: list[str] = []
+        app.project.server_registry.guard = lambda name, *_a: asked.append(name)
+        self.assertEqual((invoke("once"), asked), (403, ["once"]))
+
+    def test_h53_a_login_at_startup_signs_nobody_in(self) -> None:
+        app = self.app({"ui/pages/index.lynpy": INDEX, "ui/a.lynpy": "@route('/who')\ndef who():\n    return Auth.user()\n"})
+        Auth.login({"id": 1, "role": "admin"})
+        self.assertEqual(call(app, "GET", "/who").body_string, "null")
+
+    def test_h53_permissions_granted_in_a_request_stay_in_it(self) -> None:
+        app = self.app({"ui/pages/index.lynpy": INDEX, "ui/a.lynpy": "@route('/x')\n@permission('a.b')\ndef x():\n    return 1\n"})
+        app.use(lambda req, nxt: (Permissions.grant(["a.b"]) if req.header("x-staff") else None, nxt(req))[1])
+        self.assertEqual(call(app, "GET", "/x", {"x-staff": "1"}).status, 200)
+        self.assertEqual(call(app, "GET", "/x").status, 401)
+
+    def test_h48_guarded_code_is_not_sent_to_the_browser(self) -> None:
+        idx = "def Index():\n    n = state(0)\n    return <div onClick={lambda: (n := n + 1)}>{n}{n > 0 and %s}</div>\n"
+        for guard in ("@deny", "@auth('boss')", "@permission('a.b')"):
+            for body, use in (
+                ("def price(n):\n    return 'SECRET' + str(n)\n\n", "price(n)"),
+                ("def Panel(n=0):\n    return <b>SECRET {n}</b>\n\n", "<Panel n={n} />"),
+            ):
+                with self.subTest(guard=guard, use=use):
+                    cf = FileCompiler.compile_source(self.GUARD_DEFS + guard + "\n" + body + idx % use)
+                    self.assertNotIn("SECRET", cf.js_code)
+
+    def test_h45_middleware_sees_the_path_that_is_matched(self) -> None:
+        app = self.app({
+            "ui/pages/index.lynpy": INDEX, "ui/pages/admin.lynpy": "def Admin():\n    return <p>SECRET</p>\n",
+            "ui/a.lynpy": "@route('/files/:name')\ndef f(name):\n    return name\n",
+        })
+        seen: list[str] = []
+        app.use(lambda req, nxt: (seen.append(req.path), nxt(req))[1])
+
+        def wsgi(path: str) -> bytes:
+            env = {"REQUEST_METHOD": "GET", "PATH_INFO": path, "wsgi.input": io.BytesIO()}
+            return b"".join(app(env, lambda _s, _h: None))
+
+        # As gunicorn passes /admin%3Fx, /files/%2570rivate and /files/%C3%A9
+        self.assertNotIn(b"SECRET", wsgi("/admin?x"))
+        self.assertNotIn(b"SECRET", wsgi("//admin"))
+        self.assertIn(b"SECRET", wsgi("/admin/"))
+        self.assertEqual(seen[-1], "/admin")
+        self.assertEqual(wsgi("/files/%70rivate"), b'"%70rivate"')
+        self.assertEqual(json.loads(wsgi("/files/\u00c3\u00a9")), "\u00e9")
+        self.assertEqual(call(app, "GET", "/files/%70rivate").body_string, '"private"')
+        self.assertEqual(seen[-1], "/files/private")
+
+    def test_h38_a_recipient_is_one_address(self) -> None:
+        box = Mail.fake()
+        for bad in ("a@x.io, b@y.io", ["a@x.io, b@y.io"], "a@x.io;b@y.io", "Ann <a@x.io>, b@y.io", "g: a@x.io, b@y.io;", "a@x.io> SIZE=1"):
+            with self.subTest(to=bad), self.assertRaises(ValueError):
+                Mail.deliver(to=bad, subject="s", text="t")
+        for good in ("a@x.io", "root@localhost", "Ann Lee <a@x.io>", Mail.address("Doe, Ann", "a@x.io"), ["a@x.io", "b@y.io"]):
+            Mail.deliver(to=good, subject="s", text="t")
+        self.assertEqual(len(box.sent), 5)
 
 
 if __name__ == "__main__":
