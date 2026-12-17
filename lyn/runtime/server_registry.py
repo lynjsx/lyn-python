@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from .._net import rate_limit_address
@@ -41,6 +42,17 @@ def user_can(user: Any, ability: str) -> bool:
         role = str(user.get("role") or "")
         return key in abilities or role == key or role == "admin"
     return False
+
+
+def declared_guards(fn: Any, name: str) -> Any:
+    """The guards on a function given to the framework as an object (`Admin.register`), not found in a .lynpy file."""
+    limit = getattr(fn, "_lyn_rate_limit", None)
+    return SimpleNamespace(
+        name=name,
+        auth=SimpleNamespace(ability=fn._lyn_auth) if hasattr(fn, "_lyn_auth") else None,
+        rate_limit=SimpleNamespace(**limit) if limit else None,
+        permissions=[],
+    )
 
 
 def check_auth(fn_def: Any, user: Any) -> None:

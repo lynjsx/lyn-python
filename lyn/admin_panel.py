@@ -44,7 +44,7 @@ from .http.request import Request
 from .http.response import Response
 from .http.uploaded_file import UploadedFile
 from .permissions import Permissions
-from .runtime.server_registry import check_auth, check_permissions, finite_float, user_can
+from .runtime.server_registry import check_auth, check_permissions, declared_guards, finite_float, user_can
 
 _ADMIN_ROLES = frozenset({"admin", "super", "superadmin", "super_admin", "owner"})
 log = logging.getLogger("lyn")
@@ -1134,14 +1134,15 @@ class AdminPanel:
         t0 = time.perf_counter()
         tok = Auth.push_request_user(user)
         try:
-            if fn_def is not None:
-                check_auth(fn_def, user)
-                check_permissions(fn_def, user, fn=fn_obj)
-                rl = getattr(fn_def, "rate_limit", None)
-                if rl is not None:
-                    self.project.server_registry.rate_limiter.hit(f"admin:{fn_def.name}", rl, request)
-            else:
-                check_permissions(None, user, fn=fn_obj)
+            # The app's guard on every server function (Config.rpc_guard) holds for calls from here too.
+            rpc_guard = self.project.server_registry.guard
+            if meta["kind"] != "endpoint" and rpc_guard is not None and not rpc_guard(meta["fn"], args, request, user):
+                raise AuthError("Forbidden", 403)
+            guards = fn_def if fn_def is not None else declared_guards(fn_obj, item_id)
+            check_auth(guards, user)
+            check_permissions(guards, user, fn=fn_obj)
+            if guards.rate_limit is not None:
+                self.project.server_registry.rate_limiter.hit(f"admin:{guards.name}", guards.rate_limit, request)
 
             bound_kwargs = self._bind_invoke_args(fn_obj, fn_def, args, request)
             result = fn_obj(**bound_kwargs)

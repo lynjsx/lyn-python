@@ -93,7 +93,7 @@ All HTML5 DnD events (`onDragStart`, `onDragOver`, `onDragEnter`, `onDragLeave`,
 
 ## Granular Permission Rendering (`permission="..."`, `@permission`, `isAllowed`)
 
-Guard JSX elements, child components, or whole `.lynpy` components with **Permission Objects** managed by the built-in RBAC engine (`permission`, `is_allowed`, and `isAllowed` are automatically available in every `.lynpy` file). Unauthorized elements are omitted during both Python SSR and reactive browser updates, and the `permission` attribute is stripped so it never leaks into DOM HTML:
+Guard JSX elements, child components, or whole `.lynpy` components with **Permission Objects** managed by the built-in RBAC engine (`permission`, `is_allowed`, and `isAllowed` are automatically available in every `.lynpy` file). Unauthorized elements are omitted during both Python SSR and reactive browser updates, and the `permission` attribute is stripped so it never leaks into DOM HTML. (Markup that the browser re-renders is in the page's JavaScript, where anyone can read it: keep secrets in data that the server sends, not in the markup. A component with `@permission` or `@auth` stays on the server, so use one in a block the browser doesn't re-render.)
 
 ```python
 # 1. Component-level permission decorator (with optional fallback markup)

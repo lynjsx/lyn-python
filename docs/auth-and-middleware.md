@@ -80,6 +80,27 @@ has an ability when `user.can(ability)` is true, or, for a dict user, when it is
 visitor shares the proxy's address). An IPv6 client counts by its /64 network. With several processes, set a
 shared `Cache` store (Redis or a folder), or each process counts on its own.
 
+### What a guard covers
+
+`@auth`, `@permission` and `@rate_limit` check calls from outside: a page, an endpoint, an RPC call (each one in a
+batch), a call from the admin console.
+
+- On a **`Layout`** they hold for every page inside it, except the sign-in page (`Auth.login_redirect()`).
+- On a **component** inside a page, `@auth` and `@permission` leave it out for visitors they refuse. `@rate_limit` works
+  on pages and layouts only.
+- **Your own code isn't checked.** A page that calls `list_orders()` while it renders gets the orders, also when
+  `list_orders` has `@auth` for its RPC calls. Put `@auth` on the page too.
+- A function or component with a guard, or any other decorator, is never compiled into browser JavaScript (only
+  `functools.cache` and `lru_cache` are ignored there).
+
+Write arguments out: `@auth("admin")`, `@rate_limit(max=30, per=60)`. A guard that can't work is a compile error: a constant
+instead of a string, an unknown option, a second `@auth`, a guard on a function that nothing outside can call or inside
+another function, a bare `auth("admin")` with no `def` below it. To reuse a guard, name it: `boss_only = auth("boss")`, then
+`@boss_only`. `Permissions.grant([...])` while a request is handled holds for that request; at startup it holds for everybody.
+
+Middleware sees `req.path` as routes are matched with it: decoded, and without a trailing slash (`/admin/` is
+`/admin`). Still, a guard on the page or its layout is safer than comparing paths.
+
 ### Cross-site requests
 
 - RPC calls need the `X-Lyn-Rpc: 1` header (or a token checked by `Config.csrf_verifier`). Other sites can't

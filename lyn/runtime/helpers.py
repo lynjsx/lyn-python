@@ -11,7 +11,7 @@ from ..auth import Auth
 from ..cache import Cache
 from ..db import Db
 from ..env import Env
-from ..errors import ValidationError
+from ..errors import LynError, ValidationError
 from ..events import Events
 from ..mail import Mail
 from ..permissions import Permission, Permissions, is_allowed, isAllowed, permission
@@ -72,6 +72,8 @@ def auth(ability: str | Callable[..., Any] | None = None) -> Any:
         return ability
 
     def decorator(fn: Any) -> Any:
+        if hasattr(fn, "_lyn_auth"):
+            raise LynError(f"{fn.__name__}() has two auth() guards, and only one would count")
         fn._lyn_auth = ability
         return fn
 

@@ -337,7 +337,7 @@ app.admin(
 Security guarantees enforced on every request:
 - Every `/_lyn/admin/api/*` call requires `X-Lyn-Admin: 1`, same-origin `Origin`/`Host`, and non-`cross-site` `Sec-Fetch-Site`.
 - Per-item `@admin(ability="...")` (or `@auth("...")`) hides unauthorized items from `/_lyn/admin/api/schema` and refuses direct `/_lyn/admin/api/invoke` calls with HTTP `403`.
-- Target functions' own `@auth`, `@permission`, and `@rate_limit` decorators are always enforced on invocation.
+- Target functions' own `@auth`, `@permission`, and `@rate_limit` decorators are always enforced on invocation, on `Admin.register(...)` handlers too, and so is the app's `Config.rpc_guard` (except for `@route` endpoints).
 - Responses always include `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-origin`, and `Referrer-Policy: no-referrer`.
 
 ---

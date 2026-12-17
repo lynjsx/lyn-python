@@ -6,7 +6,7 @@ import ipaddress
 import json
 import re
 from typing import Any, Iterable
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 from .._net import parse_ip
 from ..errors import RpcError
@@ -127,6 +127,8 @@ class Request:
             p, qs = path.split("?", 1)
         else:
             p, qs = path, ""
+        # Decoded once, here, as WSGI and ASGI servers do: middleware must see the path that routes are matched with.
+        p = unquote(p)
         raw_body = body.encode("utf-8") if isinstance(body, str) else bytes(body)
         return cls(
             method=method, path=p, query_string=qs, headers=headers, body=raw_body, remote_ip=remote_ip, scheme=scheme
@@ -167,13 +169,21 @@ class Request:
 
         return cls(
             method=str(environ.get("REQUEST_METHOD", "GET")),
-            path=str(environ.get("PATH_INFO", "/")),
+            path=cls._wsgi_path(str(environ.get("PATH_INFO", "/"))),
             query_string=str(environ.get("QUERY_STRING", "")),
             headers=headers,
             body=raw_body or b"",
             remote_ip=str(environ.get("REMOTE_ADDR", "127.0.0.1")),
             scheme=str(environ.get("wsgi.url_scheme", "http")),
         )
+
+    @staticmethod
+    def _wsgi_path(path: str) -> str:
+        """PATH_INFO holds the decoded path's bytes as Latin-1 characters (PEP 3333)."""
+        try:
+            return path.encode("latin-1").decode("utf-8", "replace")
+        except UnicodeEncodeError:
+            return path
 
     @classmethod
     def from_asgi(cls, scope: dict[str, Any], body: bytes) -> Request:

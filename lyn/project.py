@@ -14,9 +14,8 @@ import threading
 import types
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import unquote
 
-from .compiler.analyzer import ComponentDef, FunctionDef
+from .compiler.analyzer import AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
 from .compiler.file_compiler import CompiledFile, FileCompiler
 from .config import Config
 from .errors import CompileError, LynError
@@ -214,6 +213,12 @@ class Project:
                     new_compiled.pop(removed, None)
                     new_modules.pop(removed, None)
 
+            for f, cf in new_compiled.items():
+                for guarded in [*cf.components, *cf.functions]:
+                    self._adopt_guards(getattr(new_modules[f], guarded.name, None), guarded)
+                for exc in self._misplaced_guards(cf):
+                    raise exc
+
             self.compiled_files = new_compiled
             self._modules = new_modules
             self._mtimes = stamps
@@ -224,7 +229,7 @@ class Project:
         errors: list[CompileError] = []
         for f in self._discover_files():
             try:
-                FileCompiler.compile_file(f)
+                errors.extend(self._misplaced_guards(FileCompiler.compile_file(f)))
             except CompileError as exc:
                 errors.append(exc)
         return errors
@@ -329,7 +334,7 @@ class Project:
         for r in self.page_routes:
             m = r.regex.match(clean)
             if m:
-                params = {name: unquote(m.group(i + 1)) for i, name in enumerate(r.param_names)}
+                params = {name: m.group(i + 1) for i, name in enumerate(r.param_names)}
                 return r, params
         return None
 
@@ -341,7 +346,7 @@ class Project:
                 continue
             m = r.regex.match(clean)
             if m:
-                params = {name: unquote(m.group(i + 1)) for i, name in enumerate(r.param_names)}
+                params = {name: m.group(i + 1) for i, name in enumerate(r.param_names)}
                 return r, params
         return None
 
@@ -477,6 +482,52 @@ class Project:
         self.page_routes.sort(key=lambda r: (len(r.param_names), -len(r.pattern)))
         self.endpoint_routes.sort(key=lambda r: (len(r.param_names), -len(r.pattern)))
 
+    @staticmethod
+    def _adopt_guards(fn: Any, fn_def: Any) -> None:
+        """Guards the compiler can't see in the source: `admin_only = auth("admin")`, then `@admin_only`."""
+        if fn_def.auth is None and hasattr(fn, "_lyn_auth"):
+            fn_def.auth = AuthAnnotation(ability=fn._lyn_auth)
+        elif fn_def.auth is not None and callable(fn):
+            # For ComponentContext, where a page embeds the component, and for Admin.register()
+            fn._lyn_auth = fn_def.auth.ability
+        limit = getattr(fn, "_lyn_rate_limit", None)
+        if fn_def.rate_limit is None and limit:
+            fn_def.rate_limit = RateLimitAnnotation(max=limit["max"], per=limit["per"])
+        elif fn_def.rate_limit is not None and callable(fn):
+            fn._lyn_rate_limit = {"max": fn_def.rate_limit.max, "per": fn_def.rate_limit.per}
+
+    def _misplaced_guards(self, cf: CompiledFile) -> list[CompileError]:
+        """Guards that nothing would ever run: their targets are public, whatever the source says."""
+        errors = []
+        for comp in cf.components:
+            if comp.rate_limit is not None and not self._answers_requests(cf.file, comp):
+                errors.append((comp, f"@rate_limit does nothing on <{comp.name}>, which isn't a page or a Layout: put it on the page"))
+        for fn in cf.functions:
+            guarded = fn.auth or fn.rate_limit or any(p.enforce for p in fn.permissions)
+            requested = fn.route or fn.admin or fn.service or fn.called_from_handlers
+            if guarded and not requested:
+                errors.append((
+                    fn,
+                    f"the guard on {fn.name}() never runs: it checks calls from outside, and only the app's own code can "
+                    "call this function. Put it on the page, component or server function that does",
+                ))
+        return [CompileError(msg, file=cf.file, line=node.line, col=node.col) for node, msg in errors]
+
+    def _answers_requests(self, file_path: str, comp: ComponentDef) -> bool:
+        pages_dir = self.config.pages_path
+        if comp.route is not None:
+            return True
+        in_pages = bool(pages_dir and file_path.startswith(pages_dir + os.sep))
+        return in_pages and (comp.name in ("Layout", "NotFound") or self._derive_page_pattern(file_path, str(pages_dir), comp) is not None)
+
+    def layout_guards(self, route: PageRoute) -> list[tuple[types.ModuleType, ComponentDef]]:
+        """The layouts around a page, outermost first, with their definitions: a guard on one holds for its pages."""
+        out = []
+        for mod, name in route.layouts:
+            file = next(f for f, m in self._modules.items() if m is mod)
+            out.append((mod, next(c for c in self.compiled_files[file].components if c.name == name)))
+        return out
+
     def _collect_layouts_for(
         self, file_path: str, pages_dir: str, layouts_by_dir: dict[str, tuple[types.ModuleType, str]]
     ) -> list[tuple[types.ModuleType, str]]:
@@ -536,7 +587,7 @@ class Project:
         return re.compile("^" + "/".join(parts) + r"\Z"), pnames
 
     def _normalize_path(self, path: str) -> str:
-        p = str(path).split("?", 1)[0]
+        p = str(path)
         if not p.startswith("/"):
             p = "/" + p
         if len(p) > 1 and p.endswith("/"):

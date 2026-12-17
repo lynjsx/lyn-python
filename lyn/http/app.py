@@ -21,7 +21,6 @@ from ..auth import Auth
 from ..config import Config
 from ..env import Env
 from ..errors import AuthError, CompileError, LynError, RateLimitError, RpcError, ValidationError
-from ..permissions import Permissions
 from ..project import EndpointRoute, PageRoute, Project
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
@@ -306,6 +305,8 @@ class App:
         t0 = time.perf_counter()
         cfg = self.project.config
         req.trusted_proxies = list(cfg.trusted_proxies)
+        # `/admin/` reaches the page /admin: middleware that compares paths must see that one
+        req.path = req.path.rstrip("/") or "/"
         auth_scope = Auth.begin_request()
         try:
             res = self._run_chain(req)
@@ -489,8 +490,18 @@ class App:
                 if page_hit is not None:
                     return self._handle_page(page_hit[0], page_hit[1], req)
                 if self.project.not_found_route is not None:
-                    res = self.project.render_page_route(self.project.not_found_route, request_path=path)
-                    return Response.html(res["html"], status=404)
+                    not_found = self.project.not_found_route
+                    user = self._resolve_user(req)
+                    tok = Auth.push_request_user(user)
+                    try:
+                        self._check_layouts(not_found, user, req)
+                        self._check_component(not_found.mod, not_found.comp_def, user, req, "page")
+                        res = self.project.render_page_route(not_found, request_path=path)
+                        return Response.html(res["html"], status=404)
+                    except AuthError:
+                        pass  # it or its layout isn't for this visitor: the plain page below
+                    finally:
+                        Auth.pop_request_user(tok)
 
             return Response.html("<h1>404 Not Found</h1>", status=404)
         except Exception as exc:
@@ -702,38 +713,33 @@ class App:
         finally:
             Auth.pop_request_user(tok)
 
+    def _check_component(self, mod: Any, comp_def: Any, user: Any, req: Request, kind: str) -> None:
+        check_auth(comp_def, user)
+        if comp_def.rate_limit is not None:
+            self.project.server_registry.rate_limiter.hit(f"{kind}:{comp_def.name}", comp_def.rate_limit, req)
+        check_permissions(comp_def, user, fn=getattr(mod, comp_def.name, None))
+
+    def _check_layouts(self, route: PageRoute, user: Any, req: Request) -> None:
+        for mod, layout in self.project.layout_guards(route):
+            self._check_component(mod, layout, user, req, f"layout:{mod.__name__}")
+
     def _handle_page(self, route: PageRoute, path_params: dict[str, str], req: Request) -> Response:
         user = self._resolve_user(req)
         tok = Auth.push_request_user(user)
         try:
-            fn = getattr(route.mod, route.comp_def.name, None)
-            perms = list(getattr(fn, "_lyn_permissions", []) or []) if fn is not None else []
-            if not perms:
-                perms = list(getattr(route.comp_def, "permissions", []) or [])
             expects_json = "application/json" in req.header("accept").lower() or req.is_json
-            # `@auth` / `@auth("ability")` and `@rate_limit` on a page, as on RPC functions and endpoints.
+            # `@auth` / `@auth("ability")`, `@permission` and `@rate_limit` on a page, as on RPC functions and endpoints.
+            # Those on a Layout hold for every page in it, but not for the sign-in page they send people to.
             try:
-                check_auth(route.comp_def, user)
+                if req.path != Auth.login_redirect():
+                    self._check_layouts(route, user, req)
+                self._check_component(route.mod, route.comp_def, user, req, "page")
             except AuthError as exc:
                 if exc.status == 401 and not expects_json:
                     return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
                 if not expects_json:
                     return Response.text("Forbidden", status=exc.status)
                 return Response.json({"error": str(exc)}, status=exc.status)
-            rl = getattr(route.comp_def, "rate_limit", None)
-            if rl is not None:
-                self.project.server_registry.rate_limiter.hit(f"page:{route.comp_def.name}", rl, req)
-            for perm in perms:
-                if not getattr(perm, "enforce", True):
-                    continue
-                if not Permissions.allowed(perm.key, user):
-                    if user is None:
-                        if not expects_json:
-                            return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
-                        return Response.json({"error": "Unauthenticated"}, status=401)
-                    if not expects_json:
-                        return Response.text("Forbidden", status=403)
-                    return Response.json({"error": f"Missing permission '{perm.key}'"}, status=403)
 
             # Only a token this app made (32 hex chars) is reused; anything else a client sends is replaced.
             cookie_csrf = req.cookies.get("_lyn_csrf", "")

@@ -55,7 +55,9 @@ class JsEmitter:
         # Emit client component templates for any same-file stateless components rendered inside dynamic blocks
         for cname in sorted(self._referenced_components):
             cdef = comp_by_name.get(cname)
-            if cdef is not None and not cdef.is_interactive:
+            # One with a guard or another decorator stays on the server: the browser would skip it, and show the markup.
+            guarded = cdef is not None and (cdef.auth or cdef.rate_limit or cdef.permissions or cdef.ast_node.decorator_list)
+            if cdef is not None and not cdef.is_interactive and not guarded:
                 parts.append(self._emit_client_component_template(cdef, browser_fns, component_names))
 
         parts.extend(island_chunks)
