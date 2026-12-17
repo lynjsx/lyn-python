@@ -420,10 +420,18 @@
     return r[NEXT] !== undefined && r[NEXT] > next ? r[NEXT] : next;
   }
 
+  function wellFormed(s) {
+    if (typeof s.toWellFormed === 'function') return s.toWellFormed();
+    return s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+  }
+
   /** v as JSON, objects' keys in their PHP order (see ORDER). replacer as JSON.stringify's, applied first. */
   function toJson(v, space, replacer) {
     return JSON.stringify(v, function (k, x) {
       if (replacer) x = replacer.call(this, k, x);
+      // A lone UTF-16 surrogate (half of an emoji, cut by JS's code-unit indexing) is no character: the server gets
+      // U+FFFD in its place, as a UTF-8 decoder would give it, not text it can't encode
+      if (typeof x === 'string') return wellFormed(x);
       if (x === null || typeof x !== 'object' || Array.isArray(x)) return x;
       const r = raw(x);
       // JSON.stringify lists a proxy's keys from its ownKeys trap
@@ -585,21 +593,21 @@
     return phpKey(String(k));
   }
 
+  /**
+   * A number as Python's str() writes it, which is what the server put in the page: the shortest digits that read
+   * back as the same float (0.1 + 0.2 is 0.30000000000000004), an exponent below 1e-4 (1e-05, 1.5e-07), nan, inf and
+   * -0.0. A whole number is written as an int: JSON gives the browser the same number for Python's 2 and 2.0. Past
+   * 2^53 it is written with every digit of the number the float holds (2**60 is 1152921504606846976, where
+   * String() would round it to 1152921504606847000).
+   */
   function formatFloat(v) {
-    if (Number.isNaN(v)) return 'NAN';
-    if (v === Infinity) return 'INF';
-    if (v === -Infinity) return '-INF';
-    // A whole number is written as an int: JSON gives the browser the same number for PHP's 2 and 2.0. One no int
-    // can be (-0, or past PHP_INT_MAX) is a float, written as PHP writes one.
-    if (Number.isInteger(v) && Math.abs(v) < 9223372036854775808 && !Object.is(v, -0)) return String(v);
-    if (Object.is(v, -0)) return '-0';
-    // Other numbers as PHP writes a float (its precision setting, 14): 14 significant digits, so 0.1 + 0.2 is
-    // "0.3", in exponent form below 0.0001 and from 1e14 on ("1.5E-7")
-    const [mant, e] = v.toExponential(13).split('e');
-    const exp = Number(e);
-    if (exp >= -4 && exp < 14) return String(Number(mant + 'e' + exp));
-    const digits = mant.replace(/\.?0+$/, '');
-    return (digits.includes('.') ? digits : digits + '.0') + 'E' + (exp < 0 ? '-' : '+') + Math.abs(exp);
+    if (Number.isNaN(v)) return 'nan';
+    if (v === Infinity) return 'inf';
+    if (v === -Infinity) return '-inf';
+    if (Object.is(v, -0)) return '-0.0';
+    if (Number.isInteger(v)) return Number.isSafeInteger(v) ? String(v) : BigInt(v).toString();
+    if (Math.abs(v) >= 1e-4) return String(v);
+    return v.toExponential().replace(/e([+-])(\d+)$/, (_, sign, d) => 'e' + sign + d.padStart(2, '0'));
   }
 
   function utf8Length(s) {
@@ -1294,7 +1302,12 @@
       if (inHtml(root)) return;
       const compName = root.getAttribute('data-pe-comp');
       if (compName && registry.has(compName)) {
-        hydrateIsland(root, registry.get(compName), compName);
+        // One island that fails stays as the server rendered it; the others on the page still hydrate
+        try {
+          hydrateIsland(root, registry.get(compName), compName);
+        } catch (err) {
+          report(err, compName, 'hydrating');
+        }
       }
     });
   }

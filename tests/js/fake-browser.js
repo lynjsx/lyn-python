@@ -223,7 +223,9 @@ function installBrowser(pages, startUrl, origin) {
       const tags = doc.querySelectorAll('script[data-lyn-runtime]');
       if (tags.length === 0) require(runtimePath);
       for (const tag of tags) {
-        const part = /[?&]part=([a-z]+)/.exec(tag.getAttribute('src') || '');
+        // (PHP serves ?part=nav; lyn-python serves /_lyn/assets/nav.js)
+        const src = tag.getAttribute('src') || '';
+        const part = /[?&]part=([a-z]+)/.exec(src) || /\/([a-z]+)\.js(?:[?#]|$)/.exec(src);
         require(dir + '/' + (part ? part[1] : 'lyn') + '.js');
       }
       global.__lyn.parseHtml = (html) => new FakeDocument(html);

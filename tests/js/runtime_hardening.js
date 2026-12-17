@@ -94,6 +94,44 @@ const scenarios = {
     assert.strictEqual(location.pathname, '/about');
     assert.strictEqual(b.fullLoads.length, 0, 'pages without such a policy are swapped in as before');
   },
+
+  // An island that throws while it hydrates is reported, and the others on the page still hydrate (decision 2)
+  async islands() {
+    const b = installBrowser(pages, '/');
+    const reported = [];
+    global.addEventListener('lyn:error', (ev) => reported.push(ev.detail));
+    b.start(runtime);
+    await settle();
+    b.$('button').click();
+    await settle();
+    assert.strictEqual(b.$('button').textContent, '1', 'the island after the broken one works');
+    assert.deepStrictEqual(reported.map((d) => [d.component, d.where, d.error.message]), [['Bad', 'hydrating', 'boom']]);
+  },
+
+  // navigation 'spa' (DC-13): a link to another page swaps the page in place, keeping the layout and its islands
+  async spa() {
+    const b = installBrowser(pages, '/');
+    b.start(runtime);
+    await settle();
+    b.$('button').click();
+    await settle();
+    assert.strictEqual(b.$('button').textContent, '1', 'the layout island counts');
+    global.marker = 'kept';
+    b.$('a[href="/about"]').dispatchEvent({ type: 'click', button: 0 });
+    await settle(20);
+    assert.deepStrictEqual(b.fullLoads, [], 'no full page load');
+    assert.strictEqual(location.pathname, '/about');
+    assert.strictEqual(b.fetches.length, 1, 'one request');
+    assert.strictEqual(b.fetches[0].headers['X-Lyn-Navigate'], '1');
+    assert.ok(/About page/.test(b.$('main').textContent), 'the new page is shown: ' + b.$('main').textContent);
+    assert.strictEqual(document.title, 'About');
+    assert.strictEqual(b.$('button').textContent, '1', 'the layout island kept its state');
+    b.$('button').click();
+    await settle();
+    assert.strictEqual(b.$('button').textContent, '2', 'and still works');
+    assert.strictEqual(global.marker, 'kept');
+    assert.strictEqual(b.errors.length, 0, JSON.stringify(b.errors));
+  },
 };
 
 console.error = () => {};

@@ -213,14 +213,18 @@ class Feedback1SecurityTest(unittest.TestCase):
         const src = require('fs').readFileSync({json.dumps(os.path.join(RUNTIME_DIR, 'py.js'))}, 'utf8').replace(/^\\/\\*[\\s\\S]*?\\*\\/\\s*/, '');
         const py = eval(src.trim().replace(/;$/, ''))({{ php: {{}}, global }});
         const d = JSON.parse('{{"a": {{"b": 1}}}}');
-        py.setitem(py.getitem(d, '__proto__'), 'polluted', 1);
-        py.setitem(py.getitem(d, 'constructor'), 'polluted', 1);
+        // A key the dict doesn't hold is a KeyError (as in Python), never the object's prototype.
+        const missing = [];
+        for (const k of ['__proto__', 'constructor']) {{
+            try {{ py.setitem(py.getitem(d, k), 'polluted', 1); missing.push('no error'); }}
+            catch (e) {{ missing.push(e.name); }}
+        }}
         py.setitem(d, '__proto__', {{x: 1}});
-        const out = [({{}}).polluted, Object.polluted, ({{}}).x, py.getitem(py.getitem(d, 'a'), 'b'), py.getitem(d, '__proto__').x, py.getitem([1, 2], -1)];
+        const out = [({{}}).polluted, Object.polluted, ({{}}).x, py.getitem(py.getitem(d, 'a'), 'b'), py.getitem(d, '__proto__').x, py.getitem([1, 2], -1), missing];
         console.log(JSON.stringify(out));
         """
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout.strip()
-        self.assertEqual(json.loads(out), [None, None, None, 1, 1, 2])
+        self.assertEqual(json.loads(out), [None, None, None, 1, 1, 2, ["KeyError", "KeyError"]])
         with open(os.path.join(RUNTIME_DIR, "dist", "py.json"), encoding="utf-8") as fh:
             catalog = json.load(fh)
         self.assertIn("hasOwn", catalog["needs"]["getitem"])
