@@ -10,10 +10,13 @@ import os
 import queue
 import re
 import secrets
+import threading
 import time
+import weakref
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import urlsplit
 
+from .._net import parse_ip, rate_limit_address
 from ..auth import Auth
 from ..config import Config
 from ..env import Env
@@ -23,7 +26,7 @@ from ..project import EndpointRoute, PageRoute, Project
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
 from ..runtime.raw_html import RawHtml
-from ..runtime.server_registry import check_auth, check_permissions, public_error
+from ..runtime.server_registry import check_auth, check_permissions, finite_float, public_error
 from ..service import SIG_HEADER, Service
 from ..studio import RequestProfiler, Studio
 from .request import PayloadTooLarge, Request
@@ -50,7 +53,8 @@ MIME_TYPES: dict[str, str] = {
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 # Content types a cross-site HTML form (or a fetch with no CORS preflight) can send.
 SIMPLE_BODY_TYPES = frozenset({"", "application/x-www-form-urlencoded", "multipart/form-data", "text/plain"})
-_CSRF_COOKIE_RE = re.compile(r"^[0-9a-f]{32}$")
+_CSRF_COOKIE_RE = re.compile(r"[0-9a-f]{32}")
+_CURSOR_RE = re.compile(r"[0-9]{1,18}")
 
 
 def is_cross_site(req: Request) -> bool:
@@ -85,6 +89,58 @@ def _finite(raw: Any, default: float, lo: float, hi: float) -> float:
     return min(max(val, lo), hi)
 
 
+class _Slots:
+    """Counts open live() streams, in total and by client."""
+
+    def __init__(self) -> None:
+        # Reentrant: release() can run inside take(), when the garbage collector finds a dropped stream there.
+        self._lock = threading.RLock()
+        self._open: dict[str, int] = {}
+
+    def take(self, client: str, total: int, per_client: int | None) -> int:
+        """0 when the stream may open (call `release` when it ends), else the HTTP status to refuse it with."""
+        with self._lock:
+            if sum(self._open.values()) >= total:
+                return 503
+            if per_client is not None and self._open.get(client, 0) >= per_client:
+                return 429
+            self._open[client] = self._open.get(client, 0) + 1
+            return 0
+
+    def release(self, client: str) -> None:
+        with self._lock:
+            left = self._open.get(client, 0) - 1
+            if left > 0:
+                self._open[client] = left
+            else:
+                self._open.pop(client, None)
+
+
+class _Stream:
+    """An iterator that runs `on_end` once: when it is exhausted, closed, or dropped without having been read."""
+
+    def __init__(self, chunks: Iterator[bytes], on_end: Callable[..., Any], *args: Any) -> None:
+        self._chunks = chunks
+        self._end = weakref.finalize(self, on_end, *args)
+        self._end.atexit = False
+
+    def __iter__(self) -> _Stream:
+        return self
+
+    def __next__(self) -> bytes:
+        try:
+            return next(self._chunks)
+        except BaseException:
+            self._end()
+            raise
+
+    def close(self) -> None:
+        try:
+            self._chunks.close()  # type: ignore[attr-defined]
+        finally:
+            self._end()
+
+
 class App:
     """Native WSGI & ASGI Lyn application.
 
@@ -104,6 +160,7 @@ class App:
         self._profiler = RequestProfiler()
         self._studio = Studio(project, self._profiler)
         self._admin: Any = None
+        self._live_slots = _Slots()
         if project.config.hot_reload:
             self._enable_dev_admin()
 
@@ -264,9 +321,11 @@ class App:
         """Default security headers (Config.security_headers, HSTS on HTTPS); a response's own headers win."""
         cfg = self.project.config
         if (
-            cfg.studio_enabled() and (req.path == cfg.studio_path or req.path.startswith(cfg.studio_path + "/"))
-        ) or req.path == "/_lyn/hmr":
-            # An app-wide CORS middleware must never open Studio or dev HMR to other origins.
+            (cfg.studio_enabled() and (req.path == cfg.studio_path or req.path.startswith(cfg.studio_path + "/")))
+            or req.path == "/_lyn/hmr"
+            or (self._admin is not None and self._admin.handles(req.path))
+        ):
+            # An app-wide CORS middleware must never open Studio, the admin console or dev HMR to other origins.
             for name in [k for k in res.headers if k.startswith("access-control-")]:
                 del res.headers[name]
         for name, value in (cfg.security_headers or {}).items():
@@ -341,14 +400,17 @@ class App:
 
     def _error_json(self, exc: BaseException) -> Response:
         """The JSON answer for an exception: its own message for errors meant for the client, a generic one else."""
+        no_store = {"cache-control": "no-store"}
         if isinstance(exc, ValidationError):
-            return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=422)
+            return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=422, headers=no_store)
         if isinstance(exc, RpcError):
-            headers = {"retry-after": str(exc.retry_after)} if isinstance(exc, RateLimitError) else None
+            headers = dict(no_store)
+            if isinstance(exc, RateLimitError):
+                headers["retry-after"] = str(exc.retry_after)
             return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=exc.status, headers=headers)
         log.error("Lyn request failed", exc_info=exc)
         msg = public_error(exc, debug=self.project.config.debug_enabled())
-        return Response.json({"ok": False, "error": msg}, status=500)
+        return Response.json({"ok": False, "error": msg}, status=500, headers=no_store)
 
     def _route_request(self, req: Request) -> Response:
         try:
@@ -398,7 +460,9 @@ class App:
 
             # 2. Server Function RPC (`POST /_lyn/rpc`)
             if path == cfg.rpc_path and req.method == "POST":
-                return self._handle_rpc(req)
+                res = self._handle_rpc(req)
+                res.headers.setdefault("cache-control", "no-store")
+                return res
 
             # 3. Realtime live() polling & SSE (`GET /_lyn/live`)
             if path == cfg.live_path and req.method == "GET":
@@ -413,7 +477,11 @@ class App:
             # 6. Custom JSON / multipart endpoints (`@route("/api/...")`)
             ep_hit = self.project.match_endpoint(req.method, path)
             if ep_hit is not None:
-                return self._handle_endpoint(ep_hit[0], ep_hit[1], req)
+                res = self._handle_endpoint(ep_hit[0], ep_hit[1], req)
+                if req.header("cookie") or req.header("authorization") or "set-cookie" in res.headers:
+                    # Possibly one visitor's data: a shared cache must not serve it to the next one.
+                    res.headers.setdefault("cache-control", "private, no-cache")
+                return res
 
             # 7. File-based & annotated `.lynpy` Pages
             if req.method == "GET":
@@ -441,6 +509,7 @@ class App:
             if adm_tok:
                 from ..admin_panel import AdminPanel
 
+                self.project.boot()  # it looks the account up, and the bootstrap connects the database
                 user = AdminPanel.decode_session(adm_tok)
         if user is None:
             user = Auth.user()
@@ -479,17 +548,36 @@ class App:
         return Response.json(result, status=200)
 
     def _handle_live(self, req: Request) -> Response:
+        cfg = self.project.config
         raw_ch = req.query.get("channels", "")
         channels = list(dict.fromkeys(c.strip() for c in raw_ch.split(",") if c.strip()))[:100]
         since = (req.query.get("since") or req.header("last-event-id") or "0").strip()
-        if not since.isdigit():
+        if not _CURSOR_RE.fullmatch(since):
             return Response.json({"ok": False, "error": "Invalid live cursor"}, status=400)
         user = self._resolve_user(req)
 
         if req.query.get("stream") == "1":
             allowed = [c for c in channels if LiveHub.authorized(c, user=user)]
             allowed_set = set(allowed)
+            stream_headers = {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "private, no-cache",
+                "x-accel-buffering": "no",
+            }
+            if not allowed:
+                # Nothing will ever arrive: don't hold a connection (and a thread) for it.
+                return Response.stream([b"retry: 30000\n: no channel\n\n"], headers=stream_headers)
             initial = LiveHub.events_since(since, channels=allowed, user=user)
+            client = rate_limit_address(req.client_ip)
+            refused = self._live_slots.take(
+                client, cfg.max_live_streams, None if self._behind_unknown_proxy(req) else cfg.max_live_streams_per_client
+            )
+            if refused:
+                return Response.json(
+                    {"ok": False, "error": "Too many open streams"},
+                    status=refused,
+                    headers={"retry-after": "5", "cache-control": "no-store"},
+                )
             # A finite number of seconds, 0.05 to 30 (a NaN would make the stream never end).
             timeout_sec = _finite(req.query.get("timeout"), 25.0, 0.05, 30.0)
 
@@ -523,21 +611,20 @@ class App:
                 finally:
                     LiveHub.unregister_sse_queue(q)
 
-            return Response.stream(
-                sse_stream(),
-                status=200,
-                headers={
-                    "content-type": "text/event-stream; charset=utf-8",
-                    "cache-control": "no-cache",
-                    "x-accel-buffering": "no",
-                },
-            )
+            return Response.stream(_Stream(sse_stream(), self._live_slots.release, client), headers=stream_headers)
 
         data = LiveHub.events_since(since, channels=channels, user=user)
         etag_hdr = f'"{data["etag"]}"'
         if req.header("if-none-match") == etag_hdr and not data["events"]:
             return Response(b"", status=304, headers={"etag": etag_hdr})
-        return Response.json(data, status=200, headers={"etag": etag_hdr, "cache-control": "no-cache"})
+        return Response.json(data, status=200, headers={"etag": etag_hdr, "cache-control": "private, no-cache"})
+
+    @staticmethod
+    def _behind_unknown_proxy(req: Request) -> bool:
+        """True when a proxy on a private address forwards the request and isn't in `Config.trusted_proxies`: all
+        visitors then share its address, and a limit per client would be one for the whole site."""
+        peer = parse_ip(req.client_ip)
+        return bool(req.header("x-forwarded-for")) and peer is not None and peer.is_private
 
     def _handle_endpoint(self, route: EndpointRoute, path_params: dict[str, str], req: Request) -> Response:
         # CSRF: a cross-site page can submit a form (or a fetch with no preflight) with the user's cookies.
@@ -587,7 +674,7 @@ class App:
                             pass
                     elif ann == "float":
                         try:
-                            val = float(val)
+                            val = finite_float(val)
                         except ValueError:
                             pass
                     elif ann == "bool":
@@ -650,7 +737,7 @@ class App:
 
             # Only a token this app made (32 hex chars) is reused; anything else a client sends is replaced.
             cookie_csrf = req.cookies.get("_lyn_csrf", "")
-            fresh = not _CSRF_COOKIE_RE.match(cookie_csrf)
+            fresh = not _CSRF_COOKIE_RE.fullmatch(cookie_csrf)
             csrf = secrets.token_hex(16) if fresh else cookie_csrf
             rendered = self.project.render_page_route(
                 route,
@@ -663,7 +750,8 @@ class App:
                     rendered["redirect"], status=rendered["status"], allow_external=bool(rendered.get("allow_external"))
                 )
 
-            headers = {"x-content-type-options": "nosniff"}
+            # The page holds this visitor's CSRF token and perhaps their data: no shared cache may keep it.
+            headers = {"x-content-type-options": "nosniff", "cache-control": "private, no-cache"}
             if fresh:
                 # The page reads the token from <meta name="csrf-token">, so the cookie can be HttpOnly.
                 secure = "; Secure" if req.is_secure or Env.is_production() else ""

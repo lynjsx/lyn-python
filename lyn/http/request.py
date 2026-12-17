@@ -8,6 +8,7 @@ import re
 from typing import Any, Iterable
 from urllib.parse import parse_qs
 
+from .._net import parse_ip
 from ..errors import RpcError
 from .uploaded_file import UploadedFile
 
@@ -17,6 +18,23 @@ MAX_JSON_DEPTH = 64
 # Most fields / parts read from one form-encoded or multipart body; more is an HTTP 413.
 MAX_FORM_FIELDS = 1000
 MAX_MULTIPART_PARTS = 1000
+
+
+def _finite_float(text: str) -> float:
+    val = float(text)
+    if val in (float("inf"), float("-inf")):
+        raise ValueError("number out of range")
+    return val
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def parse_json(text: str) -> Any:
+    """Strict JSON from a client: `NaN`, `Infinity` and numbers that overflow to it (`1e999`) are ValueErrors.
+    Python's own parser accepts them, and NaN passes every `<` / `>` check (a price, a `min` / `max` rule)."""
+    return json.loads(text, parse_constant=_no_constant, parse_float=_finite_float)
 
 
 def json_depth_ok(value: Any, limit: int = MAX_JSON_DEPTH) -> bool:
@@ -41,15 +59,6 @@ def parse_networks(entries: Iterable[str]) -> list[ipaddress.IPv4Network | ipadd
         except ValueError:
             continue
     return nets
-
-
-def _ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    try:
-        addr = ipaddress.ip_address(str(value).strip().strip("[]").split("%", 1)[0])
-    except ValueError:
-        return None
-    mapped = getattr(addr, "ipv4_mapped", None)
-    return mapped if mapped is not None else addr
 
 
 class PayloadTooLarge(RpcError):
@@ -146,8 +155,12 @@ class Request:
             raw_body = b""
         elif length > 0:
             raw_body = wsgi_in.read(length)
+        elif environ.get("CONTENT_LENGTH") or not environ.get("wsgi.input_terminated"):
+            # No body, or one whose end the server doesn't mark: reading on could wait on the socket for good.
+            raw_body = b""
         else:
-            # No length given (chunked): read at most one byte past the limit, to tell a body that is too big.
+            # No length given (chunked), and the server ends the stream at the body's end. Read at most one
+            # byte past the limit, to tell a body that is too big.
             raw_body = wsgi_in.read(max_body_bytes + 1) if max_body_bytes is not None else wsgi_in.read()
         if max_body_bytes is not None and raw_body and len(raw_body) > max_body_bytes:
             raise PayloadTooLarge(max_body_bytes)
@@ -214,7 +227,7 @@ class Request:
             return self.remote_ip
 
         def trusted(ip: str) -> bool:
-            addr = _ip(ip)
+            addr = parse_ip(ip)
             return addr is not None and any(addr.version == n.version and addr in n for n in nets)
 
         if not trusted(self.remote_ip):
@@ -223,13 +236,13 @@ class Request:
         if not hops and self.header("x-real-ip").strip():
             hops = [self.header("x-real-ip").strip()]
         for hop in reversed(hops):
-            if _ip(hop) is None:
+            if parse_ip(hop) is None:
                 # A malformed entry: what lies to its left can't be told from what a client made up.
                 return self.remote_ip
             if not trusted(hop):
-                return str(_ip(hop))
+                return str(parse_ip(hop))
         # Every hop is a trusted proxy: the leftmost one is as close to the client as is known.
-        return str(_ip(hops[0])) if hops else self.remote_ip
+        return str(parse_ip(hops[0])) if hops else self.remote_ip
 
     @property
     def query(self) -> dict[str, str]:
@@ -256,7 +269,7 @@ class Request:
             self._json_parsed = True
             if self.body:
                 try:
-                    parsed = json.loads(self.body.decode("utf-8"))
+                    parsed = parse_json(self.body.decode("utf-8"))
                     self._json_cache = parsed if json_depth_ok(parsed) else None
                 except Exception:
                     self._json_cache = None

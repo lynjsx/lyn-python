@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .._net import rate_limit_address
 from ..errors import AuthError, RateLimitError, RpcError
 from ..service import Service
 
@@ -74,26 +76,37 @@ def public_error(exc: BaseException, *, debug: bool) -> str:
     return str(exc) if debug else "Internal Server Error"
 
 
+def finite_float(val: Any) -> float:
+    """`float(val)`, but NaN and infinity raise ValueError: NaN passes every `<` and `>` check."""
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError("not a finite number")
+    return num
+
+
 class RateLimiter:
     """Sliding-window limiter keyed by name and client IP (`Request.client_ip`: the socket peer, or the address
-    a trusted proxy forwarded). Idle keys are pruned so the table stays bounded."""
+    a trusted proxy forwarded; an IPv6 client counts by its /64 network). Idle keys are pruned so the table stays
+    bounded."""
 
     MAX_KEYS = 50_000
 
     def __init__(self) -> None:
         self._buckets: dict[str, list[float]] = {}
+        self._windows: dict[str, float] = {}
         self._lock = threading.Lock()
         self._calls = 0
 
     def hit(self, name: str, rl: Any, request: Any) -> None:
         ip = (getattr(request, "client_ip", None) or getattr(request, "remote_ip", "local")) if request is not None else "local"
-        key = f"{name}:{ip}"
+        key = f"{name}:{rate_limit_address(ip)}"
         per = float(rl.per)
         now = time.monotonic()
         with self._lock:
             self._calls += 1
             if self._calls % 1000 == 0 or len(self._buckets) >= self.MAX_KEYS:
-                self._prune(now, per)
+                self._prune(now)
+            self._windows[key] = per
             bucket = [t for t in self._buckets.get(key, []) if now - t <= per]
             if len(bucket) >= int(rl.max):
                 self._buckets[key] = bucket
@@ -101,15 +114,16 @@ class RateLimiter:
             bucket.append(now)
             self._buckets[key] = bucket
 
-    def _prune(self, now: float, per: float) -> None:
-        horizon = max(per, 3600.0)
-        for k in [k for k, b in self._buckets.items() if not b or now - b[-1] > horizon]:
+    def _prune(self, now: float) -> None:
+        # Each key lives as long as its own window: a busy per-minute limit must not reset a per-day one.
+        for k in [k for k, b in self._buckets.items() if not b or now - b[-1] > self._windows.get(k, 0.0)]:
             del self._buckets[k]
         if len(self._buckets) >= self.MAX_KEYS:
             # Still too many recent keys: drop the least recently used half.
             oldest = sorted(self._buckets.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
             for k, _ in oldest[: len(oldest) // 2]:
                 del self._buckets[k]
+        self._windows = {k: w for k, w in self._windows.items() if k in self._buckets}
 
     def __len__(self) -> int:
         return len(self._buckets)
@@ -288,7 +302,7 @@ class ServerRegistry:
             if ann == "int" and not isinstance(val, bool) and val is not None:
                 return int(val)
             if ann == "float" and not isinstance(val, bool) and val is not None:
-                return float(val)
+                return finite_float(val)
             if ann == "bool" and val is not None:
                 return bool(val) if not isinstance(val, str) else val.lower() in ("1", "true", "yes")
             if ann == "str" and val is not None:

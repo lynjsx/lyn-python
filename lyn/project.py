@@ -533,7 +533,7 @@ class Project:
                 parts.append("([^/]+)")
             else:
                 parts.append(re.escape(seg))
-        return re.compile("^" + "/".join(parts) + "$"), pnames
+        return re.compile("^" + "/".join(parts) + r"\Z"), pnames
 
     def _normalize_path(self, path: str) -> str:
         p = str(path).split("?", 1)[0]

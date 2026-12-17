@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import logging
 import queue
 import re
 import threading
@@ -16,6 +17,8 @@ import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable
+
+log = logging.getLogger("lyn")
 
 _live_reads: ContextVar[list[str] | None] = ContextVar("lyn_live_reads", default=None)
 
@@ -62,8 +65,7 @@ class LiveHub:
         for pattern, guard in guards.items():
             if "*" not in pattern:
                 continue
-            regex = "^" + re.escape(pattern).replace(r"\*", "[^:]+") + "$"
-            if re.match(regex, ch):
+            if re.fullmatch(re.escape(pattern).replace(r"\*", "[^:]+"), ch):
                 return cls._invoke_guard(guard, user, ch)
         return False
 
@@ -166,8 +168,12 @@ class LiveHub:
     @staticmethod
     def _invoke_guard(guard: Callable[..., Any], user: Any, ch: str) -> bool:
         try:
-            sig = inspect.signature(guard)
-            params = list(sig.parameters.values())
+            params = list(inspect.signature(guard).parameters.values())
+        except (TypeError, ValueError):
+            params = None  # a built-in with no signature: called with the user alone
+        try:
+            if params is None:
+                return bool(guard(user))
             positional = [
                 p
                 for p in params
@@ -179,8 +185,10 @@ class LiveHub:
             if len(positional) == 1:
                 return bool(guard(user))
             return bool(guard())
-        except Exception:
-            return bool(guard(user))
+        except Exception as exc:
+            # A guard that fails denies. Asking it again without the channel name could get another answer.
+            log.warning("live channel guard for %r raised %s: access denied", ch, type(exc).__name__)
+            return False
 
 
 Live = LiveHub

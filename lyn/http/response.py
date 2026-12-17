@@ -3,20 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from typing import Any, Callable, Iterable, Iterator
 
 # CR, LF and NUL end a header line: a value holding one could add headers or split the response.
 _BAD_HEADER_RE = re.compile(r"[\r\n\x00]")
-_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _STREAM_END = object()
+# Streams wait for data in threads of their own. In the event loop's default pool (about CPU count + 4 threads, the
+# one requests run in) a few idle clients would leave no thread to answer anybody else.
+_stream_pool = ThreadPoolExecutor(max_workers=64, thread_name_prefix="lyn-stream")
+
+
+async def _in_stream_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    ctx = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(_stream_pool, lambda: ctx.run(fn, *args))
 
 
 def check_header(name: str, value: str) -> None:
     """Raises ValueError for a header name that isn't an HTTP token, or a value holding CR, LF or NUL."""
-    if not _HEADER_NAME_RE.match(str(name)):
+    if not _HEADER_NAME_RE.fullmatch(str(name)):
         raise ValueError(f"Invalid HTTP header name {name!r}")
     if _BAD_HEADER_RE.search(str(value)):
         raise ValueError(f"HTTP header {name!r} holds CR, LF or NUL")
@@ -144,8 +154,14 @@ class Response:
 
     def iter_bytes(self) -> Iterator[bytes]:
         if self.is_stream and self._stream is not None:
-            for chunk in self._stream:
-                yield chunk if isinstance(chunk, (bytes, bytearray)) else _utf8(str(chunk))
+            stream = self._stream
+            try:
+                for chunk in stream:
+                    yield chunk if isinstance(chunk, (bytes, bytearray)) else _utf8(str(chunk))
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
         else:
             yield self._body_bytes
 
@@ -188,7 +204,7 @@ class Response:
         watcher = asyncio.ensure_future(watch_disconnect()) if receive is not None else None
         try:
             while not disconnected.is_set():
-                chunk = await asyncio.to_thread(next, it, _STREAM_END)
+                chunk = await _in_stream_thread(next, it, _STREAM_END)
                 if chunk is _STREAM_END or disconnected.is_set():
                     break
                 data = chunk if isinstance(chunk, (bytes, bytearray)) else _utf8(str(chunk))
@@ -201,4 +217,4 @@ class Response:
                 watcher.cancel()
             close = getattr(it, "close", None)
             if callable(close):
-                await asyncio.to_thread(close)
+                await _in_stream_thread(close)
