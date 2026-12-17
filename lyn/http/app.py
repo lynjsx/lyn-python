@@ -470,12 +470,14 @@ class App:
                 content = BrowserRuntime.asset_content(asset_name)
                 if content is None:
                     return Response.text("Not Found", status=404)
+                # Kept only under the address of this version: never an older runtime with a newer page
+                current = req.query.get("v") == BrowserRuntime.version()
                 return Response(
                     content,
                     status=200,
                     headers={
                         "content-type": "application/javascript; charset=utf-8",
-                        "cache-control": "public, max-age=3600",
+                        "cache-control": "public, max-age=31536000, immutable" if current else "no-cache",
                         "x-content-type-options": "nosniff",
                     },
                 )
