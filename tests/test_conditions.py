@@ -445,6 +445,60 @@ class RuledOutOnTheServerTest(_Case):
                         self.assertNotIn(SECRET, seen[0]["html"])
                         self.assertEqual(SECRET in seen[1]["html"], admin == "1")
 
+    def test_a_condition_on_state_asked_twice(self) -> None:
+        """After `if open and not admin: return ...` a guest can't come to what is behind the next `if open:`."""
+        for body in (
+            "if n > 0 and not admin:\n    return <p>denied INC</p>\nif n > 0:\n    return <b>{secret} INC</b>\nreturn <i>INC</i>",
+            "v = 'no'\nif n > 0 and not admin:\n    v = 'denied'\nelif n > 0:\n    v = secret\nreturn <p>{v} INC</p>",
+            "v = 'no'\nif n > 0:\n    if not admin:\n        return <p>denied INC</p>\nif n > 0:\n    v = secret\nreturn <p>{v} INC</p>",
+            "opened = n > 0\nv = 'no'\nif opened and not admin:\n    v = 'denied'\nelif opened:\n    v = secret\nreturn <p>{v} INC</p>",
+            "if n > 0 and not admin:\n    return <p>denied INC</p>\nreturn <p>{secret if n > 0 else '-'} INC</p>",
+            "if n > 0 and not admin:\n    return <p>denied INC</p>\nPage.title(secret if n > 0 else '-')\nreturn <p>{secret if n > 0 else '-'} INC</p>",
+            "if not admin and n != 0:\n    return <p>denied INC</p>\nif n == 0:\n    return <i>INC</i>\nreturn <b>{secret} INC</b>",
+            "if not admin and not (n == 0):\n    return <p>denied INC</p>\nif 0 != n:\n    return <b>{secret} INC</b>\nreturn <i>INC</i>",
+            "if n > 0 and not admin:\n    return <p>denied INC</p>\nif n <= 0:\n    return <i>INC</i>\nreturn <b>{secret} INC</b>",
+            "if n and not admin:\n    return <p>denied INC</p>\nif 0 < n:\n    return <b>{secret} INC</b>\nreturn <i>INC</i>",
+            "if busy(n) and not admin:\n    return <p>denied INC</p>\nif busy(n):\n    return <b>{secret} INC</b>\nreturn <i>INC</i>",
+        ):
+            with self.subTest(body):
+                app = self.check("n = state(start)\n" + body, head="def busy(n):\n    return n % 10 > 0")
+                for admin in "01":
+                    seen = self.drive(app, f"n=0&admin={admin}", ["b"])
+                    self.assertNotIn(SECRET, seen[0]["html"])
+                    self.assertEqual(SECRET in seen[1]["html"], admin == "1")
+
+    def test_what_is_none_is_not_true(self) -> None:
+        for again in ("opened", "opened is not None", "not (opened is None)"):
+            with self.subTest(again):
+                app = self.check(f"""
+                    n = state(start)
+                    opened = state(None)
+                    rows = state([])
+                    button = <button id="b" onClick={{lambda: ((n := n + 1), (opened := "x"), (rows := [n]))}}>{{n}}</button>
+                    if opened is not None and not admin:
+                        return <p>denied {{button}}</p>
+                    if {again}:
+                        return <b>{{secret}} {{button}}</b>
+                    if len(rows) >= 1 and not admin:
+                        return <p>denied {{button}}</p>
+                    return <i>{{secret if rows else "-"}} {{button}}</i>
+                """)
+                for admin in "01":
+                    self.assertEqual(SECRET in self.drive(app, f"n=0&admin={admin}", ["b"])[1]["html"], admin == "1")
+
+    def test_conditions_on_other_values_stay_apart(self) -> None:
+        """The same code after its local changed is another condition, and a handler may change state before it reads."""
+        for body in (
+            "x = n\nif x > 0 and not admin:\n    return <p>denied INC</p>\nx = n + 1\nif x > 0:\n    return <b>{secret} INC</b>\nreturn <i>INC</i>",
+            "if abs(n - 2) < 1:\n    return <i>INC</i>\nif abs(n - 2):\n    return <b>{secret} INC</b>\nreturn <i>INC</i>",
+            "v = state('')\nif n > 0:\n    label = secret\nelse:\n    label = 'x'\n"
+            "if n == 0:\n    return <p>{v}<button id=\"b\" onClick={lambda: ((n := n + 1), (v := label), (n := 0))}>go</button></p>\nreturn <i>INC</i>",
+        ):
+            with self.subTest(body):
+                app = self.app(component("n = state(start)\n" + body))
+                seen = " ".join(s["html"] for s in self.drive(app, "n=0&admin=0", ["b"]))
+                self.assertIn(SECRET, seen)
+
     def test_what_a_comparison_cannot_tell_is_sent(self) -> None:
         """State can hold anything, so `show is not False` may be true for whoever has it: the page must work."""
         app = self.app(component("""

@@ -329,6 +329,7 @@ class Analyzer:
         self._components: list[ComponentDef] = []
         self._functions: list[FunctionDef] = []
         self._module_names: set[str] = set()
+        self._helpers: dict[str, ast.FunctionDef] = {}
 
     def analyze(self) -> FileAnalysis:
         parsed_jsx = JsxParser(self._raw, file=self._file).parse()
@@ -346,6 +347,7 @@ class Analyzer:
             ) from exc
 
         self._module_names = {name for name, _ in stored_names(tree.body)}
+        self._helpers = {st.name: st for st in tree.body if isinstance(st, ast.FunctionDef)}
         top_level_stmts: list[ast.stmt] = []
         pending_route: RouteAnnotation | None = None
         pending_auth: AuthAnnotation | None = None
@@ -817,7 +819,7 @@ class Analyzer:
         if is_interactive:
             reader = Reader(self._jsx_nodes)
             branches_as_ifs(def_node.body, reader, [0])
-            flow = Flow(def_node, [p.name for p in params], bases, reader, self._file)
+            flow = Flow(def_node, [p.name for p in params], bases, reader, self._file, self._helpers)
             page_bindings = [PageBinding(kind=p.kind, tree=p.tree, line=p.line) for p in flow.pages]
             for lname, val in flow.final.items():
                 if isinstance(val, Leaf) and lname[0] != "$" and isinstance(val.expr, ast.expr):
