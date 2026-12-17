@@ -81,8 +81,9 @@ class LiveHub:
         for q in queues:
             try:
                 q.put_nowait(ev)
-            except Exception:
-                pass
+            except queue.Full:
+                # A client that doesn't read. Its stream ends; the browser reconnects and asks for what it missed.
+                cls.unregister_sse_queue(q)
         return ev
 
     @classmethod
@@ -120,6 +121,11 @@ class LiveHub:
     def register_sse_queue(cls, q: queue.Queue[LiveEvent]) -> None:
         with cls._lock:
             cls._sse_queues.append(q)
+
+    @classmethod
+    def has_sse_queue(cls, q: queue.Queue[LiveEvent]) -> bool:
+        with cls._lock:
+            return any(x is q for x in cls._sse_queues)
 
     @classmethod
     def unregister_sse_queue(cls, q: queue.Queue[LiveEvent]) -> None:

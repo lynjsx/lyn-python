@@ -28,9 +28,11 @@ Cache.forget("stats:home")
 Cache.flush()
 ```
 
-`Cache.flush()` keeps the entries that hold a refusal (logged-out sessions, used service mesh nonces), so clearing the
+`Cache.flush()` keeps the entries that hold a refusal (logged-out sessions, used service mesh nonces, `@rate_limit` and
+login counts), so clearing the
 cache never lets one back in. `increment` and `add` are atomic across processes with `FileStore` and `RedisStore`
 (on Windows, `FileStore` locks between threads only). A custom store passed to `Cache.use()` should have `add` too.
+`FileStore` deletes expired files as it writes, at most once a minute.
 
 ## Switching Drivers
 

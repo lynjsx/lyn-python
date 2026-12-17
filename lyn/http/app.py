@@ -584,14 +584,14 @@ class App:
             def sse_stream() -> Iterator[bytes]:
                 for ev in initial["events"]:
                     yield f"id: {ev['id']}\ndata: {json.dumps(ev, default=str)}\n\n".encode("utf-8")
-                q: queue.Queue[LiveEvent] = queue.Queue()
+                q: queue.Queue[LiveEvent] = queue.Queue(maxsize=LiveHub.MAX_EVENTS)
                 LiveHub.register_sse_queue(q)
                 try:
                     deadline = time.monotonic() + timeout_sec
                     last_ping = time.monotonic()
                     while True:
                         rem = deadline - time.monotonic()
-                        if rem <= 0:
+                        if rem <= 0 or not LiveHub.has_sse_queue(q):
                             break
                         try:
                             ev_obj = q.get(timeout=min(0.25, rem))

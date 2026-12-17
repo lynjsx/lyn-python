@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import random
 import socket
 import threading
 import time
@@ -14,7 +16,10 @@ from ._fs import FileLock, make_private_dir, write_private
 
 # Keys that keep something refused (a logged-out session, a used nonce): `flush()` leaves them, or clearing the cache
 # would let it back in.
-PROTECTED_PREFIXES = ("lyn:revoked-session:", "lyn:session-cutoff:", "lyn:nonce:")
+PROTECTED_PREFIXES = ("lyn:revoked-session:", "lyn:session-cutoff:", "lyn:nonce:", "lyn:rate:")
+
+
+log = logging.getLogger("lyn")
 
 
 class MemoryStore:
@@ -95,10 +100,14 @@ class MemoryStore:
 
 
 class FileStore:
+    PRUNE_EVERY = 60.0  # seconds
+    PRUNE_FILES = 2000  # files looked at in one go
+
     def __init__(self, directory: str) -> None:
         self._dir = os.path.abspath(str(directory))
         make_private_dir(self._dir)
         self._lock = FileLock(os.path.join(self._dir, ".lock"))
+        self._next_prune = time.monotonic() + self.PRUNE_EVERY
 
     def _file_for(self, key: str) -> str:
         digest = hashlib.sha1(str(key).encode("utf-8")).hexdigest()
@@ -142,6 +151,19 @@ class FileStore:
         if str(key).startswith(PROTECTED_PREFIXES):
             payload["keep"] = True  # the file's name is a hash, and flush() must know
         write_private(self._file_for(key), json.dumps(payload))
+        if time.monotonic() >= self._next_prune:
+            self._next_prune = time.monotonic() + self.PRUNE_EVERY
+            self._prune()
+
+    def _prune(self) -> None:
+        # Expired entries nobody reads again (nonces, rate limit counts) would fill the disk.
+        names = [n for n in os.listdir(self._dir) if n.endswith(".cache")]
+        for name in random.sample(names, min(len(names), self.PRUNE_FILES)):
+            path = os.path.join(self._dir, name)
+            payload = self._read(path)
+            # A minute's grace: the file can't be one that another process is just about to count on.
+            if payload is not None and payload.get("expires_at") is not None and time.time() > float(payload["expires_at"]) + 60:
+                self._remove(path)
 
     def put(self, key: str, value: Any, *, ttl: float | None = None) -> Any:
         self._write(key, value, ttl)
@@ -341,6 +363,32 @@ class Cache:
     @classmethod
     def forget(cls, key: str) -> bool:
         return cls.store().forget(key)
+
+    @classmethod
+    def _limit_key(cls, key: str, per: float) -> str:
+        window = max(1, int(per))
+        return f"lyn:rate:{hashlib.sha256(str(key).encode('utf-8', 'replace')).hexdigest()[:32]}:{int(time.time()) // window}"
+
+    @classmethod
+    def within_limit(cls, key: str, limit: int, per: float) -> bool | None:
+        """Counts a hit in a store that processes share, and says if there were at most `limit` in this window of `per`
+        seconds. None when the store isn't shared or doesn't answer: then the caller's own count has to do."""
+        store = cls.store()
+        if isinstance(store, MemoryStore) or not hasattr(store, "increment"):
+            return None
+        try:
+            return int(store.increment(cls._limit_key(key, per), ttl=2 * max(1, int(per)))) <= int(limit)
+        except Exception as exc:
+            log.warning("rate limits are counted per process: the cache store failed (%s)", type(exc).__name__)
+            return None
+
+    @classmethod
+    def clear_limit(cls, key: str, per: float) -> None:
+        if not isinstance(cls.store(), MemoryStore):
+            try:
+                cls.store().forget(cls._limit_key(key, per))
+            except Exception:
+                pass
 
     @classmethod
     def flush(cls) -> bool:

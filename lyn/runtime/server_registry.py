@@ -113,6 +113,11 @@ class RateLimiter:
                 raise RateLimitError(f"Rate limit exceeded for {name}()", retry_after=int(per))
             bucket.append(now)
             self._buckets[key] = bucket
+        # With a shared Cache store (file, Redis) the limit holds for all processes together
+        from ..cache import Cache
+
+        if Cache.within_limit(key, int(rl.max), per) is False:
+            raise RateLimitError(f"Rate limit exceeded for {name}()", retry_after=int(per))
 
     def _prune(self, now: float) -> None:
         # Each key lives as long as its own window: a busy per-minute limit must not reset a per-day one.

@@ -30,8 +30,18 @@ class _LynHTTPServer(ThreadingHTTPServer):
     max_connections = 256
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._slots = threading.BoundedSemaphore(self.max_connections)
+        self._slots = threading.BoundedSemaphore(self._connection_limit())
         super().__init__(*args, **kwargs)
+
+    def _connection_limit(self) -> int:
+        """`max_connections`, or half of the files this process may open when that is less: the app needs some too."""
+        try:
+            import resource
+
+            soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        except (ImportError, OSError, ValueError):
+            return self.max_connections
+        return max(1, min(self.max_connections, soft // 2)) if soft > 0 else self.max_connections
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._slots.acquire(blocking=False):
