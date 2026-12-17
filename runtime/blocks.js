@@ -540,6 +540,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
         if (name === 'key' || (b && own(b, name))) continue;
         if (isEvent(name, a[name])) dropHandler(el, name);
         else applyAttr(el, name, null);
+        if (name === 'html') el.removeAttribute('data-pe-html'); // its children are the component's again
       }
     }
     // With html={...} the string is the content; without it (again), the children are
