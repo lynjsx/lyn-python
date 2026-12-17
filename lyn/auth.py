@@ -30,9 +30,9 @@ _request_user_var: ContextVar[Any] = ContextVar("lyn_auth_request_user", default
 # current_user_resolver's answer is cached for this request only, never for the whole process.
 _in_request: ContextVar[bool] = ContextVar("lyn_auth_in_request", default=False)
 _request_resolved: ContextVar[Any] = ContextVar("lyn_auth_request_resolved", default=_UNSET)
-# The user login() set during this request. A holder, not the value: a framework may run parts of one request in
+# The user login() set, and the permissions Permissions.grant() gave, during this request. A holder, not the value: a framework may run parts of one request in
 # copies of its context (FastAPI's threads), where a ContextVar set in one is not seen in the others.
-_request_login: ContextVar[dict[str, Any] | None] = ContextVar("lyn_auth_request_login", default=None)
+_request_box: ContextVar[dict[str, Any] | None] = ContextVar("lyn_auth_request_box", default=None)
 # Permissions.effective_permissions() answers for this request; None outside one.
 _request_permissions: ContextVar[dict[str, list[str]] | None] = ContextVar("lyn_auth_permissions", default=None)
 MIN_SECRET_BYTES = 32
@@ -112,12 +112,12 @@ class Auth:
             _request_user_var.set(_UNSET),
             _request_resolved.set(_UNSET),
             _request_permissions.set({}),
-            _request_login.set({}),
+            _request_box.set({}),
         )
 
     @classmethod
     def end_request(cls, tokens: tuple[Token[Any], ...]) -> None:
-        _request_login.reset(tokens[4])
+        _request_box.reset(tokens[4])
         _request_permissions.reset(tokens[3])
         _request_resolved.reset(tokens[2])
         _request_user_var.reset(tokens[1])
@@ -168,7 +168,7 @@ class Auth:
 
     @staticmethod
     def _set_request_user(user: Any) -> None:
-        box = _request_login.get()
+        box = _request_box.get()
         if box is not None:
             box["user"] = user
         if box is None or _request_user_var.get() is not _UNSET:
@@ -179,8 +179,8 @@ class Auth:
         req_u = _request_user_var.get()
         if req_u is not _UNSET:
             return req_u
-        box = _request_login.get()
-        if box:
+        box = _request_box.get()
+        if box and "user" in box:
             return box["user"]
         if _in_request.get():
             # Never a user another request logged in or resolved: ask the resolver once per request.

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from .auth import Auth, _request_permissions
+from .auth import Auth, _request_box, _request_permissions
 from .db import Db
 
 _UNSET = object()
@@ -134,15 +134,22 @@ class Permissions:
 
     @classmethod
     def grant(cls, permissions: list[str] | tuple[str, ...] | None) -> None:
-        """Grants an explicit list of permission keys in memory (for tests or simple setups).
+        """Grants an explicit list of permission keys in memory: for this request only while one is handled, else for
+        the whole process and every visitor (tests, simple setups).
 
         Pass `None` to restore normal DB / resolver evaluation.
         """
-        if permissions is None:
-            cls._granted_override = None
+        keys = None if permissions is None else cls._normalize_list(list(permissions))
+        box = _request_box.get()
+        if box is not None:
+            box["granted"] = keys
         else:
-            cls._granted_override = cls._normalize_list(list(permissions))
+            cls._granted_override = keys
         cls.clear_cache()
+
+    @classmethod
+    def _granted(cls) -> list[str] | None:
+        return (_request_box.get() or {}).get("granted", cls._granted_override)
 
     @classmethod
     def clear_cache(cls) -> None:
@@ -189,14 +196,15 @@ class Permissions:
     def effective_permissions(cls, user: Any = _UNSET) -> list[str]:
         """Returns the sorted list of effective permission keys granted to `user` (defaults to `Auth.user()`)."""
         explicit_user = user is not _UNSET and user is not None
-        if cls._granted_override is not None and not explicit_user:
-            return list(cls._granted_override)
+        granted = cls._granted()
+        if granted is not None and not explicit_user:
+            return list(granted)
 
         target = Auth.user() if (user is _UNSET or user is None) else user
         if cls._resolver is not None:
             return cls._normalize_list(list(cls._resolver(target) or []))
-        if cls._granted_override is not None:
-            return list(cls._granted_override)
+        if granted is not None:
+            return list(granted)
         if target is None:
             return []
 
@@ -230,7 +238,7 @@ class Permissions:
         """True if RBAC tables exist or programmatic grants/resolvers/definitions are configured."""
         return (
             cls._resolver is not None
-            or cls._granted_override is not None
+            or cls._granted() is not None
             or bool(cls._defined)
             or (Db.has_connection() and cls.has_tables())
         )
