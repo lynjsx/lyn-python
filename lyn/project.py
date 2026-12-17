@@ -372,15 +372,16 @@ class Project:
         fn = getattr(route.mod, route.comp_def.name)
         content = fn(**kwargs)
 
-        # Wrap inside nested Layout.lynpy components (innermost -> outermost). With SPA navigation, the page and each
-        # layout's children sit in a <lyn-slot> named after the layout around it, so nav.js can swap only what changed.
+        # Wrap inside nested Layout.lynpy components (innermost -> outermost). With SPA navigation, each layout's
+        # children sit in a <lyn-slot> named after that layout, and the whole body in the slot "" (as PHP's renderer
+        # does): nav.js swaps what is inside the deepest layout both pages share, or the whole body when none is.
         spa = self.config.navigation == "spa"
         layout_keys = [self._layout_key(m, n) for m, n in route.layouts]
-        if spa:
-            content = self._slot("", content)
         for (layout_mod, layout_name), key in zip(reversed(route.layouts), reversed(layout_keys)):
             layout_fn = getattr(layout_mod, layout_name)
             content = layout_fn(children=self._slot(key, content) if spa else content)
+        if spa and not str(content).lstrip().lower().startswith(("<!doctype", "<html")):
+            content = self._slot("", content)
 
         page_snap = Page.snapshot()
         if page_snap["redirect"]:
@@ -776,6 +777,7 @@ class Project:
         nav_meta = (
             '<meta name="lyn-navigation" content="spa">\n'
             f'<meta name="lyn-layouts" content="{RawHtml.escape(",".join(layouts or []))}">\n'
+            f'<meta name="lyn-version" content="{BrowserRuntime.version()}">\n'
             "<style>lyn-slot{display:contents}</style>"
             if self.config.navigation == "spa"
             else ""

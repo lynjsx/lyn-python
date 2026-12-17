@@ -6,7 +6,7 @@ Fixes for every finding in [doc-challenge-2026-12-17.md](doc-challenge-2026-12-1
 `test_browser_stdlib.py` 11 of 11, `test_doc_challenge_server.py` 17 of 19 (the other two check documented
 behaviour that was already right: decision 7 and the WSGI example).
 
-Test counts: 252 before, 309 after (`python -m unittest discover -s tests`, all passing on Python 3.10, 3.13 and 3.15; one test is skipped on 3.10).
+Test counts: 252 before, 310 after (`python -m unittest discover -s tests`, all passing on Python 3.10, 3.13 and 3.15; one test is skipped on 3.10).
 `tests/test_parity.py` runs 190 fixtures in both Python and the browser (89 before), and pins 9 documented
 differences.
 
@@ -26,7 +26,7 @@ differences.
 | DC-10 format specs, `%`, `!r`, `repr()`, `sum()` | Fixed | Full format-spec mini-language, `%`-formatting, `!r/!s/!a`, compensated `sum()` | `runtime/py.js`, `lyn/compiler/py_to_js.py` | `test_dc10_*` |
 | DC-11 number fidelity, NaN kills the island | Fixed | NaN/±Inf are written as `null` in all JSON the server sends; lone surrogates go to the server as U+FFFD; the 2^53 and `-0.0` limits are documented | `lyn/_json.py`, `lyn/http/response.py`, `runtime/py.js`, `docs/browser-stdlib.md`, `docs/endpoints.md` | `test_dc11_nan_and_infinity_are_written_as_null`, `test_dc11_strings_sent_to_the_server_are_valid_unicode` |
 | DC-12 `<textarea value>` renders empty | Fixed | SSR writes the value as the textarea's content; the browser binds `value` as for `<input>` | `lyn/compiler/py_emitter.py`, `lyn/runtime/raw_html.py`, `docs/components.md` | `test_dc12_textarea_value_is_its_content` |
-| DC-13 SPA navigation always reloads | Fixed | The server now marks layout slots (`<lyn-slot data-pe-slot>`) and `<meta name="lyn-layouts">`, which `nav.js` needs to swap pages | `lyn/project.py` | `test_browser_stdlib.test_dc13_spa_navigation_swaps_the_page_in_place` |
+| DC-13 SPA navigation always reloads | Fixed | Not a `nav.js` bug: Python's page renderer didn't write the markup in-place navigation needs. It now writes it as PHP's renderer does: the body in `<lyn-slot data-pe-slot="">`, each layout's children in its own slot, `<meta name="lyn-layouts">` and `<meta name="lyn-version">` (a runtime fingerprint) | `lyn/project.py`, `lyn/runtime/browser_runtime.py`, `docs/pages.md` | `test_browser_stdlib.test_dc13_spa_navigation_swaps_the_page_in_place`, `test_dc13_spa_navigation_without_a_layout_and_after_a_runtime_change` (both also pass with the new shared `nav.js` from the PHP branch) |
 | DC-14 module code order, NameError, raw traceback | Fixed | Module-level code runs in file order; generated lines map back to `.lynpy` lines; an error while a file loads is a CompileError at its line (`check`, `serve` print `file:line:col`) | `lyn/compiler/py_emitter.py`, `lyn/project.py`, `lyn/cli.py`, `docs/browser-stdlib.md`, `docs/cli.md` | `PythonSideFixesTest.test_dc14_*` |
 | DC-15 text accepted as an image | Fixed | An `image/*` upload's bytes are checked | `lyn/http/uploaded_file.py`, `docs/uploads-and-storage.md` | `test_dc15_text_declared_as_an_image_is_refused` |
 | DC-16 UTF-8 file names read as Latin-1 | Fixed | Multipart file names are decoded as UTF-8 | `lyn/http/request.py` | `test_dc16_utf8_upload_file_names` |
@@ -94,8 +94,9 @@ Server:
 - `bootstrap.py` has `app` and `project`, and is re-run on save under `lynpy serve`.
 - An exception in a page is an HTML 500 for any non-JSON client.
 - `RpcError` and `ValidationError` are available in `.lynpy` files without an import.
-- SPA navigation works (`"navigation": "spa"`): pages are wrapped in `<lyn-slot data-pe-slot>` elements
-  (`display: contents`) and carry `<meta name="lyn-layouts">`.
+- SPA navigation works (`"navigation": "spa"`): the body and each layout's children are wrapped in
+  `<lyn-slot data-pe-slot>` elements (`display: contents`; a selector like `body > div` no longer matches), and pages
+  carry `<meta name="lyn-layouts">` and `<meta name="lyn-version">`.
 
 ## Needs a shared runtime change
 

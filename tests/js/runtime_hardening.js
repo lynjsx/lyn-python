@@ -112,6 +112,8 @@ const scenarios = {
   async spa() {
     const b = installBrowser(pages, '/');
     b.start(runtime);
+    // (a navigation waits for each new <script src> to load: nothing to load in this fake DOM)
+    if (global.__lyn) global.__lyn.loadScript = () => Promise.resolve();
     await settle();
     b.$('button').click();
     await settle();
@@ -131,6 +133,23 @@ const scenarios = {
     assert.strictEqual(b.$('button').textContent, '2', 'and still works');
     assert.strictEqual(global.marker, 'kept');
     assert.strictEqual(b.errors.length, 0, JSON.stringify(b.errors));
+  },
+
+  // navigation 'spa' without a layout: the whole body (the slot "") is swapped; after a deploy that changed the
+  // runtime (another lyn-version), the next page loads in full
+  async spaWholeBody() {
+    const b = installBrowser(pages, '/');
+    b.start(runtime);
+    if (global.__lyn) global.__lyn.loadScript = () => Promise.resolve();
+    await settle();
+    b.$('a[href="/about"]').dispatchEvent({ type: 'click', button: 0 });
+    await settle(20);
+    assert.deepStrictEqual(b.fullLoads, [], 'no full page load');
+    assert.ok(/About page/.test(document.body.textContent), 'the new page is shown');
+    assert.ok(!/Home page/.test(document.body.textContent), 'the old one is gone');
+    b.$('a[href="/new"]').dispatchEvent({ type: 'click', button: 0 });
+    await settle(20);
+    assert.deepStrictEqual(b.fullLoads.map((u) => new URL(u, 'http://x').pathname), ['/new'], 'another runtime: a full load');
   },
 };
 

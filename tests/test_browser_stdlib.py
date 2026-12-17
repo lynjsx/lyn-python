@@ -345,8 +345,31 @@ class BrowserStdlibTest(unittest.TestCase):
                 res = call(app, "GET", path, {"accept": "text/html"})
                 self.assertEqual(res.status, 200, res.body_string)
                 pages[path] = {"status": res.status, "headers": dict(res.headers), "body": res.body_string}
-            self.assertIn('<lyn-slot data-pe-slot="">', pages["/about"]["body"])
+            # As PHP's renderer writes it: the body in the slot "", each layout's children in its own slot
+            about = pages["/about"]["body"]
+            self.assertIn('<body>\n<lyn-slot data-pe-slot=""><div data-pe-id=', about)
+            self.assertIn('<main><lyn-slot data-pe-slot="layout:Layout"><p>About page</p></lyn-slot></main>', about)
+            self.assertIn('<meta name="lyn-layouts" content="layout:Layout">', about)
+            self.assertIn(f'<meta name="lyn-version" content="{BrowserRuntime.version()}">', about)
             self.assertEqual(self._scenario("spa", pages), "ok")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_dc13_spa_navigation_without_a_layout_and_after_a_runtime_change(self) -> None:
+        root, app = make_app({
+            "lyn.json": '{"navigation": "spa"}',
+            "ui/pages/index.lynpy": "def Index():\n    return <div><a href=\"/about\">About</a><p>Home page</p></div>\n",
+            "ui/pages/about.lynpy": "def About():\n    return <div><a href=\"/new\">New</a><p>About page</p></div>\n",
+            "ui/pages/new.lynpy": "def New():\n    return <p>New page</p>\n",
+        })
+        try:
+            pages = {}
+            for path in ("/", "/about", "/new"):
+                res = call(app, "GET", path, {"accept": "text/html"})
+                pages[path] = {"status": res.status, "headers": dict(res.headers), "body": res.body_string}
+            self.assertIn('<meta name="lyn-layouts" content="">', pages["/about"]["body"])
+            pages["/new"]["body"] = pages["/new"]["body"].replace(BrowserRuntime.version(), "another-runtime")
+            self.assertEqual(self._scenario("spaWholeBody", pages), "ok")
         finally:
             shutil.rmtree(root, ignore_errors=True)
 

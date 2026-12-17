@@ -81,6 +81,13 @@ serving. Components can nest at least 150 levels: Python's recursion limit (1000
 
 With `"navigation": "spa"` in `lyn.json`, internal `<a>` clicks swap page content in place while preserving layout islands and shared `context()`. Add `data-reload` on links that should trigger a full load.
 
+The server marks what can be swapped: the body is inside `<lyn-slot data-pe-slot="">`, each layout's `children`
+inside `<lyn-slot data-pe-slot="layout:Layout">` (the layout's file under `ui/pages`, then its component), and
+`<meta name="lyn-layouts">` lists the page's layouts. A click swaps what is inside the deepest layout both pages share
+(or the whole body), so that layout's islands keep their state. `<meta name="lyn-version">` fingerprints the browser
+runtime: when the next page's differs (after a deploy), it loads in full. The slots have `display: contents`, so they
+don't affect your CSS layout.
+
 From event handlers, call `navigate(...)`:
 
 ```python
