@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -228,6 +229,46 @@ class RuntimeSyncTest(unittest.TestCase):
             "/_lyn/hmr": {"status": 200, "headers": {"Content-Type": "application/json"}, "body": '{"code":"a","css":"a"}'},
         }
         self.assertEqual(self._scenario("brokenScriptsHot", pages), "ok")
+
+    def test_spa_navigation_brings_the_runtime_modules_the_new_page_needs(self) -> None:
+        """Page A's island needs no runtime module; page B's needs blocks.js (a condition) and call.js. lyn-python
+        writes the modules a page uses into its components script (BrowserRuntime.scripts_for, INLINE_MODULES), and
+        its only <script src> files are lyn.js, nav.js and hmr.js, the same on every page of an app. So navigation
+        needs no loadScripts(): the new page's modules arrive and run with its components. Rendered by the real
+        renderer, navigated A -> B in the fake browser, then B's island is used."""
+        root, app = make_app({
+            "ui/pages/index.lynpy": (
+                'def Index():\n    n = state(0)\n'
+                '    return <div><a href="/b">B</a><button id="a" onClick={lambda: (n := n + 1)}>{n}</button></div>\n'),
+            "ui/pages/b.lynpy": '''
+from lyn.http import Response
+
+@route("/api/ping", method="POST")
+def ping():
+    return Response.json({"pong": 1})
+
+def B():
+    show = state(False)
+    data, status, _, _, go, *_ = call("/api/ping", method="POST", lazy=True)
+    return <div>
+        <button id="t" onClick={lambda: (show := not show)}>t</button>
+        {<p id="shown">shown</p> if show else None}
+        <button id="go" onClick={lambda: go()}>go</button>
+        <p id="st">{status}</p>
+    </div>
+''',
+        })
+        self.addCleanup(shutil.rmtree, root, True)
+        pages = {path: self._page(call(app, "GET", path, {"accept": "text/html"})) for path in ("/", "/b")}
+        pages["/api/ping"] = self._page(call(app, "POST", "/api/ping", {"content-type": "application/json"}, "{}"))
+        self.assertEqual(pages["/api/ping"]["status"], 200, pages["/api/ping"]["body"])
+        a, b = pages["/"]["body"], pages["/b"]["body"]
+        self.assertNotIn('__lyn.extend("blocks"', a)
+        self.assertIn('__lyn.extend("blocks"', b)
+        self.assertIn('__lyn.extend("call"', b)
+        srcs = lambda html: re.findall(r'<script[^>]*\ssrc="([^"]+)"', html)  # noqa: E731
+        self.assertEqual(srcs(a), srcs(b), "the same script files on both pages")
+        self.assertEqual(self._scenario("spaModules", pages), "ok")
 
     def test_tag_names_from_data_never_make_a_script_or_base(self) -> None:
         """blocks.js __pe.h: compiled Python names its tags in its source (the parser takes only tag names), but an

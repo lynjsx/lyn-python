@@ -229,6 +229,32 @@ const scenarios = {
     assert.strictEqual(b.$('[data-pe-comp="BrokenHot"]').__peState, undefined);
   },
 
+  // SPA navigation from a page whose islands need no runtime module to one whose island needs blocks.js and call.js:
+  // lyn-python writes those modules into the page's components script (not as <script src> files), so they arrive
+  // and run with the new page's components, and its island works
+  async spaModules() {
+    const b = browser('/');
+    b.start(runtime);
+    await settle();
+    assert.ok(!global.__pe.h, 'the first page has no blocks module');
+    b.$('#a').click();
+    await settle();
+    assert.strictEqual(b.$('#a').textContent, '1');
+    b.$$('a').find((a) => a.textContent === 'B').dispatchEvent({ type: 'click' });
+    await settle(30);
+    assert.deepStrictEqual(b.fullLoads, [], 'swapped in place');
+    assert.strictEqual(global.location.pathname, '/b');
+    assert.strictEqual(b.$('#shown'), null);
+    b.$('#t').click();
+    await settle();
+    assert.strictEqual(b.$('#shown') && b.$('#shown').textContent, 'shown', 'the block (blocks.js) renders');
+    b.$('#go').click();
+    await settle(20);
+    assert.strictEqual(b.$('#st').textContent, 'success', 'the call (call.js) runs');
+    assert.ok(b.fetches.some((f) => f.url === '/api/ping'));
+    assert.deepStrictEqual(b.errors, []);
+  },
+
   // An island whose blocks take their tag names from state (compiled Python names its tags in its source; this is
   // what a hand-written definition could do): <script> (any case, also in SVG), <base> and what is not a tag name
   // render nothing and are reported once each; a template holding one gets an inert <template>
