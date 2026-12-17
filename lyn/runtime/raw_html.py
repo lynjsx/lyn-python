@@ -118,6 +118,17 @@ class RawHtml:
         return cls.escape(val)
 
     @classmethod
+    def textarea_value(cls, val: Any) -> str:
+        """<textarea value={x}>: the value as the textarea's content, escaped (a textarea has no value attribute).
+        It starts with a newline, which the HTML parser drops, so a value that starts with one keeps it."""
+        return "\n" if val is None or val is False else "\n" + cls.escape(val)
+
+    @staticmethod
+    def inner_html(val: Any) -> str:
+        """html={x}: the trusted markup x, or nothing for None and False."""
+        return "" if val is None or val is False else str(val)
+
+    @classmethod
     def join(cls, parts: list[Any]) -> RawHtml:
         return cls("".join(cls.render_value(p) for p in parts))
 

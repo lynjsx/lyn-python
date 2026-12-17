@@ -30,24 +30,23 @@ class PyToJsCoverageTest(unittest.TestCase):
         t = PyToJs(state_vars={"count"}, prop_vars={"title"}, locals_set={"loc"})
         self.assertEqual(t.emit_expr(None), "null")
         self.assertEqual(t.emit_expr(ast.parse("42", mode="eval")), "42")
-        self.assertEqual(t.emit_expr(ast.Constant(value=b"bytes")), '"b\'bytes\'"')
-        self.assertEqual(t.emit_expr(ast.Constant(value=...)), '"Ellipsis"')
+        # What the browser can't do is a compile error, never JS that does something else
+        for unsupported in (ast.Constant(value=b"bytes"), ast.Constant(value=...),
+                            ast.Starred(value=ast.Name(id="x", ctx=ast.Load()), ctx=ast.Load())):
+            with self.assertRaises(CompileError):
+                t.emit_expr(unsupported)
         fv = ast.FormattedValue(value=ast.Constant(value="hi"), conversion=-1, format_spec=None)
         self.assertEqual(t.emit_expr(fv), '__pe.py.fstr("hi")')
-        # Unsupported expr fallback
-        self.assertEqual(t.emit_expr(ast.Starred(value=ast.Name(id="x", ctx=ast.Load()), ctx=ast.Load())), "null")
 
         # Unary ops + fallback
         js, _ = self._eval("+x", locals_set={"x"})
         self.assertEqual(js, "(+(x))")
         js, _ = self._eval("~x", locals_set={"x"})
         self.assertEqual(js, "(~(x))")
-        fake_unary = ast.UnaryOp(op=ast.Add(), operand=ast.Name(id="x", ctx=ast.Load()))  # type: ignore[arg-type]
-        self.assertEqual(t.emit_expr(fake_unary), "x")
 
         # All binary ops + fallback
         for expr, expected in [
-            ("a / b", "((a) / (b))"),
+            ("a / b", "__pe.py.div(a, b)"),
             ("a // b", "__pe.py.floordiv(a, b)"),
             ("a % b", "__pe.py.mod(a, b)"),
             ("a ** b", "((a) ** (b))"),
@@ -56,19 +55,21 @@ class PyToJsCoverageTest(unittest.TestCase):
             ("a ^ b", "((a) ^ (b))"),
             ("a << b", "((a) << (b))"),
             ("a >> b", "((a) >> (b))"),
-            ("a @ b", "((a) + (b))"),
         ]:
             js, _ = self._eval(expr, locals_set={"a", "b"})
             self.assertEqual(js, expected)
+        with self.assertRaises(CompileError):
+            self._eval("a @ b", locals_set={"a", "b"})
 
         # Comparisons: <, <=, >, >=, ==, !=, is, is not, in, not in, chained
         for expr, expected in [
-            ("a < b", "((a) < (b))"),
-            ("a <= b", "((a) <= (b))"),
+            ("a < b", "__pe.py.lt(a, b)"),
+            ("a <= b", "__pe.py.le(a, b)"),
             ("a is b", "((a) === (b))"),
             ("a is not b", "((a) !== (b))"),
+            ("a is None", "((a) == (null))"),
             ("a not in b", "(!__pe.py.contains(b, a))"),
-            ("1 < a < 10", "(((1) < (a)) && ((a) < (10)))"),
+            ("1 < a < 10", "(__pe.py.lt(1, a) && __pe.py.lt(a, 10))"),
         ]:
             js, _ = self._eval(expr, locals_set={"a", "b"})
             self.assertEqual(js, expected)
@@ -84,21 +85,24 @@ class PyToJsCoverageTest(unittest.TestCase):
         self.assertEqual(t.emit_expr(ast.JoinedStr(values=[])), '""')
         self.assertEqual(t.emit_expr(ast.JoinedStr(values=[ast.Constant(value="")])), '""')
 
-        # Named expr targeting local (not state)
-        js, pt = self._eval("(tmp := 5)")
+        # Named expr targeting a local (not state)
+        js, pt = self._eval("(tmp := 5)", locals_set={"tmp"})
         self.assertEqual(js, "(tmp = 5)")
-        self.assertIn("tmp", pt.locals)
+        with self.assertRaises(CompileError):
+            self._eval("(nowhere := 5)")
 
         # _emit_var_ref and _emit_var_read branches
         pt2 = PyToJs(state_vars={"st"}, prop_vars={"pr"}, locals_set={"lo"}, call_runners={"run_it": 2})
         self.assertEqual(pt2._emit_var_ref("lo"), "lo")
         self.assertEqual(pt2._emit_var_ref("st"), "s.st")
         self.assertEqual(pt2._emit_var_ref("pr"), "p.pr")
-        self.assertEqual(pt2._emit_var_ref("unknown"), "unknown")
+        with self.assertRaises(CompileError):
+            pt2._emit_var_ref("unknown")
         self.assertIn("s.__call(2", pt2._emit_var_read("run_it"))
         self.assertIn("call", pt2.used_modules)
         self.assertEqual(pt2._emit_var_read("window"), "window")
-        self.assertEqual(pt2._emit_var_read("other"), "other")
+        with self.assertRaises(CompileError):
+            pt2._emit_var_read("other")
 
     def test_statements_control_flow_assign_augassign_try_raise(self) -> None:
         t = PyToJs()
@@ -106,7 +110,6 @@ class PyToJsCoverageTest(unittest.TestCase):
 
         code = """
 pass
-global g
 nonlocal nl
 x: int
 y: int = 10
@@ -115,7 +118,6 @@ arr[0] = 1
 obj.prop = 2
 a, b = pair
 a, count = pair2
-c, d = pair3
 while count > 0:
     if count == 3:
         continue
@@ -136,43 +138,48 @@ except Exception as err:
     raise err
 finally:
     done = True
-raise
-del y
 """
-        js, pt = self._exec(code, state_vars={"count"}, locals_set={"arr", "obj", "pair", "pair2", "pair3"})
-        self.assertIn("let y = 10;", js)
+        t = PyToJs(state_vars={"count"}, locals_set={"arr", "obj", "pair", "pair2"})
+        js = t.emit_body(ast.parse(code).body)
+        # A function's locals are declared once, at its top, as Python scopes them
+        self.assertTrue(js.startswith("let y, a, b, err, done; "), js)
+        self.assertIn("y = 10;", js)
         self.assertIn("y = 20;", js)
         self.assertIn("__pe.py.setitem(arr, 0, 1);", js)
         self.assertIn("obj.prop = 2;", js)
-        self.assertIn("let [a, b] = pair;", js)
-        self.assertIn("[a, s.count] = pair2;", js)
-        self.assertIn("let [c, d] = pair3;", js)
+        self.assertIn("{ const __d1 = __pe.py.unpack(pair, 2, -1); a = __d1[0]; b = __d1[1]; }", js)
+        self.assertIn("{ const __d2 = __pe.py.unpack(pair2, 2, -1); a = __d2[0]; s.count = __d2[1]; }", js)
         self.assertIn("while (__pe.py.bool(", js)
         self.assertIn("else if (__pe.py.bool(", js)
         self.assertIn("continue;", js)
         self.assertIn("break;", js)
-        self.assertIn("s.count -= (1);", js)
+        self.assertIn("s.count = (s.count) - (1);", js)
         self.assertIn("s.count = __pe.py.mul(s.count, 2);", js)
-        self.assertIn("s.count /= (2);", js)
+        self.assertIn("s.count = __pe.py.div(s.count, 2);", js)
         self.assertIn("s.count = __pe.py.floordiv(s.count, 2);", js)
         self.assertIn("s.count = __pe.py.mod(s.count, 3);", js)
         self.assertIn("s.count = (s.count) ** (2);", js)
-        self.assertIn("s.count = (s.count) + (1);", js)
+        self.assertIn("s.count = (s.count) & (1);", js)
         self.assertIn("obj.n = __pe.py.add(obj.n, 1);", js)
-        self.assertIn('throw new Error("bad");', js)
-        self.assertIn("throw new Error(err);", js)
-        self.assertIn("finally { let done = true; }", js)
-        self.assertIn("throw new Error('Error');", js)
-        self.assertNotIn("del", js)
+        self.assertIn('throw __pe.py.exc("ValueError", ["bad"]);', js)
+        self.assertIn("catch (__e3) { { err = __e3; throw err; } }", js)
+        self.assertIn("finally { done = true; }", js)
+        # A bare raise outside an except block, del of a name, global: compile errors
+        for bad in ("raise", "del y", "global g", "with open('f') as fh:\n    pass", "import os", "class K:\n    pass",
+                    "for i in xs:\n    pass\nelse:\n    pass"):
+            with self.assertRaises(CompileError, msg=bad):
+                PyToJs(locals_set={"y", "xs"}).emit_body(ast.parse(bad).body)
 
         # Tuple multi-action expression in statement & lambda handler body
-        js_seq, _ = self._exec("((a := 1), foo())", locals_set={"foo"})
+        js_seq, _ = self._exec("((a := 1), foo())", locals_set={"foo", "a"})
         self.assertIn("(a = 1); foo();", js_seq)
 
-        # Fallback target in _emit_assign_target and _emit_loop_target
+        # Targets the browser can't assign: compile errors
         t2 = PyToJs(locals_set={"xs"})
-        self.assertEqual(t2._emit_assign_target(ast.Starred(value=ast.Name(id="z", ctx=ast.Store()), ctx=ast.Store()), "1"), "null = 1;")
-        self.assertEqual(t2._emit_loop_target(ast.Subscript(value=ast.Name(id="a", ctx=ast.Load()), slice=ast.Constant(0), ctx=ast.Store())), "__item")
+        with self.assertRaises(CompileError):
+            t2._emit_assign_target(ast.Starred(value=ast.Name(id="z", ctx=ast.Store()), ctx=ast.Store()), "1")
+        with self.assertRaises(CompileError):
+            t2._emit_loop_target(ast.Subscript(value=ast.Name(id="a", ctx=ast.Load()), slice=ast.Constant(0), ctx=ast.Store()))
 
     def test_handlers_calls_page_permissions_dom_and_jsx_vnodes(self) -> None:
         # Local lambda handlers (sync + async), call runners, fallback handler node, Page.*, Permissions.allowed, DOM receivers
@@ -183,7 +190,8 @@ del y
             call_runners={"do_fetch": 0},
             local_handlers={"inc_lam": sync_lam, "save_lam": async_lam},
             server_fns={"save_remote"},
-            dom_vars={"el"},
+            dom_vars={"el", "e"},
+            locals_set={"el", "e", "perm_key"},
         )
         # call runner handler
         res_run = t.emit_handler_fn(ast.Name(id="do_fetch", ctx=ast.Load()))
@@ -212,7 +220,6 @@ del y
             ("Permissions.allowed()", '__pe.py.is_allowed("")'),
             ('URL("https://x.test")', 'new URL("https://x.test")'),
             ('parseInt("10")', 'parseInt("10")'),
-            ("custom_unknown_fn(1, 2)", "custom_unknown_fn(1, 2)"),
             ("(lambda x: x)(42)", "((x) => (x))(42)"),
             ('e.target.get("x")', 'e.target.get("x")'),
             ('window.get("x")', 'window.get("x")'),
@@ -222,6 +229,9 @@ del y
         for code, substr in exprs:
             js = t.emit_expr(ast.parse(code, mode="eval").body)
             self.assertIn(substr, js, f"Expected {substr!r} in {js!r} for {code!r}")
+        # A name the file doesn't define is a compile error, not a ReferenceError in the browser
+        with self.assertRaises(CompileError):
+            t.emit_expr(ast.parse("custom_unknown_fn(1, 2)", mode="eval").body)
 
         # emit_jsx_vnode: FragmentNode, ElementNode (permission expr, non-expr event, bool attr), ComponentNode (key str/expr, perm str/expr, bool/str/event/expr attrs, children), unknown fallback
         frag = FragmentNode(children=[TextNode("hello"), ExprNode("count")])

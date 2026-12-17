@@ -31,7 +31,9 @@ def ProductCard(sku: str, name: str, price: float):
 Locals computed only from props or constants (`step = max(1, row_height)`) are computed in the browser as well, when a
 reactive part of the component uses them. This works when their expression is something the browser can compute: props,
 other such locals, literals, browser-safe builtins and pure helper functions from the same file. A local assigned more
-than once, or one that calls the server, is computed only during server rendering.
+than once, or one that calls the server, is computed only during server rendering: markup that changes in the browser
+can't use it, and `lynpy check` says so (`total is computed when the server renders <Cart> ...`). Keep such a value
+in `state()` instead.
 
 ## Event Handlers (Two Pythonic Styles)
 
@@ -48,13 +50,71 @@ than once, or one that calls the server, is computed only during server renderin
        try:
            tasks = create_task(draft)
            draft = ""
-       except Exception as ex:
-           err = ex.message
+       except RpcError as ex:  # the server refused it: ex.status and str(ex), see below
+           err = str(ex)
    ```
+3. **A server function directly**: `<button onClick={refresh}>` calls `refresh()` on the server (it takes no
+   arguments then).
+
+Handler code is ordinary Python, compiled to JavaScript with Python's meaning: assignments to state names update the
+state, other names are locals of the handler (scoped as Python scopes them), and `try` with several `except`
+clauses, unpacking, swaps (`xs[i], xs[j] = xs[j], xs[i]`), loops, keyword arguments and nested `def`s all work. Any
+Python name can be used, `new`, `default` and `this` included. [Browser stdlib](browser-stdlib.md#statements-in-browser-code)
+lists the statements and methods; anything else is a compile error with its line from `lynpy check`, `compile` and
+`serve`, never JavaScript that fails in the page. An island whose code still throws while the page hydrates is
+reported (`report(err, component, "hydrating")`) and the page's other islands keep working.
+
+`<textarea value={text}>` works like `<input value={...}>`: the server renders the value as the textarea's content,
+and the browser keeps it in step with the state.
+
+### Sharing code between handlers
+
+A function written inside the component runs in the browser, so handlers can share validation without a network
+round trip:
+
+```python
+def save_title(title: str) -> str:      # module level, called by a handler: an RPC
+    if not title.strip():
+        raise RpcError("Title is required", 400)   # validate on the server too
+    return title.strip()
+
+def Board():
+    title = state("")
+    error = state("")
+
+    def validate_title(t):              # inside the component: runs in the browser
+        t = t.strip()
+        if not t:
+            return "Title is required"
+        if len(t) > 80:
+            return "Too long"
+        return ""
+
+    def add():
+        error = validate_title(title)
+        if not error:
+            save_title(title)
+
+    return <div><input value={title} onInput={lambda e: (title := e.target.value)} />
+        <button onClick={add}>Add</button><p>{error}</p></div>
+```
+
+A module-level function is shared with the server instead: a handler that calls it calls the server (see below), and
+markup that changes calls it in the browser only when no handler calls it. Keep the server's check as well: browser
+code can be skipped by anyone.
 
 ## Direct Server RPCs (Zero `async`/`await`)
 
-Calling any lowercase function in the same `.lynpy` file from an event handler registers it in `ServerRegistry` and compiles the browser call to `await __lyn.callServer("fn_name", [...])` automatically.
+Calling any lowercase function in the same `.lynpy` file from an event handler registers it in `ServerRegistry` and compiles the browser call to `await __lyn.callServer("fn_name", [...])` automatically. A handler can call only this file's functions; one from another `.lynpy` file is a compile error (call it from a function of this file).
+
+`RpcError` is available in every `.lynpy` file without an import: `raise RpcError("Not found", 404)` answers the call
+with that status, and in the handler it is raised as an `RpcError` (`except RpcError as ex:`, `str(ex)`,
+`ex.status`).
+
+Each call's result is applied when its response arrives. Calls the user starts quickly one after another (`last =
+bump_counter()` on every click) run at the same time and can finish in any order, so the last response to arrive
+wins, not the last click. Where only the latest call should count, use `call()` below: it drops a response that a
+newer call has replaced.
 
 ## Reactive `call()` Wrapper
 

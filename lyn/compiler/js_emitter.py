@@ -1,5 +1,8 @@
 """Emits minimal, tree-shaken JavaScript for interactive components in a .lynpy file.
 Static components emit 0 bytes of JavaScript.
+
+Everything browser code uses must compile: a helper, module constant or component local it needs that the browser
+can't have is a CompileError where it is used, with the reason, rather than a name left undefined in the page.
 """
 
 from __future__ import annotations
@@ -9,9 +12,13 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..errors import CompileError
 from .analyzer import CallSpec, ComponentDef, FileAnalysis, FunctionDef, is_browser_pure_expr
 from .py_emitter import IslandPlan
-from .py_to_js import PyToJs
+from .py_to_js import PyToJs, js_local
+
+# Decorators that keep a function on the server (its browser copy would skip them)
+_SERVER_DECORATED = "it has a decorator, which the browser can't apply"
 
 
 @dataclass
@@ -20,6 +27,40 @@ class JsEmitResult:
     used_modules: list[str] = field(default_factory=list)
     used_py: list[str] = field(default_factory=list)
     component_js: dict[str, str] = field(default_factory=dict)
+
+
+def _module_bindings(tree: ast.Module) -> tuple[dict[str, ast.expr], dict[str, str]]:
+    """Module-level constants (a name assigned once, at the top level) and the reason each other top-level name
+    isn't available to browser code."""
+    stores: dict[str, int] = {}
+    values: dict[str, ast.expr] = {}
+    reasons: dict[str, str] = {}
+    for st in tree.body:
+        if isinstance(st, (ast.Import, ast.ImportFrom)):
+            for alias in st.names:
+                name = (alias.asname or alias.name).split(".")[0]
+                reasons[name] = f"{name} is imported by this file: only server code can use it"
+                stores[name] = stores.get(name, 0) + 1
+            continue
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            stores[st.name] = stores.get(st.name, 0) + 1
+            if isinstance(st, ast.ClassDef):
+                reasons[st.name] = f"{st.name} is a class: classes aren't supported in browser code"
+            continue
+        for n in ast.walk(st):
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                stores[n.id] = stores.get(n.id, 0) + 1
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            values[st.targets[0].id] = st.value
+        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+            values[st.target.id] = st.value
+    consts: dict[str, ast.expr] = {}
+    for name, count in stores.items():
+        if name in values and count == 1:
+            consts[name] = values[name]
+        elif name not in reasons:
+            reasons[name] = f"{name} is assigned more than once at the top of the file: only server code can use it"
+    return consts, reasons
 
 
 class JsEmitter:
@@ -32,15 +73,84 @@ class JsEmitter:
         self._used_props: set[str] = set()
         self._used_fns: set[str] = set()
         self._referenced_components: set[str] = set()
+        self._file = analysis.file
+        self._consts, self._module_reasons = _module_bindings(analysis.ast_tree)
+        self._fn_by_name = {fn.name: fn for fn in analysis.functions}
+        self._server_fns = {fn.name for fn in analysis.functions if fn.called_from_handlers}
+        self._browser_fns: set[str] = set()
+        self._unavailable: dict[str, str] = dict(self._module_reasons)
+        for fn in analysis.functions:
+            if fn.called_from_handlers:
+                continue
+            reason = self._server_only_reason(fn)
+            if reason is None:
+                self._browser_fns.add(fn.name)
+            else:
+                self._unavailable[fn.name] = f"{fn.name}() runs only on the server: {reason}"
+        for name in self._browser_fns | self._server_fns:
+            self._unavailable.pop(name, None)
+        self._fn_args = {fn.name: fn.ast_node.args for fn in analysis.functions}
+        # Helpers and constants compiled for the browser (name -> JS), as browser code first needs them
+        self._compiled: dict[str, str] = {}
+        self._compiling: set[str] = set()
+
+    @staticmethod
+    def _server_only_reason(fn: FunctionDef) -> str | None:
+        for attr, what in (("route", "@route"), ("auth", "@auth"), ("service", "@service"), ("admin", "@admin"),
+                           ("rate_limit", "@rate_limit")):
+            if getattr(fn, attr) is not None:
+                return f"it has {what}"
+        if fn.permissions:
+            return "it has @permission"
+        from .analyzer import Analyzer
+
+        if not all(Analyzer._is_cache_decorator(d) for d in fn.ast_node.decorator_list):
+            return _SERVER_DECORATED
+        return None
+
+    # --- shared pieces ---
+
+    def _trans(self, *, async_ok: bool = False, **kwargs: Any) -> PyToJs:
+        return PyToJs(
+            jsx_nodes=self._analysis.jsx_nodes,
+            browser_fns=self._browser_fns,
+            file=self._file,
+            fn_args=self._fn_args,
+            module_consts=set(self._consts),
+            require=self._require,
+            async_ok=async_ok,
+            **kwargs,
+        )
+
+    def _parse(self, code: str, line: int) -> ast.expr:
+        tree = ast.parse(code, mode="eval")
+        ast.increment_lineno(tree, max(0, int(line or 1) - 1))
+        return tree.body
+
+    def _require(self, name: str, node: ast.AST | None) -> None:
+        """Compiles the helper or constant `name` for the browser, which code at `node` uses; a CompileError there
+        if it can't be."""
+        if name in self._compiled or name in self._compiling:
+            return
+        self._compiling.add(name)
+        try:
+            if name in self._consts:
+                js = self._emit_const(name)
+            else:
+                js = self._emit_browser_helper(self._fn_by_name[name])
+        except CompileError as inner:
+            what = name if name in self._consts else f"{name}()"
+            raise CompileError(
+                f"browser code uses {what}, which can't run in the browser: line {inner.line}: {inner.raw_message}",
+                file=self._file,
+                line=getattr(node, "lineno", 1) if node is not None else 1,
+                col=(getattr(node, "col_offset", 0) if node is not None else 0) + 1,
+            ) from inner
+        finally:
+            self._compiling.discard(name)
+        self._compiled[name] = js
 
     def emit(self) -> JsEmitResult:
-        server_fns: set[str] = set()
-        browser_fns: set[str] = set()
-        for fn in self._analysis.functions:
-            if fn.called_from_handlers:
-                server_fns.add(fn.name)
-            elif fn.can_run_in_browser:
-                browser_fns.add(fn.name)
         component_names = {c.name for c in self._analysis.components}
         comp_by_name = {c.name: c for c in self._analysis.components}
 
@@ -48,28 +158,35 @@ class JsEmitter:
 
         island_chunks: list[str] = []
         for comp_name, plan in self._island_plans.items():
-            js = self._emit_island(plan, server_fns, browser_fns, component_names)
+            js = self._emit_island(plan, component_names)
             self._component_js[comp_name] = js
             island_chunks.append(js)
 
         # Emit client component templates for any same-file stateless components rendered inside dynamic blocks
-        for cname in sorted(self._referenced_components):
-            cdef = comp_by_name.get(cname)
-            # One with a guard or another decorator stays on the server: the browser would skip it, and show the markup.
-            guarded = cdef is not None and (cdef.auth or cdef.rate_limit or cdef.permissions or cdef.ast_node.decorator_list)
-            if cdef is not None and not cdef.is_interactive and not guarded:
-                parts.append(self._emit_client_component_template(cdef, browser_fns, component_names))
+        done: set[str] = set()
+        while todo := sorted(self._referenced_components - done):
+            for cname in todo:
+                done.add(cname)
+                cdef = comp_by_name.get(cname)
+                # One with a guard or another decorator stays on the server: the browser would skip it, and show the markup.
+                guarded = cdef is not None and (cdef.auth or cdef.rate_limit or cdef.permissions or cdef.ast_node.decorator_list)
+                if cdef is not None and not cdef.is_interactive and not guarded:
+                    parts.append(self._emit_client_component_template(cdef, component_names))
 
         parts.extend(island_chunks)
 
-        # Pure Python helpers compiled to JS (`__pe.fn.<name>`): those the code above calls, and the ones they call.
-        # One that only server code uses stays there, with whatever key or rule is written in it.
-        helpers: dict[str, str] = {}
-        while missing := self._used_fns - helpers.keys():
-            for fn in self._analysis.functions:
-                if fn.name in missing:
-                    helpers[fn.name] = self._emit_browser_helper(fn, browser_fns)
-        parts[:0] = [helpers[fn.name] for fn in self._analysis.functions if fn.name in helpers]
+        # Pure Python helpers and module constants compiled to JS (`__pe.fn.<name>`): those the code above uses, and
+        # the ones they use, in the file's order (a constant may call a helper above it, as it does in Python).
+        order = [st for st in self._analysis.ast_tree.body]
+        names_in_order: list[str] = []
+        for st in order:
+            if isinstance(st, ast.FunctionDef):
+                names_in_order.append(st.name)
+            elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                names_in_order.append(st.targets[0].id)
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                names_in_order.append(st.target.id)
+        parts[:0] = [self._compiled[n] for n in dict.fromkeys(names_in_order) if n in self._compiled]
 
         return JsEmitResult(
             js_code="\n".join(parts),
@@ -78,41 +195,59 @@ class JsEmitter:
             component_js=self._component_js,
         )
 
-    def _emit_browser_helper(self, fn: FunctionDef, browser_fns: set[str]) -> str:
-        params = [p.name for p in fn.params]
-        trans = PyToJs(
-            jsx_nodes=self._analysis.jsx_nodes,
-            browser_fns=browser_fns,
-            locals_set=set(params),
-        )
-        body = trans.emit_statements(fn.ast_node.body, return_last=False)
+    def _emit_browser_helper(self, fn: FunctionDef) -> str:
+        trans = self._trans(component_names={c.name for c in self._analysis.components}, unavailable=self._unavailable)
+        trans._server_fns = set(self._server_fns)
+        params, prelude = trans._signature(fn.ast_node.args, fn.ast_node)
+        body = prelude + trans.emit_body(fn.ast_node.body, return_last=False, args=fn.ast_node.args)
         self._merge_usage(trans)
         return f"__pe.fn.{fn.name} = function({', '.join(params)}) {{ {body} }};"
 
-    def _emit_client_component_template(
-        self, comp: ComponentDef, browser_fns: set[str], component_names: set[str]
-    ) -> str:
+    def _emit_const(self, name: str) -> str:
+        trans = self._trans(component_names={c.name for c in self._analysis.components}, unavailable=self._unavailable)
+        trans._server_fns = set(self._server_fns)
+        js = trans.emit_expr(self._consts[name])
+        self._merge_usage(trans)
+        return f"__pe.fn.{name} = {js};"
+
+    def _emit_client_component_template(self, comp: ComponentDef, component_names: set[str]) -> str:
         prop_vars = {p.name for p in comp.params} | {"children"}
-        trans = PyToJs(
-            jsx_nodes=self._analysis.jsx_nodes,
-            prop_vars=prop_vars,
-            browser_fns=browser_fns,
-            component_names=component_names,
+        trans = self._trans(
+            prop_vars=prop_vars, component_names=component_names, unavailable=self._unavailable
         )
-        body = trans.emit_statements(comp.ast_node.body, return_last=False)
+        trans._server_fns = set(self._server_fns)
+        try:
+            body = trans.emit_body(comp.ast_node.body, return_last=False)
+        except CompileError as inner:
+            raise CompileError(
+                f"<{comp.name}> is rendered by browser code (in markup that changes), so it must run in the browser: "
+                f"{inner.raw_message}",
+                file=self._file,
+                line=inner.line,
+                col=inner.col,
+            ) from inner
         self._merge_usage(trans)
         return (
             f"(__pe.comps = __pe.comps || {{}})[{json.dumps(comp.name)}] = "
             f"{{ name: {json.dumps(comp.name)}, render: (s, p) => {{ {body} }} }};"
         )
 
-    def _emit_island(
-        self,
-        plan: IslandPlan,
-        server_fns: set[str],
-        browser_fns: set[str],
-        component_names: set[str],
-    ) -> str:
+    def _component_unavailable(self, comp: ComponentDef, browser_names: set[str]) -> dict[str, str]:
+        """Why each of the component's other locals can't be read by its browser code."""
+        out = dict(self._unavailable)
+        for st in comp.ast_node.body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for n in ast.walk(st):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id not in browser_names:
+                    out[n.id] = (
+                        f"{n.id} is computed when the server renders <{comp.name}> (it is assigned more than once, "
+                        "or from something the browser doesn't have), so the browser can't recompute it for markup "
+                        f"that changes. Keep it in state() ({n.id} = state(...)) or compute it in the markup"
+                    )
+        return out
+
+    def _emit_island(self, plan: IslandPlan, component_names: set[str]) -> str:
         comp = plan.component
         self._used_props: set[str] = set()
 
@@ -132,24 +267,29 @@ class JsEmitter:
         # Props and constants the browser recomputes itself, in source order so each may use the ones before.
         static_vars: dict[str, ast.AST] = {}
         for sl in comp.static_locals:
-            if is_browser_pure_expr(sl.expr_node, prop_vars | set(static_vars), browser_fns):
+            if is_browser_pure_expr(sl.expr_node, prop_vars | set(static_vars) | set(self._consts), self._browser_fns):
                 static_vars[sl.name] = sl.expr_node
         derived_vars = {**static_vars, **{d.name: d.expr_node for d in comp.derived_vars}}
         local_handlers = {lh.name: lh.node for lh in comp.local_handlers}
         call_runners = {cs.vars["run"]: idx for idx, cs in enumerate(comp.call_specs) if "run" in cs.vars}
+        browser_names = state_vars | set(derived_vars) | set(local_handlers) | set(call_runners)
+        for cs in comp.call_specs:
+            browser_names.update(cs.vars.values())
+        unavailable = self._component_unavailable(comp, browser_names)
 
-        def make_trans() -> PyToJs:
-            return PyToJs(
-                jsx_nodes=self._analysis.jsx_nodes,
+        def make_trans(async_ok: bool = False) -> PyToJs:
+            t = self._trans(
+                async_ok=async_ok,
                 state_vars=state_vars,
                 derived_vars=derived_vars,
                 prop_vars=prop_vars,
                 local_handlers=local_handlers,
                 call_runners=call_runners,
-                server_fns=server_fns,
-                browser_fns=browser_fns,
+                server_fns=self._server_fns,
                 component_names=component_names,
+                unavailable=unavailable,
             )
+            return t
 
         def_fields: list[str] = []
 
@@ -178,9 +318,10 @@ class JsEmitter:
         if plan.events:
             ev_entries: list[str] = []
             for ev in plan.events:
-                t = make_trans()
-                tree = ast.parse(ev["code"], mode="eval")
-                res = t.emit_handler_fn(tree.body, default_param="el" if ev["event"] == "mount" else "e")
+                t = make_trans(async_ok=True)
+                res = t.emit_handler_fn(
+                    self._parse(ev["code"], ev.get("line", 1)), default_param="el" if ev["event"] == "mount" else "e"
+                )
                 self._merge_usage(t)
                 ev_entries.append(f"{{ el: {ev['el']}, event: {json.dumps(ev['event'])}, fn: {res['code']} }}")
             def_fields.append(f"events: [{', '.join(ev_entries)}]")
@@ -190,8 +331,7 @@ class JsEmitter:
             txt_entries: list[str] = []
             for tb in plan.texts:
                 t = make_trans()
-                tree = ast.parse(tb["code"], mode="eval")
-                expr_js = t.emit_expr(tree.body)
+                expr_js = t.emit_expr(self._parse(tb["code"], tb.get("line", 1)))
                 self._merge_usage(t)
                 txt_entries.append(f"{json.dumps(str(tb['slot']))}: (s, p) => ({expr_js})")
             def_fields.append(f"texts: {{ {', '.join(txt_entries)} }}")
@@ -201,8 +341,7 @@ class JsEmitter:
             attr_entries: list[str] = []
             for ab in plan.attrs:
                 t = make_trans()
-                tree = ast.parse(ab["code"], mode="eval")
-                expr_js = t.emit_expr(tree.body)
+                expr_js = t.emit_expr(self._parse(ab["code"], ab.get("line", 1)))
                 self._merge_usage(t)
                 attr_entries.append(
                     f"{{ el: {ab['el']}, attr: {json.dumps(ab['attr'])}, fn: (s, p) => ({expr_js}) }}"
@@ -215,8 +354,7 @@ class JsEmitter:
             blk_entries: list[str] = []
             for bb in plan.blocks:
                 t = make_trans()
-                tree = ast.parse(bb["code"], mode="eval")
-                expr_js = t.emit_expr(tree.body)
+                expr_js = t.emit_expr(self._parse(bb["code"], bb.get("line", 1)))
                 self._merge_usage(t)
                 blk_entries.append(f"{json.dumps(str(bb['slot']))}: (s, p) => ({expr_js})")
             def_fields.append(f"blocks: {{ {', '.join(blk_entries)} }}")
@@ -249,17 +387,15 @@ class JsEmitter:
         fields = [f"vars: {json.dumps(vars_dict)}"]
 
         if cs.is_callback and isinstance(cs.target_node, ast.Lambda):
-            t = make_trans()
+            t = make_trans(async_ok=True)
             cb = cs.target_node
-            params = [a.arg for a in cb.args.args]
-            for pn in params:
-                t.locals.add(pn)
+            params = t._params(cb.args, cb)
             arg_list = ", ".join(["s", "p", *params])
             body_js = f"return {t.emit_expr(cb.body)};"
             self._merge_usage(t)
             fields.append(f"fn: async ({arg_list}) => {{ {body_js} }}")
 
-            default_lazy = bool(params)
+            default_lazy = bool(cb.args.args)
             if "lazy" in cs.options:
                 tl = make_trans()
                 fields.append(f"lazy: (s, p) => ({tl.emit_expr(cs.options['lazy']['node'])})")
@@ -301,3 +437,6 @@ class JsEmitter:
         self._used_fns.update(trans.used_fns)
         self._used_modules.update(trans.used_modules)
         self._referenced_components.update(trans.used_components)
+
+
+__all__ = ["JsEmitter", "JsEmitResult", "js_local"]

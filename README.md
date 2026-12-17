@@ -35,7 +35,7 @@ That's the whole model:
 
 - **Finished HTML on first paint.** Components render on the server in Python, so search engines and slow networks see full markup immediately.
 - **Zero JS on static pages.** Static `.lynpy` components ship 0 bytes of JavaScript. Interactive islands tree-shake only the `__pe.py` helpers and runtime modules they actually use.
-- **Direct Server Functions (RPC) with Zero `async`/`await`.** Calling a lowercase Python function from an event handler automatically emits an async RPC (`POST /_lyn/rpc`) with typed argument coercion, CSRF checks, `@auth` guards, `@rate_limit`, and `@service` offload.
+- **Direct Server Functions (RPC) with Zero `async`/`await`.** Calling a lowercase Python function from an event handler automatically emits an async RPC (`POST /_lyn/rpc`) with typed argument checking (`int`/`float`/`str`/`bool`/`list`/`dict`, `None` only when `Optional`; HTTP 400 otherwise), CSRF checks, `@auth` guards, `@rate_limit`, and `@service` offload.
 
 ## Quickstart
 

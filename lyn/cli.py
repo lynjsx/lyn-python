@@ -201,7 +201,13 @@ class Cli:
         hot = not bool(opts.get("no-hot"))
         split_role = opts.get("split") or opts.get("only")
 
-        app = App.from_config(target, hot=hot)
+        try:
+            app = App.from_config(target, hot=hot)
+        except CompileError as exc:
+            # A file that doesn't compile or load: its file:line, as `lynpy check` prints it, not a traceback
+            print(str(exc), file=sys.stderr)
+            print("Fix it and run lynpy serve again (lynpy check lists every problem).", file=sys.stderr)
+            return 1
         if split_role:
             os.environ["LYN_SPLIT_ROLE"] = str(split_role)
             print(f"Lyn split service role: {split_role}")

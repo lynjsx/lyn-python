@@ -221,8 +221,8 @@ def Demo():
     )
 """
         cf = FileCompiler.compile_source(src, file="shadow_demo.lynpy")
-        self.assertIn("const __lv_p of", cf.js_code)
-        self.assertIn("__pe.py.getitem(__lv_p", cf.js_code)
+        self.assertIn("const $p of", cf.js_code)
+        self.assertIn("__pe.py.getitem($p", cf.js_code)
         script = f"""
 const __pe = {{
   py: {{
@@ -258,7 +258,7 @@ def HandlerDemo():
     )
 """
         cf = FileCompiler.compile_source(src, file="handler_demo.lynpy")
-        self.assertIn("(s, p, __hp_p, extra) =>", cf.js_code)
+        self.assertIn("(s, p, $p, extra) =>", cf.js_code)
 
 
 if __name__ == "__main__":
