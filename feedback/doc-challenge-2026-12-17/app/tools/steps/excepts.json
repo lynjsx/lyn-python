@@ -1,0 +1,2 @@
+[{"nav":"http://127.0.0.1:9230/exp/excepts"},
+ {"eval":"document.getElementById('go').click(); await new Promise(r=>setTimeout(r,300)); return [...document.querySelectorAll('#o li')].map(l=>l.textContent);"}]

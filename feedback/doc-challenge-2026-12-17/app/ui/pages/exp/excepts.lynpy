@@ -1,0 +1,35 @@
+def Excepts():
+    out = state([])
+
+    def go():
+        r = []
+        try:
+            sorted([1, "a"])
+            r.append("no error")
+        except TypeError:
+            r.append("TypeError (single clause)")
+        try:
+            sorted([1, "a"])
+            r.append("no error")
+        except ValueError:
+            r.append("ValueError")
+        except TypeError:
+            r.append("TypeError")
+        try:
+            x = {"a": 1}["zz"]
+            r.append("no KeyError, got " + repr(x))
+        except KeyError:
+            r.append("KeyError")
+        try:
+            y = [1][5]
+            r.append("no IndexError, got " + repr(y))
+        except IndexError:
+            r.append("IndexError")
+        try:
+            z = 1 / 0
+            r.append("no ZeroDivisionError, got " + repr(z))
+        except ZeroDivisionError:
+            r.append("ZeroDivisionError")
+        out = r
+
+    return <div><button id="go" onClick={go}>go</button><ol id="o">{[<li key={i}>{x}</li> for i, x in enumerate(out)]}</ol></div>

@@ -1,0 +1,183 @@
+# Nested state: lists of records with nested lists. Add/remove/reorder/edit, keyed, client validation,
+# derived stats computed in the browser and on the server, compared.
+START = [
+    {"id": 1, "name": "Todo", "cards": [
+        {"id": 11, "title": "Write docs", "tags": ["docs", "p1"], "est": 1.5},
+        {"id": 12, "title": "Ship 0.3", "tags": ["release"], "est": 3},
+    ]},
+    {"id": 2, "name": "Doing", "cards": [{"id": 21, "title": "Parity tests", "tags": [], "est": 0.25}]},
+    {"id": 3, "name": "Done", "cards": []},
+]
+
+
+def parse_tags(text: str) -> list:
+    out = []
+    for raw in text.replace(";", ",").split(","):
+        t = raw.strip().lower()
+        if not t or t in out:
+            continue
+        if len(t) > 12:
+            t = t[:12]
+        out.append(t)
+    return out
+
+
+def validate_title(title: str, existing: list) -> str:
+    t = title.strip()
+    if t == "":
+        return "Title is required"
+    if len(t) > 40:
+        return f"Title is {len(t)} characters, max 40"
+    if t.lower() in [x.lower() for x in existing]:
+        return f"Duplicate title: {t}"
+    if t[0].isdigit():
+        return "Title cannot start with a digit"
+    return ""
+
+
+def stats(lists: list) -> dict:
+    total = 0
+    est = 0
+    tags = {}
+    for lst in lists:
+        for c in lst["cards"]:
+            total += 1
+            est += c["est"]
+            for t in c["tags"]:
+                tags[t] = tags.get(t, 0) + 1
+    top = sorted(tags.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    return {"total": total, "est": f"{est:.2f}", "tags": [f"{k}×{v}" for k, v in top],
+            "per_list": [f"{l['name']}:{len(l['cards'])}" for l in lists]}
+
+
+def save_board(lists: list) -> dict:
+    seen = set()
+    for lst in lists:
+        for c in lst["cards"]:
+            if c["id"] in seen:
+                raise RpcError(f"duplicate card id {c['id']}", 422)
+            seen.add(c["id"])
+            err = validate_title(c["title"], [])
+            if err:
+                raise RpcError(err, 422)
+    return {"saved": True, "stats": stats(lists)}
+
+
+def Board():
+    Page.title("Board")
+    lists = state(START)
+    next_id = state(100)
+    draft = state("")
+    draft_tags = state("")
+    target = state(1)
+    error = state("")
+    server_stats = state(None)
+    info = stats(lists)
+
+    def add_card():
+        idx = -1
+        for i, l in enumerate(lists):
+            if l["id"] == target:
+                idx = i
+                break
+        if idx < 0:
+            error = "No such list"
+            return
+        err = validate_title(draft, [c["title"] for c in lists[idx]["cards"]])
+        if err:
+            error = err
+            return
+        card = {"id": next_id, "title": draft.strip(), "tags": parse_tags(draft_tags), "est": 1}
+        lists = [({**l, "cards": l["cards"] + [card]} if i == idx else l) for i, l in enumerate(lists)]
+        next_id = next_id + 1
+        draft = ""
+        draft_tags = ""
+        error = ""
+
+    def remove_card(list_id, card_id):
+        lists = [({**l, "cards": [c for c in l["cards"] if c["id"] != card_id]} if l["id"] == list_id else l) for l in lists]
+
+    def move(list_id, card_id, delta):
+        acc = []
+        for l in lists:
+            if l["id"] != list_id:
+                acc.append(l)
+                continue
+            cards = list(l["cards"])
+            i = [c["id"] for c in cards].index(card_id)
+            j = i + delta
+            if 0 <= j < len(cards):
+                cards[i], cards[j] = cards[j], cards[i]
+            acc.append({**l, "cards": cards})
+        lists = acc
+
+    def shift(list_id, card_id):
+        card = None
+        src = -1
+        for i, l in enumerate(lists):
+            for c in l["cards"]:
+                if c["id"] == card_id:
+                    card = c
+                    src = i
+        if card is None:
+            return
+        dst = (src + 1) % len(lists)
+        out = []
+        for i, l in enumerate(lists):
+            cards = [c for c in l["cards"] if c["id"] != card_id]
+            if i == dst:
+                cards = [card] + cards
+            out.append({**l, "cards": cards})
+        lists = out
+
+    def rename(list_id, card_id, value):
+        lists = [({**l, "cards": [({**c, "title": value} if c["id"] == card_id else c) for c in l["cards"]]} if l["id"] == list_id else l) for l in lists]
+
+    def bump(list_id, card_id):
+        lists = [({**l, "cards": [({**c, "est": c["est"] * 2 + 0.1} if c["id"] == card_id else c) for c in l["cards"]]} if l["id"] == list_id else l) for l in lists]
+
+    def save():
+        try:
+            res = save_board(lists)
+            server_stats = res["stats"]
+            error = ""
+        except Exception as ex:
+            error = ex.message
+
+    return (
+        <main>
+            <h1>Board · {info["total"]} cards · est {info["est"]}</h1>
+            <p id="tags">{", ".join(info["tags"]) or "no tags"}</p>
+            <p id="per">{" | ".join(info["per_list"])}</p>
+            <div class="form">
+                <input id="title" value={draft} onInput={lambda e: (draft := e.target.value)} />
+                <input id="tagsin" value={draft_tags} onInput={lambda e: (draft_tags := e.target.value)} />
+                <select id="target" onChange={lambda e: (target := int(e.target.value))}>
+                    {[<option key={l["id"]} value={l["id"]} selected={l["id"] == target}>{l["name"]}</option> for l in lists]}
+                </select>
+                <button id="add" onClick={add_card}>Add</button>
+                <button id="save" onClick={save}>Save to server</button>
+                {<p id="error" class="err">{error}</p> if error else None}
+                {<p id="srvstats">{str(server_stats)}</p> if server_stats else None}
+                <p id="clientstats">{str(info)}</p>
+            </div>
+            <div class="lists">
+                {[<section key={l["id"]} class="list" data-list={l["id"]}>
+                    <h2>{l["name"]} ({len(l["cards"])})</h2>
+                    {<p class="empty">empty</p> if not l["cards"] else None}
+                    <ul>
+                        {[<li key={c["id"]} data-card={c["id"]}>
+                            <input class="rename" value={c["title"]} onChange={lambda e: rename(l["id"], c["id"], e.target.value)} />
+                            <span class="est">{c["est"]}</span>
+                            {[<em key={t}>#{t}</em> for t in c["tags"]]}
+                            <button class="up" onClick={lambda: move(l["id"], c["id"], -1)}>↑</button>
+                            <button class="down" onClick={lambda: move(l["id"], c["id"], 1)}>↓</button>
+                            <button class="shift" onClick={lambda: shift(l["id"], c["id"])}>→</button>
+                            <button class="bump" onClick={lambda: bump(l["id"], c["id"])}>×2</button>
+                            <button class="rm" onClick={lambda: remove_card(l["id"], c["id"])}>✕</button>
+                        </li> for c in l["cards"]]}
+                    </ul>
+                </section> for l in lists]}
+            </div>
+        </main>
+    )

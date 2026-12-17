@@ -1,0 +1,14 @@
+def Swap():
+    xs = state([1, 2, 3])
+    log = state("")
+
+    def go():
+        cards = list(xs)
+        i = 1
+        j = 0
+        ok = 0 <= j < len(cards)
+        cards[i], cards[j] = cards[j], cards[i]
+        xs = cards
+        log = f"ok={ok} cards={cards}"
+
+    return <div><button onClick={go}>go</button><p id="xs">{str(xs)}</p><p id="log">{log}</p></div>

@@ -1,0 +1,60 @@
+def parse_csv(text: str) -> list:
+    rows = []
+    row = []
+    field = ""
+    i = 0
+    in_q = False
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if in_q:
+            if c == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    field += '"'
+                    i += 1
+                else:
+                    in_q = False
+            else:
+                field += c
+        else:
+            if c == '"':
+                in_q = True
+            elif c == ",":
+                row.append(field)
+                field = ""
+            elif c == "\n":
+                row.append(field)
+                rows.append(row)
+                row = []
+                field = ""
+            elif c == "\r":
+                pass
+            else:
+                field += c
+        i += 1
+    if field != "" or len(row) > 0:
+        row.append(field)
+        rows.append(row)
+    return rows
+
+
+def first_neg(nums: list):
+    for x in nums:
+        if x is None:
+            continue
+        if x < 0:
+            return x
+    return None
+
+
+def Helpers():
+    text = state('a,"b ""q"",c",d\n1,"x\ny",3')
+    rows = parse_csv(text)
+    neg = first_neg([1, None, 2, -3, -4])
+    return (
+        <section>
+            <textarea value={text} onInput={lambda e: (text := e.target.value)}></textarea>
+            <pre id="out">{str(rows)}</pre>
+            <p id="neg">{neg}</p>
+        </section>
+    )

@@ -1,0 +1,4 @@
+def Nan():
+    v = state(float("nan"))
+    w = state(float("inf"))
+    return <p id="n">{v} {w} <button onClick={lambda: (v := 1)}>x</button></p>

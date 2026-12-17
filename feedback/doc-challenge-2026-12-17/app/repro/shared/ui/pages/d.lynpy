@@ -1,0 +1,227 @@
+def h_add(a, b):
+    return a + b
+
+
+def h_div(a, b):
+    return a / b
+
+
+def h_floordiv(a, b):
+    return a // b
+
+
+def h_mod(a, b):
+    return a % b
+
+
+def h_pow(a, b):
+    return a ** b
+
+
+def h_mul(a, b):
+    return a * b
+
+
+def h_str(a, b):
+    return str(a)
+
+
+def h_repr(a, b):
+    return repr(a)
+
+
+def h_len(a, b):
+    return len(a)
+
+
+def h_rev(a, b):
+    return a[::-1]
+
+
+def h_slice(a, b):
+    return a[b[0]:b[1]]
+
+
+def h_index(a, b):
+    return a[b]
+
+
+def h_upper(a, b):
+    return a.upper()
+
+
+def h_lower(a, b):
+    return a.lower()
+
+
+def h_title(a, b):
+    return a.title()
+
+
+def h_capitalize(a, b):
+    return a.capitalize()
+
+
+def h_strip(a, b):
+    return a.strip()
+
+
+def h_split(a, b):
+    return a.split() if b is None else a.split(b)
+
+
+def h_splitlines(a, b):
+    return a.splitlines()
+
+
+def h_isdigit(a, b):
+    return a.isdigit()
+
+
+def h_isalpha(a, b):
+    return a.isalpha()
+
+
+def h_isspace(a, b):
+    return a.isspace()
+
+
+def h_zfill(a, b):
+    return a.zfill(b)
+
+
+def h_find(a, b):
+    return a.find(b)
+
+
+def h_count(a, b):
+    return a.count(b)
+
+
+def h_replace(a, b):
+    return a.replace(b[0], b[1])
+
+
+def h_round(a, b):
+    return round(a) if b is None else round(a, b)
+
+
+def h_int(a, b):
+    return int(a)
+
+
+def h_float(a, b):
+    return float(a)
+
+
+def h_f2(a, b):
+    return f"{a:.2f}"
+
+
+def h_fcomma(a, b):
+    return f"{a:,}"
+
+
+def h_fpct(a, b):
+    return f"{a:.1%}"
+
+
+def h_f02d(a, b):
+    return f"{a:02d}"
+
+
+def h_fcomma2(a, b):
+    return f"{a:,.2f}"
+
+
+def h_pfmt(a, b):
+    return "%s|%5.1f" % (a, b)
+
+
+def h_sorted(a, b):
+    return sorted(a)
+
+
+def h_sorted_key(a, b):
+    return sorted(a, key=lambda r: (r["p"], r["n"]))
+
+
+def h_sorted_len(a, b):
+    return sorted(a, key=len, reverse=True)
+
+
+def h_minmax(a, b):
+    return [min(a), max(a)]
+
+
+def h_sum(a, b):
+    return sum(a)
+
+
+def h_eq(a, b):
+    return a == b
+
+
+def h_lt(a, b):
+    return a < b
+
+
+def h_in(a, b):
+    return a in b
+
+
+def h_bool(a, b):
+    return bool(a)
+
+
+def h_join(a, b):
+    return b.join(a)
+
+
+def h_abs(a, b):
+    return abs(a)
+
+
+def h_keys(a, b):
+    d = dict(a)
+    d["z"] = 0
+    del d[b]
+    d[b] = 1
+    return list(d.keys())
+
+
+def h_dictstr(a, b):
+    return str(a)
+
+
+def h_comp(a, b):
+    return [x * 2 for x in a if x % 2 == 0]
+
+
+def h_dictcomp(a, b):
+    return {str(k): v for k, v in a}
+
+
+def h_enum(a, b):
+    return [f"{i}:{x}" for i, x in enumerate(a, 1)]
+
+
+def h_zip(a, b):
+    return list(zip(a, b))
+
+
+def h_range(a, b):
+    return list(range(a, b[0], b[1]))
+
+
+def h_intkeys(a, b):
+    return [k for k in a]
+
+
+def h_fmt_any(a, b):
+    return format(a, b)
+
+
+def D():
+    x = state(1)
+    return <div><button onClick={lambda: (x := x + 1)}>+</button>{h_add(x, x)} {h_div(x, x)} {h_floordiv(x, x)} {h_mod(x, x)} {h_pow(x, x)} {h_mul(x, x)} {h_str(x, x)} {h_repr(x, x)} {h_len(x, x)} {h_rev(x, x)} {h_slice(x, x)} {h_index(x, x)} {h_upper(x, x)} {h_lower(x, x)} {h_title(x, x)} {h_capitalize(x, x)} {h_strip(x, x)} {h_split(x, x)} {h_splitlines(x, x)} {h_isdigit(x, x)} {h_isalpha(x, x)} {h_isspace(x, x)} {h_zfill(x, x)} {h_find(x, x)} {h_count(x, x)} {h_replace(x, x)} {h_round(x, x)} {h_int(x, x)} {h_float(x, x)} {h_f2(x, x)} {h_fcomma(x, x)} {h_fpct(x, x)} {h_f02d(x, x)} {h_fcomma2(x, x)} {h_pfmt(x, x)} {h_sorted(x, x)} {h_sorted_key(x, x)} {h_sorted_len(x, x)} {h_minmax(x, x)} {h_sum(x, x)} {h_eq(x, x)} {h_lt(x, x)} {h_in(x, x)} {h_bool(x, x)} {h_join(x, x)} {h_abs(x, x)} {h_keys(x, x)} {h_dictstr(x, x)} {h_comp(x, x)} {h_dictcomp(x, x)} {h_enum(x, x)} {h_zip(x, x)} {h_range(x, x)} {h_intkeys(x, x)} {h_fmt_any(x, x)}</div>

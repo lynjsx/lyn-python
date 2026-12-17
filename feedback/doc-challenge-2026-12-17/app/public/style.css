@@ -1,0 +1,7 @@
+body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+header { background: #1e293b; border-bottom: 1px solid #334155; padding: 14px 24px; display: flex; gap: 16px; align-items: center; }
+header a { color: #93c5fd; text-decoration: none; font-weight: 600; }
+main { max-width: 820px; margin: 32px auto; padding: 0 20px; }
+.card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 24px; }
+button { background: #2563eb; color: white; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
+input { background: #0f172a; border: 1px solid #475569; color: #f8fafc; padding: 8px 12px; border-radius: 6px; }

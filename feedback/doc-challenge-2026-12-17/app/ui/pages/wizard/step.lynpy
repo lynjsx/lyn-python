@@ -1,0 +1,48 @@
+def Step(n: int):
+    Page.title(f"Wizard step {n}")
+    data, status, error, loading, run = call("/api/wizard/0", method="POST")
+    name = state("")
+    email = state("")
+    plan = state("free")
+    seats = state("1")
+    tags_text = state("")
+    local_err = state("")
+    step = state(n)
+
+    def submit(e):
+        e.preventDefault()
+        local_err = ""
+        body = {}
+        if step == 1:
+            if len(name.strip()) < 2:
+                local_err = "Name needs 2+ characters"
+                return
+            if "@" not in email or email.startswith("@") or email.endswith("@"):
+                local_err = "Email looks wrong"
+                return
+            body = {"name": name, "email": email}
+        elif step == 2:
+            if not seats.strip().isdigit():
+                local_err = "Seats must be a whole number"
+                return
+            body = {"plan": plan, "seats": int(seats)}
+        else:
+            parts = [t.strip() for t in tags_text.split(",")]
+            body = {"tags": [t for t in parts if t]}
+        run(f"/api/wizard/{step}", body)
+
+    return (
+        <main>
+            <h1 id="h">Step {n} of 3</h1>
+            <form id="f" onSubmit={submit}>
+                {<div><input id="name" value={name} onInput={lambda e: (name := e.target.value)} /><input id="email" value={email} onInput={lambda e: (email := e.target.value)} /></div> if n == 1 else None}
+                {<div><select id="plan" onChange={lambda e: (plan := e.target.value)}>{[<option key={p} value={p}>{p}</option> for p in ["free", "team", "enterprise", "bogus"]]}</select><input id="seats" value={seats} onInput={lambda e: (seats := e.target.value)} /></div> if n == 2 else None}
+                {<input id="tags" value={tags_text} onInput={lambda e: (tags_text := e.target.value)} /> if n == 3 else None}
+                <button id="go" type="submit" disabled={loading}>Next</button>
+            </form>
+            <p id="local">{local_err}</p>
+            <p id="status">{status}</p>
+            <p id="err">{error if error is not None else ""}</p>
+            {<p id="next"><a id="nextlink" href={data["next"]}>continue to {data["next"]}</a></p> if status == "success" and data else None}
+        </main>
+    )

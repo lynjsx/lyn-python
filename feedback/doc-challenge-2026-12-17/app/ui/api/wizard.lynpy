@@ -1,0 +1,66 @@
+# Wizard state lives on the server (Cache), keyed by a random cookie.
+import secrets
+from lyn import Cache, Response, RpcError
+
+STEPS = {1: ["name", "email"], 2: ["plan", "seats"], 3: ["tags"]}
+
+
+def wiz_key(request) -> tuple:
+    sid = request.cookies.get("wiz")
+    fresh = False
+    if not sid or len(sid) != 32 or not all(ch in "0123456789abcdef" for ch in sid):
+        sid = secrets.token_hex(16)
+        fresh = True
+    return sid, fresh
+
+
+@route("/api/wizard/{step}", method="POST")
+def wizard_save(step: int, request):
+    if step not in STEPS:
+        raise RpcError(f"no step {step}", 404)
+    sid, fresh = wiz_key(request)
+    data = Cache.get(f"wiz:{sid}") or {"done": []}
+    for s in range(1, step):
+        if s not in data["done"]:
+            raise RpcError(f"complete step {s} first", 409)
+    body = request.json if isinstance(request.json, dict) else {}
+    errors = {}
+    if step == 1:
+        name = str(body.get("name", "")).strip()
+        email = str(body.get("email", "")).strip()
+        clean = validate({"name": name, "email": email}, {"name": "required|string|min:2|max:40", "email": "required|email"})
+        data.update(clean)
+    elif step == 2:
+        clean = validate({"plan": body.get("plan"), "seats": body.get("seats")}, {"plan": "required|in:free,team,enterprise", "seats": "required|integer|min:1|max:500"})
+        if clean["plan"] == "free" and int(clean["seats"]) > 3:
+            errors["seats"] = "free plan allows at most 3 seats"
+        if errors:
+            raise RpcError("invalid", 422)
+        data["plan"] = clean["plan"]
+        data["seats"] = int(clean["seats"])
+    elif step == 3:
+        tags = body.get("tags")
+        if not isinstance(tags, list) or len(tags) > 10:
+            raise RpcError("tags must be a list of at most 10", 422)
+        data["tags"] = [str(t)[:20] for t in tags]
+    if step not in data["done"]:
+        data["done"].append(step)
+    Cache.put(f"wiz:{sid}", data, ttl=3600)
+    headers = {"set-cookie": f"wiz={sid}; Path=/; HttpOnly; SameSite=Lax"} if fresh else {}
+    nxt = f"/wizard/step/{step + 1}" if step < 3 else "/wizard/done"
+    return Response.json({"ok": True, "next": nxt, "done": data["done"]}, headers=headers)
+
+
+@route("/api/wizard-summary", method="GET")
+def wizard_summary(request):
+    sid, fresh = wiz_key(request)
+    if fresh:
+        return {"empty": True}
+    return Cache.get(f"wiz:{sid}") or {"empty": True}
+
+
+@route("/api/wizard-reset", method="POST")
+def wizard_reset(request):
+    sid, fresh = wiz_key(request)
+    Cache.forget(f"wiz:{sid}")
+    return {"ok": True}

@@ -1,0 +1,36 @@
+# Nine levels of nested components, each with its own conditional and children.
+
+def L9(n: int, label: str):
+    return <span class={"odd" if n % 2 else "even"} data-n={n}>L9:{label}:{n}</span>
+
+
+def L8(n: int, label: str):
+    return <em>{<L9 n={n} label={label} /> if n >= 0 else <b>neg</b>}</em>
+
+
+def L7(n: int, label: str):
+    return <i><L8 n={n} label={label + "7"} /></i>
+
+
+def L6(n: int, label: str):
+    return <u>{[<L7 key={k} n={n + k} label={label} /> for k in range(2)]}</u>
+
+
+def L5(n: int, label: str):
+    return <small>{<L6 n={n} label={label} /> if label else <s>nolabel</s>}</small>
+
+
+def L4(n: int, label: str, children=None):
+    return <section class="l4"><L5 n={n} label={label} />{children}</section>
+
+
+def L3(n: int, label: str, children=None):
+    return <article><L4 n={n} label={label}>{children}</L4></article>
+
+
+def L2(n: int, label: str, children=None):
+    return <div class="l2"><L3 n={n * 2} label={label}>{children}</L3></div>
+
+
+def L1(n: int, label: str, children=None):
+    return <div class="l1"><L2 n={n} label={label}><b class="kid">{children}</b></L2></div>

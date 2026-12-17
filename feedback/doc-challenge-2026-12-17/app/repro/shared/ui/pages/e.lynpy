@@ -1,0 +1,123 @@
+def run_case(op: str, a, b):
+    if op == "add":
+        return a + b
+    elif op == "div":
+        return a / b
+    elif op == "floordiv":
+        return a // b
+    elif op == "mod":
+        return a % b
+    elif op == "pow":
+        return a ** b
+    elif op == "mul":
+        return a * b
+    elif op == "str":
+        return str(a)
+    elif op == "repr":
+        return repr(a)
+    elif op == "len":
+        return len(a)
+    elif op == "rev":
+        return a[::-1]
+    elif op == "slice":
+        return a[b[0]:b[1]]
+    elif op == "index":
+        return a[b]
+    elif op == "upper":
+        return a.upper()
+    elif op == "lower":
+        return a.lower()
+    elif op == "title":
+        return a.title()
+    elif op == "capitalize":
+        return a.capitalize()
+    elif op == "strip":
+        return a.strip()
+    elif op == "split":
+        return a.split() if b is None else a.split(b)
+    elif op == "splitlines":
+        return a.splitlines()
+    elif op == "isdigit":
+        return a.isdigit()
+    elif op == "isalpha":
+        return a.isalpha()
+    elif op == "isspace":
+        return a.isspace()
+    elif op == "zfill":
+        return a.zfill(b)
+    elif op == "find":
+        return a.find(b)
+    elif op == "count":
+        return a.count(b)
+    elif op == "replace":
+        return a.replace(b[0], b[1])
+    elif op == "round":
+        return round(a) if b is None else round(a, b)
+    elif op == "int":
+        return int(a)
+    elif op == "float":
+        return float(a)
+    elif op == "f2":
+        return f"{a:.2f}"
+    elif op == "fcomma":
+        return f"{a:,}"
+    elif op == "fpct":
+        return f"{a:.1%}"
+    elif op == "f02d":
+        return f"{a:02d}"
+    elif op == "fcomma2":
+        return f"{a:,.2f}"
+    elif op == "pfmt":
+        return "%s|%5.1f" % (a, b)
+    elif op == "sorted":
+        return sorted(a)
+    elif op == "sorted_key":
+        return sorted(a, key=lambda r: (r["p"], r["n"]))
+    elif op == "sorted_len":
+        return sorted(a, key=len, reverse=True)
+    elif op == "minmax":
+        return [min(a), max(a)]
+    elif op == "sum":
+        return sum(a)
+    elif op == "eq":
+        return a == b
+    elif op == "lt":
+        return a < b
+    elif op == "in":
+        return a in b
+    elif op == "bool":
+        return bool(a)
+    elif op == "join":
+        return b.join(a)
+    elif op == "abs":
+        return abs(a)
+    elif op == "keys":
+        d = dict(a)
+        d["z"] = 0
+        del d[b]
+        d[b] = 1
+        return list(d.keys())
+    elif op == "dictstr":
+        return str(a)
+    elif op == "comp":
+        return [x * 2 for x in a if x % 2 == 0]
+    elif op == "dictcomp":
+        return {str(k): v for k, v in a}
+    elif op == "enum":
+        return [f"{i}:{x}" for i, x in enumerate(a, 1)]
+    elif op == "zip":
+        return list(zip(a, b))
+    elif op == "range":
+        return list(range(a, b[0], b[1]))
+    elif op == "intkeys":
+        return [k for k in a]
+    elif op == "fmt_any":
+        return format(a, b)
+    else:
+        return f"unknown op {op}"
+
+
+
+def E():
+    x = state(1)
+    return <div><button onClick={lambda: (x := x + 1)}>+</button>{run_case("add", x, x)}</div>

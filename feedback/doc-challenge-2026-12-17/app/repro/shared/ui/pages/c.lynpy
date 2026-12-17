@@ -1,0 +1,11 @@
+def inner(x: int) -> int:
+    try:
+        return int(x) * 2
+    except ValueError:
+        return -1
+
+
+def C():
+    n = state(1)
+    d = inner(n)
+    return <div><button onClick={lambda: (n := n + 1)}>+</button><p>{d}</p></div>

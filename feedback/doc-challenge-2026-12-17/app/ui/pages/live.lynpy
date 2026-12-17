@@ -1,0 +1,59 @@
+# Realtime feed shared by every visitor; concurrency/rapid clicks.
+from lyn import Cache
+
+_FEED = []
+_COUNT = {"n": 0}
+
+
+def list_feed() -> list:
+    return list(_FEED[-20:])
+
+
+def post_feed(text: str) -> list:
+    t = str(text)[:200]
+    _FEED.append({"id": len(_FEED) + 1, "text": t})
+    live_notify("feed", {"action": "post", "id": len(_FEED)})
+    return list_feed()
+
+
+def bump_counter() -> int:
+    _COUNT["n"] += 1
+    return _COUNT["n"]
+
+
+def atomic_counter() -> int:
+    return Cache.increment("doc:counter", by=1, ttl=3600)
+
+
+def Live():
+    Page.title("Live")
+    feed = live("feed", list_feed())
+    draft = state("")
+    clicks = state(0)
+    last = state(0)
+    last_atomic = state(0)
+
+    def send():
+        if draft.strip():
+            feed = post_feed(draft)
+            draft = ""
+
+    def hit():
+        clicks = clicks + 1
+        last = bump_counter()
+
+    def hit_atomic():
+        last_atomic = atomic_counter()
+
+    return (
+        <main>
+            <input id="draft" value={draft} onInput={lambda e: (draft := e.target.value)} />
+            <button id="send" onClick={send}>Send</button>
+            <ul id="feed">{[<li key={f["id"]}>{f["text"]}</li> for f in feed]}</ul>
+            <button id="hit" onClick={hit}>hit</button>
+            <button id="hita" onClick={hit_atomic}>hit atomic</button>
+            <p id="clicks">{clicks}</p>
+            <p id="last">{last}</p>
+            <p id="lasta">{last_atomic}</p>
+        </main>
+    )

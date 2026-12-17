@@ -1,0 +1,15 @@
+from lyn import Storage, UploadedFile, RpcError
+
+
+@route("/api/upload", method="POST")
+def upload_attachment(file, note: str = ""):
+    if not isinstance(file, UploadedFile):
+        raise RpcError("Missing file upload", 400)
+    file.validate(
+        max_bytes=2 * 1024 * 1024,
+        allowed_types=["image/*", "application/pdf", "text/plain"],
+        extensions=["png", "jpg", "jpeg", "webp", "pdf", "txt"],
+    )
+    key = Storage.disk("local").put(f"attachments/{file.safe_name()}", file)
+    return {"ok": True, "key": key, "filename": file.filename, "detected": file.detected_type,
+            "declared": file.content_type, "note": note, "url": Storage.disk("local").url(key)}

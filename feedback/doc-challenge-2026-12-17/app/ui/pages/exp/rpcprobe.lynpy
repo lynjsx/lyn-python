@@ -1,0 +1,8 @@
+def who(x: int, request=None):
+    return {"x": x, "req": type(request).__name__, "cookies": dict(request.cookies) if request is not None else None}
+
+def RpcProbe():
+    out = state("")
+    def go():
+        out = str(who(5))
+    return <div><button onClick={go}>go</button><p>{out}</p></div>

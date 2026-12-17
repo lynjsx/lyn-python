@@ -1,0 +1,8 @@
+[{"nav":"http://127.0.0.1:9230/about"},
+ {"eval":"window.__m=1; const a=document.createElement('a'); a.href='/render'; a.id='zz'; a.textContent='x'; document.querySelector('main').appendChild(a); a.click(); await new Promise(r=>setTimeout(r,2000)); return [location.pathname, window.__m, document.title, typeof window.__lyn, document.querySelector('meta[name=lyn-navigation]')&&document.querySelector('meta[name=lyn-navigation]').content];"},
+ {"sleep":1000},
+ {"eval":"return [location.pathname, window.__m, document.title];"},
+ {"nav":"http://127.0.0.1:9230/about"},
+ {"eval":"window.__m=5; document.querySelector('header a[href=\"/\"]').dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,button:0})); await new Promise(r=>setTimeout(r,2000)); return [location.pathname, window.__m, document.title];"},
+ {"sleep":1000},
+ {"eval":"return [location.pathname, window.__m, document.title];"}]

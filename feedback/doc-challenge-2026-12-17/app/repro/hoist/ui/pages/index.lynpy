@@ -1,0 +1,9 @@
+def make() -> list:
+    return [1, 2, 3]
+
+
+DATA = make()
+
+
+def Index():
+    return <p>{len(DATA)}</p>

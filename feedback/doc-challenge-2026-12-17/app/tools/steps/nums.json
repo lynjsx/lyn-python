@@ -1,0 +1,4 @@
+[{"nav":"http://127.0.0.1:9230/exp/nums"},
+ {"eval":"const W=ms=>new Promise(r=>setTimeout(r,ms)); const q=s=>document.querySelector(s); const read=()=>[...document.querySelectorAll('#v li')].map(l=>l.textContent); const ssr=read(); q('#t').click(); await W(300); const br=read(); document.querySelectorAll('.add')[0].click(); await W(100); document.querySelectorAll('.add')[1].click(); await W(100); document.querySelectorAll('.add')[1].click(); await W(200); return {ssr,br,badge:q('#badge').textContent, badgeHTML:q('#badge').innerHTML};"},
+ {"nav":"http://127.0.0.1:9230/exp/nan"},
+ {"eval":"return document.querySelector('#n').textContent;"}]

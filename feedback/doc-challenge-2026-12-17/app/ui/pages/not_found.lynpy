@@ -1,0 +1,3 @@
+def NotFound():
+    Page.title("Not here")
+    return <section id="nf"><h1>404 custom</h1><p>Nothing at {Page.path()}</p></section>

@@ -1,0 +1,11 @@
+def FConv():
+    s = state("hi")
+    t = state("a\nb")
+    return (
+        <div>
+            <button onClick={lambda: (s := s + "!")}>go</button>
+            <p id="r">{f"{s!r}|{s!s}|{len(s)!r}"}</p>
+            <textarea id="ta" value={t} onInput={lambda e: (t := e.target.value)}></textarea>
+            <textarea id="tb">{t}</textarea>
+        </div>
+    )

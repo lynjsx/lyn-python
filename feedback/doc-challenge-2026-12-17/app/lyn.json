@@ -1,0 +1,10 @@
+{
+  "sources": [
+    "ui"
+  ],
+  "pages": "ui/pages",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "public": "public",
+  "bootstrap": "bootstrap.py"
+}

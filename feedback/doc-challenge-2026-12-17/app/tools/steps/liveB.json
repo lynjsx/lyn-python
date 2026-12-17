@@ -1,0 +1,3 @@
+[{"nav":"http://127.0.0.1:9230/live"},
+ {"sleep":2000},
+ {"eval":"const q=s=>document.querySelector(s); const typ=(el,v)=>{el.value=v; el.dispatchEvent(new Event('input',{bubbles:true}));}; typ(q('#draft'),'hello from B <i>x</i> 😀'); q('#send').click(); await new Promise(r=>setTimeout(r,800)); const t0=performance.now(); for(let i=0;i<50;i++){ q('#hit').click(); } for(let i=0;i<50;i++){ q('#hita').click(); } await new Promise(r=>setTimeout(r,4000)); return {feed:[...document.querySelectorAll('#feed li')].map(l=>l.textContent), clicks:q('#clicks').textContent, last:q('#last').textContent, lasta:q('#lasta').textContent, ms:performance.now()-t0};"}]

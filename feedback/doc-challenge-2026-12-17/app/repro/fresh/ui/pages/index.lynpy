@@ -1,0 +1,32 @@
+import platform
+from datetime import datetime
+
+def greet_server(name: str) -> str:
+    clean = str(name).strip() or "Pythonista"
+    return f"Hello {clean} from Python {platform.python_version()} at {datetime.now().strftime('%H:%M:%S')}!"
+
+def Index():
+    Page.title("Welcome to lyn-python")
+    count = state(0)
+    name = state("Python Dev")
+    reply = state("")
+
+    def inc():
+        count += 1
+
+    def say_hi():
+        reply = greet_server(name)
+
+    return (
+        <section class="card">
+            <h1>Welcome to lyn-python</h1>
+            <p>Clicked <strong>{count}</strong> times.</p>
+            <button onClick={inc}>Increment</button>
+            <hr />
+            <div style="display:flex;gap:8px;margin-top:12px">
+                <input value={name} onInput={lambda e: (name := e.target.value)} />
+                <button onClick={say_hi}>Call Python Server</button>
+            </div>
+            {<p>{reply}</p> if reply != "" else None}
+        </section>
+    )

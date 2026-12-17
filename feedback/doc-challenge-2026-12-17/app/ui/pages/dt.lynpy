@@ -1,0 +1,9 @@
+def make_dt_rows() -> list:
+    names = ["Zoë", "adam", "Émile", "bob", "😀 smile", "<b>bold</b>", "ångström", "Ölaf", "zed", "Ábel"]
+    return [{"id": i, "name": f"{names[i % len(names)]} {i}", "price": ((i * 37) % 200) - 50 + (i % 3) * 0.5, "qty": (i * 13) % 7} for i in range(1, 2001)]
+
+
+def Dt():
+    rows = make_dt_rows()
+    columns = [{"key": "name", "label": "Name"}, {"key": "price", "label": "Price"}, {"key": "qty", "label": "Qty"}]
+    return <DataTable rows={rows} columns={columns} title="Products" per_page={10} />
