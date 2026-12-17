@@ -36,10 +36,13 @@ secret. Sessions and `LocalDisk` signed URLs use separate keys derived from the
 secret (`Auth.derived_key("session")`, `Auth.derived_key("storage")`), so neither signature works for the other.
 Tokens without an expiry are refused.
 
-Attach the session middleware to hydrate `req.user` automatically from a cookie, and set the cookie with
-`Auth.session_cookie()`, which is `HttpOnly`, `SameSite=Lax` and `Secure` by default:
+Pages, endpoints and server functions see the user signed in with the `lyn_session` cookie as `request.user` and
+`Auth.user()` (the user `@auth` checks) without any middleware. Attach the session middleware when middleware of
+your own must see `req.user` too, or the cookie has another name. Set the cookie with `Auth.session_cookie()`, which
+is `HttpOnly`, `SameSite=Lax` and `Secure` by default:
 
 ```python
+# bootstrap.py: under `lynpy serve` (and in an entry file that calls App.from_config), `app` is the App
 app.use(Auth.session_middleware(cookie_name="lyn_session"))
 
 # after a successful login, in an endpoint:
@@ -177,3 +180,33 @@ url = Auth.oauth_authorize_url(
     code_challenge=pkce["challenge"],
 )
 ```
+
+## Middleware and app setup under `lynpy serve`
+
+`lynpy serve` runs no entry file of yours, so the app setup goes in the bootstrap file (lyn.json's `"bootstrap"`,
+usually `bootstrap.py`). It runs once when the project loads, before any request, with two names already set:
+
+- `app`: the `App` that serves the project. `app.use(...)`, `app.admin(...)` and the other `App` methods work there;
+  the bootstrap file runs before the App object exists, so what it does to `app` is applied as soon as it does.
+- `project`: the `Project` (its config, routes and server functions).
+
+```python
+# bootstrap.py
+from lyn import Auth, Env, Live
+
+Auth.set_secret(Env.require("LYN_APP_SECRET"))
+Live.channel("feed")
+
+def timing(req, next_fn):
+    res = next_fn(req)
+    res.headers["server-timing"] = "app"
+    return res
+
+app.use(timing)
+app.use(Auth.session_middleware())
+```
+
+The same file serves `lynpy serve` and production (`App.from_config(".")` in a WSGI or ASGI entry file runs it too).
+Under `lynpy serve`, saving the bootstrap file (or changing lyn.json's `"bootstrap"`) runs it again on the next
+request; the middleware the previous run added is removed first, so it isn't added twice. Registrations by name
+(`Live.channel`, `Storage.register`, `Admin.register`) are simply made again.

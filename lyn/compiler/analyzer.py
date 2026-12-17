@@ -17,6 +17,7 @@ from typing import Any
 from ..errors import CompileError
 from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode
 from .jsx_parser import JsxParser
+from .py_to_js import EXCEPTIONS
 
 EVENT_ATTR_RE = re.compile(r"^on[A-Z]")
 
@@ -96,7 +97,17 @@ BROWSER_SAFE_BUILTINS: frozenset[str] = frozenset(
         "isAllowed",
         "navigate",
         "__lyn_jsx__",
+        "ascii",
+        "chr",
+        "ord",
+        "hex",
+        "oct",
+        "bin",
+        "isinstance",
+        "type",
+        "print",
     }
+    | EXCEPTIONS
 )
 
 
@@ -294,6 +305,8 @@ class FileAnalysis:
     components: list[ComponentDef]
     functions: list[FunctionDef]
     top_level_code: str
+    # The module-level statements other than defs, in order (top_level_code is their source)
+    top_level_stmts: list[ast.stmt] = field(default_factory=list)
 
 
 class Analyzer:
@@ -435,6 +448,7 @@ class Analyzer:
             components=self._components,
             functions=self._functions,
             top_level_code=top_code,
+            top_level_stmts=[s for s in top_level_stmts if self._slice(s)],
         )
 
     def _slice(self, node: ast.AST | None) -> str:
@@ -978,6 +992,10 @@ class Analyzer:
                 local_assigned.add(n.id)
             elif isinstance(n, ast.ExceptHandler) and n.name:
                 local_assigned.add(n.name)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not def_node:
+                local_assigned.add(n.name)
+            elif isinstance(n, ast.arg):
+                local_assigned.add(n.arg)
 
         for n in ast.walk(def_node):
             if isinstance(n, (ast.Import, ast.ImportFrom, ast.Global, ast.Await, ast.Yield, ast.YieldFrom)):
@@ -1025,6 +1043,10 @@ class Analyzer:
                     try:
                         tree = ast.parse(attr.value, mode="eval")
                         self._scan_calls_for_server(tree, fn_by_name, comp)
+                        # onClick={save}: the file's function is what the click calls
+                        if isinstance(tree.body, ast.Name) and tree.body.id in fn_by_name:
+                            fn_by_name[tree.body.id].called_from_handlers = True
+                            comp.uses_server = True
                     except SyntaxError:
                         pass
             for child in jnode.children:

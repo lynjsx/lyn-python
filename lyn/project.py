@@ -17,6 +17,7 @@ from typing import Any
 
 from .compiler.analyzer import AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
 from .compiler.file_compiler import CompiledFile, FileCompiler
+from .compiler.py_emitter import compile_module
 from .config import Config
 from .errors import CompileError, LynError
 from .runtime.browser_runtime import BrowserRuntime
@@ -52,6 +53,53 @@ class EndpointRoute:
     fn_def: FunctionDef
 
 
+def _path_params_fit(param_defs: list[Any], values: dict[str, str]) -> bool:
+    """False when a path parameter annotated int, float or bool isn't one (`/users/abc` for `user_id: int`): that
+    route doesn't match the URL, which is then another route's or a 404."""
+    from .runtime.server_registry import coerce_argument, parse_annotation
+    from .errors import RpcError
+
+    for p in param_defs:
+        if p.name in values and parse_annotation(p.annotation)[0] in ("int", "float", "bool"):
+            try:
+                coerce_argument(p, values[p.name])
+            except RpcError:
+                return False
+    return True
+
+
+class _BootstrapApp:
+    """`app` in bootstrap.py: the App that serves the project (`lynpy serve`'s, or the one an entry file makes with
+    `App.from_config()`). The bootstrap file runs while the project loads, which is before that App exists, so what
+    is done to it then (`app.use(...)`, `app.admin(...)`) is kept and done when the App is made."""
+
+    def __init__(self, project: Project) -> None:
+        self._project = project
+
+    @property
+    def project(self) -> Project:
+        return self._project
+
+    def use(self, mw: Any) -> _BootstrapApp:
+        self._project._bootstrap_middlewares.append(mw)
+        if self._project.app is not None:
+            self._project.app._middlewares.append(mw)
+        return self
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        app = self._project.app
+        if app is not None:
+            return getattr(app, name)
+
+        def later(*args: Any, **kwargs: Any) -> _BootstrapApp:
+            self._project._bootstrap_calls.append((name, args, kwargs))
+            return self
+
+        return later
+
+
 class Project:
     @classmethod
     def from_config(cls, path: str | None = None) -> Project:
@@ -77,11 +125,29 @@ class Project:
         self.server_registry.auth_resolver = self.config.auth_resolver
         self.server_registry.config = self.config
         self._bootstrap_loaded = False
+        # The App serving this project (App.__init__ attaches it), and what the bootstrap file added to it: its
+        # middleware is taken out again when an edited bootstrap file runs anew (see _load_bootstrap).
+        self.app: Any = None
+        self._bootstrap_stamp: tuple[Any, ...] | None = None
+        self._config_stamp: tuple[int, int] | None = None
+        self._bootstrap_middlewares: list[Any] = []
+        self._bootstrap_calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
         self._lock = threading.RLock()
         self.refresh()
 
     def boot(self) -> None:
         self._load_bootstrap()
+
+    def attach_app(self, app: Any) -> None:
+        """Makes `app` the one bootstrap.py's `app` stands for: middleware the bootstrap file added with
+        `app.use()` before the App existed goes in now (first, in its order), and other calls on it are made."""
+        with self._lock:
+            self.app = app
+            for mw in self._bootstrap_middlewares:
+                app._middlewares.append(mw)
+            calls, self._bootstrap_calls = self._bootstrap_calls, []
+            for name, args, kwargs in calls:
+                getattr(app, name)(*args, **kwargs)
 
     def rel_path(self, file_path: str) -> str:
         root = self.config.root.rstrip(os.sep) + os.sep
@@ -295,20 +361,27 @@ class Project:
         params: dict[str, str] | None = None,
         request_path: str = "/",
         csrf_token: str | None = None,
+        request: Any = None,
     ) -> dict[str, Any]:
         Page.reset(path=request_path)
         ZIndex.reset()
         ContextStore.reset()
         ComponentContext.reset(resolver=self.resolve_component)
 
-        kwargs = self._build_route_kwargs(route.comp_def, params or {})
+        kwargs = self._build_route_kwargs(route.comp_def, params or {}, request)
         fn = getattr(route.mod, route.comp_def.name)
         content = fn(**kwargs)
 
-        # Wrap inside nested Layout.lynpy components (innermost -> outermost)
-        for layout_mod, layout_name in reversed(route.layouts):
+        # Wrap inside nested Layout.lynpy components (innermost -> outermost). With SPA navigation, each layout's
+        # children sit in a <lyn-slot> named after that layout, and the whole body in the slot "" (as PHP's renderer
+        # does): nav.js swaps what is inside the deepest layout both pages share, or the whole body when none is.
+        spa = self.config.navigation == "spa"
+        layout_keys = [self._layout_key(m, n) for m, n in route.layouts]
+        for (layout_mod, layout_name), key in zip(reversed(route.layouts), reversed(layout_keys)):
             layout_fn = getattr(layout_mod, layout_name)
-            content = layout_fn(children=content)
+            content = layout_fn(children=self._slot(key, content) if spa else content)
+        if spa and not str(content).lstrip().lower().startswith(("<!doctype", "<html")):
+            content = self._slot("", content)
 
         page_snap = Page.snapshot()
         if page_snap["redirect"]:
@@ -326,7 +399,7 @@ class Project:
             spa=(self.config.navigation == "spa"),
             hot=self.config.hmr_enabled(),
         )
-        html = self._wrap_document(str(content), page_snap, scripts, csrf_token=csrf_token)
+        html = self._wrap_document(str(content), page_snap, scripts, csrf_token=csrf_token, layouts=layout_keys)
         return {"html": html, "status": page_snap["status"], "islands": islands}
 
     def match_page(self, path: str) -> tuple[PageRoute, dict[str, str]] | None:
@@ -335,7 +408,8 @@ class Project:
             m = r.regex.match(clean)
             if m:
                 params = {name: m.group(i + 1) for i, name in enumerate(r.param_names)}
-                return r, params
+                if _path_params_fit(r.comp_def.params, params):
+                    return r, params
         return None
 
     def match_endpoint(self, method: str, path: str) -> tuple[EndpointRoute, dict[str, str]] | None:
@@ -347,7 +421,8 @@ class Project:
             m = r.regex.match(clean)
             if m:
                 params = {name: m.group(i + 1) for i, name in enumerate(r.param_names)}
-                return r, params
+                if _path_params_fit(r.fn_def.params, params):
+                    return r, params
         return None
 
     def resolve_component(self, name: str) -> tuple[types.ModuleType, str] | None:
@@ -360,17 +435,56 @@ class Project:
     # --- Internal helpers ---
 
     def _load_bootstrap(self) -> None:
-        if self._bootstrap_loaded:
-            return
-        self._bootstrap_loaded = True
-        if self.config.root not in sys.path:
-            sys.path.insert(0, self.config.root)
-        bp = self.config.bootstrap_path
-        if bp and os.path.isfile(bp):
+        """Runs the bootstrap file (lyn.json's `bootstrap`) once, and again whenever it is edited or lyn.json names
+        another one (the dev server calls this on every request). Its globals hold `app` (the App, see
+        _BootstrapApp) and `project`. Middleware a run added with `app.use()` is removed before the next run, so an
+        edited file doesn't stack a second copy; registries keyed by name (Live channels, Storage disks) are just
+        set again."""
+        with self._lock:
+            self._reread_bootstrap_setting()
+            bp = self.config.bootstrap_path
+            stamp = (bp, *self._file_stamp(bp)) if bp and os.path.isfile(bp) else None
+            if self._bootstrap_loaded and stamp == self._bootstrap_stamp:
+                return
+            self._bootstrap_loaded = True
+            self._bootstrap_stamp = stamp
+            if self.config.root not in sys.path:
+                sys.path.insert(0, self.config.root)
+            self._drop_bootstrap_middlewares()
+            if stamp is None:
+                return
             spec = importlib.util.spec_from_file_location("lyn_project_bootstrap", bp)
             if spec and spec.loader:
                 mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
+                mod.app = _BootstrapApp(self)  # type: ignore[attr-defined]
+                mod.project = self  # type: ignore[attr-defined]
+                try:
+                    spec.loader.exec_module(mod)
+                except BaseException:
+                    # Shown on this request; run again on the next one until it is fixed.
+                    self._bootstrap_stamp = None
+                    raise
+
+    def _reread_bootstrap_setting(self) -> None:
+        """Takes up a changed `bootstrap` key from lyn.json (the first look only notes the file's stamp)."""
+        cfg_file = os.path.join(self.config.root, "lyn.json")
+        if not os.path.isfile(cfg_file):
+            return
+        stamp = self._file_stamp(cfg_file)
+        if self._config_stamp is None or stamp == self._config_stamp:
+            self._config_stamp = stamp
+            return
+        self._config_stamp = stamp
+        try:
+            self.config.bootstrap = Config.load_file(self.config.root).bootstrap
+        except (OSError, ValueError):
+            pass  # a half-saved lyn.json: the setting it had stays
+
+    def _drop_bootstrap_middlewares(self) -> None:
+        old, self._bootstrap_middlewares = self._bootstrap_middlewares, []
+        self._bootstrap_calls = []
+        if self.app is not None and old:
+            self.app._middlewares[:] = [m for m in self.app._middlewares if not any(m is o for o in old)]
 
     def _discover_files(self) -> list[str]:
         found: list[str] = []
@@ -392,8 +506,19 @@ class Project:
     def _load_compiled_module(self, cf: CompiledFile) -> types.ModuleType:
         mod = types.ModuleType(cf.module_name)
         mod.__file__ = cf.file
-        code_obj = compile(cf.python_code, cf.file, "exec")
-        exec(code_obj, mod.__dict__)
+        code_obj = compile_module(cf.python_code, cf.file)
+        try:
+            exec(code_obj, mod.__dict__)
+        except Exception as exc:  # noqa: BLE001 - any error while the file loads is reported at its line
+            # The top-level code of the file failed (a NameError, an import that fails...): reported like a compile
+            # error, at the file's own line, instead of a traceback on every request.
+            line = 1
+            tb = exc.__traceback__
+            while tb is not None:
+                if tb.tb_frame.f_code.co_filename == cf.file:
+                    line = tb.tb_lineno
+                tb = tb.tb_next
+            raise CompileError(f"{type(exc).__name__}: {exc} (while loading the file)", file=cf.file, line=line) from exc
         return mod
 
     def _rebuild_tables(self) -> None:
@@ -594,18 +719,37 @@ class Project:
             p = p.rstrip("/")
         return p
 
-    def _build_route_kwargs(self, comp_def: ComponentDef, params: dict[str, str]) -> dict[str, Any]:
+    def _build_route_kwargs(
+        self, comp_def: ComponentDef, params: dict[str, str], request: Any = None
+    ) -> dict[str, Any]:
+        """A page's arguments: its path parameters, converted as endpoint arguments are, and a parameter named
+        `request` (the Request). Other parameters keep their defaults: a URL never sets them, so a visitor can't
+        turn on `def Report(show_all: bool = False)`; read the query string from `request.query` instead."""
+        from .runtime.server_registry import coerce_argument
+
         kwargs: dict[str, Any] = {}
         for p in comp_def.params:
+            if p.kind in ("rest", "keyrest") or p.name == "children":
+                continue
             if p.name in params:
-                val: Any = params[p.name]
-                if p.annotation == "int":
-                    try:
-                        val = int(val)
-                    except ValueError:
-                        pass
-                kwargs[p.name] = val
+                kwargs[p.name] = coerce_argument(p, params[p.name])
+            elif p.name == "request":
+                kwargs[p.name] = request
         return kwargs
+
+    def _layout_key(self, mod: Any, name: str) -> str:
+        """A layout's name in <lyn-slot data-pe-slot> and <meta name="lyn-layouts">: its file, relative to the pages
+        directory and without .lynpy, and the component ("layout:Layout", "admin/layout:Layout")."""
+        file = getattr(mod, "__file__", "") or ""
+        pages = str(self.config.pages_path or "")
+        rel = os.path.relpath(file, pages) if pages and file else file
+        if rel.endswith(".lynpy"):
+            rel = rel[: -len(".lynpy")]
+        return rel.replace(os.sep, "/") + ":" + name
+
+    @staticmethod
+    def _slot(key: str, content: Any) -> RawHtml:
+        return RawHtml(f'<lyn-slot data-pe-slot="{RawHtml.escape(key)}">{content}</lyn-slot>')
 
     def _wrap_document(
         self,
@@ -614,6 +758,7 @@ class Project:
         scripts: str,
         *,
         csrf_token: str | None = None,
+        layouts: list[str] | None = None,
     ) -> str:
         low = body_html.lstrip().lower()
         if low.startswith("<!doctype") or low.startswith("<html"):
@@ -629,7 +774,14 @@ class Project:
             if self.config.rpc_path != "/_lyn/rpc"
             else ""
         )
-        nav_meta = '<meta name="lyn-navigation" content="spa">' if self.config.navigation == "spa" else ""
+        nav_meta = (
+            '<meta name="lyn-navigation" content="spa">\n'
+            f'<meta name="lyn-layouts" content="{RawHtml.escape(",".join(layouts or []))}">\n'
+            f'<meta name="lyn-version" content="{BrowserRuntime.version()}">\n'
+            "<style>lyn-slot{display:contents}</style>"
+            if self.config.navigation == "spa"
+            else ""
+        )
         hmr_meta = '<meta name="lyn-hmr" content="/_lyn/hmr">' if self.config.hmr_enabled() else ""
         perms_meta = ""
         if Permissions.is_active():

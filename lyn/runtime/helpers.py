@@ -11,7 +11,7 @@ from ..auth import Auth
 from ..cache import Cache
 from ..db import Db
 from ..env import Env
-from ..errors import LynError, ValidationError
+from ..errors import LynError, RpcError, ValidationError
 from ..events import Events
 from ..mail import Mail
 from ..permissions import Permission, Permissions, is_allowed, isAllowed, permission
@@ -215,6 +215,9 @@ def validate(data: dict[str, Any], rules: dict[str, str | list[str]]) -> dict[st
 
 
 __all__ = [
+    # Errors a .lynpy file raises for the client: RpcError("message", 404) answers with that status
+    "RpcError",
+    "ValidationError",
     "Admin",
     "Permission",
     "Permissions",

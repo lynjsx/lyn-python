@@ -552,9 +552,10 @@ def raw_ep():
         # _normalize_path without leading / and with trailing /
         self.assertEqual(self.project._normalize_path("foo/bar/"), "/foo/bar")
 
-        # Nested layout + invalid int route kwarg swallowed
-        res_item = AppTester(self.app).get("/sub/item/notanint")
-        res_item.assert_ok().assert_see("root-layout").assert_see("sub-layout").assert_see("Item:notanint:x")
+        # Nested layout; a path segment that isn't the int the parameter is annotated with doesn't match the route
+        AppTester(self.app).get("/sub/item/notanint").assert_status(404)
+        res_item = AppTester(self.app).get("/sub/item/7")
+        res_item.assert_ok().assert_see("root-layout").assert_see("sub-layout").assert_see("Item:7:x")
 
         # @route on component + <!DOCTYPE html> passthrough
         res_full = AppTester(self.app).get("/custom-page/hi")
@@ -660,14 +661,17 @@ def raw_ep():
         self.assertIn("first", sse_text)
         self.assertIn(": ping", sse_text)
 
-        # Endpoint param injection: bad int, bad float, files, named file, keyreq, keyopt, Response return
+        # Endpoint param injection: bad int (no route), bad float (400), files, named file, keyreq, keyopt, Response return
+        upload = {"avatar": {"filename": "pic.png", "content_type": "image/png", "content": b"\x89PNG\r\n\x1a\n"}}
+        tester.post_multipart("/api/echo/notanint?ratio=2&kreq=kr", fields={}, files=upload).assert_status(404)
+        tester.post_multipart("/api/echo/5?ratio=badfloat&kreq=kr", fields={}, files=upload).assert_status(400)
         res_mp = tester.post_multipart(
-            "/api/echo/notanint?ratio=badfloat&flag=true&kreq=kr&kopt=custom",
+            "/api/echo/5?ratio=0.5&flag=true&kreq=kr&kopt=custom",
             fields={},
-            files={"avatar": {"filename": "pic.png", "content_type": "image/png", "content": b"\x89PNG\r\n\x1a\n"}},
+            files=upload,
             headers={"X-Extra": "1"},
         )
-        res_mp.assert_ok().assert_json_path("num", "notanint").assert_json_path("ratio", "badfloat").assert_json_path("flag", True).assert_json_path("has_req", True).assert_json_path("file_count", 1).assert_json_path("avatar", "pic.png").assert_json_path("kreq", "kr").assert_json_path("kopt", "custom")
+        res_mp.assert_ok().assert_json_path("num", 5).assert_json_path("ratio", 0.5).assert_json_path("flag", True).assert_json_path("has_req", True).assert_json_path("file_count", 1).assert_json_path("avatar", "pic.png").assert_json_path("kreq", "kr").assert_json_path("kopt", "custom")
 
         # Valid float + patch_json + rpc with custom headers
         res_patch = tester.patch_json("/api/echo/12", {"ratio": "3.25", "flag": "0", "kreq": "v"}, headers={"X-P": "1"})

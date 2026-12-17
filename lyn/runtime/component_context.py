@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import inspect
-import json
 from contextvars import ContextVar
 from typing import Any, Callable
+
+from .._json import dumps as json_dumps
 
 from ..errors import LynError
 from .raw_html import RawHtml
@@ -75,7 +76,7 @@ class ComponentContext:
         """JSON safe inside <script>: `<`, `>`, `&`, U+2028 and U+2029 as \\uXXXX, so no `</script>` or `<!--` can
         appear and end the block early or keep it from ending."""
         return (
-            json.dumps(data, default=str)
+            json_dumps(data)  # (NaN and ±Infinity as null: JSON.parse reads no other)
             .replace("<", "\\u003c")
             .replace(">", "\\u003e")
             .replace("&", "\\u0026")

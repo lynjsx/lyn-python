@@ -667,7 +667,8 @@ class HardeningRound2Test(unittest.TestCase):
             res = call(app, "POST", "/_lyn/rpc", {"content-type": "application/json", "x-lyn-rpc": "1"}, body)
             self.assertEqual(res.status, 400, raw)
         self.assertNotIn("other", rpc(app, "pay", ["nan"]).body_string)
-        self.assertEqual(json.loads(call(app, "GET", "/pay?amount=nan").body_string)["t"], "str")
+        # (an endpoint: "nan" isn't a float it accepts, as the RPC refuses NaN)
+        self.assertEqual(call(app, "GET", "/pay?amount=nan").status, 400)
 
     def test_h49_rules_check_the_type_they_are_given(self) -> None:
         for rule, value in {
@@ -1046,8 +1047,16 @@ class HardeningRound2Test(unittest.TestCase):
                 ("def Panel(n=0):\n    return <b>SECRET {n}</b>\n\n", "<Panel n={n} />"),
             ):
                 with self.subTest(guard=guard, use=use):
-                    cf = FileCompiler.compile_source(self.GUARD_DEFS + guard + "\n" + body + idx % use)
-                    self.assertNotIn("SECRET", cf.js_code)
+                    src = self.GUARD_DEFS + guard + "\n" + body + idx % use
+                    if use.startswith("<"):
+                        self.assertNotIn("SECRET", FileCompiler.compile_source(src).js_code)
+                        continue
+                    # A guarded function that markup changing in the browser calls: a compile error, not its code
+                    # (and not a bare call that fails in the page)
+                    with self.assertRaises(CompileError) as ctx:
+                        FileCompiler.compile_source(src)
+                    self.assertIn("price() runs only on the server", ctx.exception.raw_message)
+                    self.assertNotIn("SECRET", str(ctx.exception))
 
     def test_h45_middleware_sees_the_path_that_is_matched(self) -> None:
         app = self.app({

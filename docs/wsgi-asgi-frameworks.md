@@ -12,6 +12,24 @@ application = wsgi_app(".")
 # gunicorn wsgi:application -w 4 -b 0.0.0.0:8000
 ```
 
+`wsgi_app(".")` returns an `App`, and an `App` *is* a WSGI application: `App.from_config(".")` can be handed to any
+WSGI server directly, after adding middleware to it:
+
+```python
+# wsgi.py
+from lyn import App, Auth
+
+application = App.from_config(".")
+application.use(Auth.security_headers_middleware())
+# or, with the standard library only:
+#   from wsgiref.simple_server import make_server
+#   make_server("127.0.0.1", 8000, application).serve_forever()
+```
+
+Middleware and other setup that `lynpy serve` should use too belongs in `bootstrap.py`, where `app` is the App
+being served (see [Auth & Middleware](auth-and-middleware.md#middleware-and-app-setup-under-lynpy-serve)): every
+way of starting the app runs that file.
+
 ## 2. Standalone ASGI (Uvicorn / Hypercorn)
 
 ```python

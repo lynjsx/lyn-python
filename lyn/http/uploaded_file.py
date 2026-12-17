@@ -120,7 +120,11 @@ class UploadedFile:
             # The content must agree: a file whose bytes say HTML is refused even when sent as image/png.
             if detected is not None and not is_allowed(detected):
                 raise RpcError(f"File content is '{detected}', not an allowed type", 415)
-            if detected is None and any(t.startswith("image/") and t != "image/svg+xml" for t in allowed) and declared.startswith("image/"):
+            # Declared as an image (other than SVG, which is text), the bytes must be a known image format: a text
+            # file sent as image/png is refused even when text/plain is allowed too.
+            if declared.startswith("image/") and declared != "image/svg+xml" and not (
+                detected is not None and detected.startswith("image/") and detected != "image/svg+xml"
+            ):
                 raise RpcError("File content is not a recognized image", 415)
             if detected in ACTIVE_TYPES and detected not in allowed:
                 raise RpcError(f"File content is '{detected}', which is refused unless allowed by name", 415)

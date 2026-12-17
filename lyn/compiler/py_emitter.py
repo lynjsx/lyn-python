@@ -27,6 +27,41 @@ EVENT_ATTR_RE = re.compile(r"^on([A-Z].*)$")
 LYN_DECORATORS = frozenset({"route", "auth", "rate_limit", "service"})
 
 
+_LINE_MARK_RE = re.compile(r"^[ \t]*# lyn:line=(\d+):(\d+)$")
+
+
+def line_mark(node: ast.AST) -> str:
+    """A comment naming the .lynpy lines the code after it comes from: compile_module() gives the compiled code
+    those line numbers, so a traceback points at the user's line."""
+    line = getattr(node, "lineno", 1)
+    return f"# lyn:line={line}:{getattr(node, 'end_lineno', None) or line}"
+
+
+def compile_module(python_code: str, filename: str) -> Any:
+    """Compiles generated Python with each statement on its line in the .lynpy file (see line_mark): line i of the
+    generated code after a mark for lines a..b is line a + (i - mark - 1), at most b."""
+    lines = python_code.split("\n")
+    table: list[int] = []
+    base, start, end = 1, None, 1
+    for i, text in enumerate(lines, start=1):
+        m = _LINE_MARK_RE.match(text)
+        if m:
+            base, end, start = int(m.group(1)), int(m.group(2)), i + 1
+            table.append(base)
+            continue
+        table.append(base if start is None else min(base + (i - start), max(end, base)))
+    tree = ast.parse(python_code, filename=filename)
+    for node in ast.walk(tree):
+        if not hasattr(node, "lineno") or getattr(node, "lineno", None) is None:
+            continue
+        lo = table[min(node.lineno, len(table)) - 1]
+        end_lineno = getattr(node, "end_lineno", None) or node.lineno
+        hi = max(lo, table[min(end_lineno, len(table)) - 1])
+        node.lineno, node.end_lineno = lo, hi
+        node.col_offset, node.end_col_offset = 0, 0
+    return compile(tree, filename, "exec")
+
+
 def prop_line(component: str, prop: str) -> str:
     """The line that sends a prop to the browser; `keep_used_props` drops it again when no browser code reads it."""
     return f"if __LynCtx.json_safe({prop}): __lyn_props[{prop!r}] = {prop}  # {component}"
@@ -86,17 +121,25 @@ class PyEmitter:
             "",
         ]
 
-        if self._analysis.top_level_code.strip():
-            top = self._replace_jsx_in_python(self._analysis.top_level_code.strip(), None)
-            lines.append(top)
-            lines.append("")
-
+        # The module's statements, functions and components in the file's order, as Python runs it: a constant
+        # computed by a function defined above it works, as it does in Python (DATA = make() after def make()).
+        chunks: list[tuple[int, int, Any]] = []
+        for idx, st in enumerate(self._analysis.top_level_stmts):
+            chunks.append((st.lineno, idx, st))
         for fn in self._analysis.functions:
-            lines.append(self._emit_function(fn))
-            lines.append("")
-
+            chunks.append((fn.ast_node.lineno, 0, fn))
         for comp in self._analysis.components:
-            lines.append(self._emit_component(comp))
+            chunks.append((comp.ast_node.lineno, 0, comp))
+        if not self._analysis.top_level_stmts and self._analysis.top_level_code.strip():
+            lines.append(self._replace_jsx_in_python(self._analysis.top_level_code.strip(), None))
+        for _, _, item in sorted(chunks, key=lambda c: (c[0], c[1])):
+            if isinstance(item, ast.stmt):
+                lines.append(line_mark(item))
+                lines.append(self._replace_jsx_in_python(self._slice(item), None))
+            elif isinstance(item, FunctionDef):
+                lines.append(self._emit_function(item))
+            else:
+                lines.append(self._emit_component(item))
             lines.append("")
 
         return PyEmitResult(python_code="\n".join(lines), island_plans=self._island_plans)
@@ -126,11 +169,12 @@ class PyEmitter:
 
         sig = self._format_params(fn.params)
         ret_ann = f" -> {self._slice(fn.ast_node.returns)}" if fn.ast_node.returns else ""
+        parts.append(line_mark(fn.ast_node))
         parts.append(f"def {fn.name}({sig}){ret_ann}:")
         body_lines: list[str] = []
         for stmt in fn.ast_node.body:
             code = self._replace_jsx_in_python(self._slice(stmt), None)
-            body_lines.append(textwrap.indent(code, "    "))
+            body_lines.append(textwrap.indent(line_mark(stmt) + "\n" + code, "    "))
         if not body_lines:
             body_lines.append("    pass")
         parts.extend(body_lines)
@@ -174,7 +218,7 @@ class PyEmitter:
 
         state_var_names = self._state_var_names(comp)
         for stmt in comp.ast_node.body:
-            compiled.append(self._emit_component_stmt(stmt, comp, plan, state_var_names))
+            compiled.append(line_mark(stmt) + "\n" + self._emit_component_stmt(stmt, comp, plan, state_var_names))
 
         if not compiled:
             compiled.append("return __LynRawHtml('')")
@@ -190,7 +234,7 @@ class PyEmitter:
             if dec_name not in LYN_DECORATORS:
                 dec_lines.append(f"@{self._slice(dec)}")
         header = ("\n".join(dec_lines) + "\n") if dec_lines else ""
-        return f"{header}def {comp.name}({full_sig}):\n{body_str}"
+        return f"{header}{line_mark(comp.ast_node)}\ndef {comp.name}({full_sig}):\n{body_str}"
 
     def _state_var_names(self, comp: ComponentDef) -> set[str]:
         names: set[str] = set()
@@ -327,7 +371,7 @@ class PyEmitter:
     ) -> str:
         lines: list[str] = [f"if {self._replace_jsx_in_python(self._slice(if_node.test), None)}:"]
         for s in if_node.body:
-            lines.append(textwrap.indent(self._emit_component_stmt(s, comp, plan, state_var_names), "    "))
+            lines.append(textwrap.indent(line_mark(s) + "\n" + self._emit_component_stmt(s, comp, plan, state_var_names), "    "))
         if if_node.orelse:
             if len(if_node.orelse) == 1 and isinstance(if_node.orelse[0], ast.If):
                 nested = self._emit_if_with_returns(if_node.orelse[0], comp, plan, state_var_names)
@@ -335,7 +379,7 @@ class PyEmitter:
             else:
                 lines.append("else:")
                 for s in if_node.orelse:
-                    lines.append(textwrap.indent(self._emit_component_stmt(s, comp, plan, state_var_names), "    "))
+                    lines.append(textwrap.indent(line_mark(s) + "\n" + self._emit_component_stmt(s, comp, plan, state_var_names), "    "))
         return "\n".join(lines)
 
     def _contains_return(self, node: ast.AST) -> bool:
@@ -426,6 +470,7 @@ class PyEmitter:
         el_id: int | None = None
         attr_parts: list[str] = []
         raw_html_expr: str | None = None
+        textarea_value: str | None = None
         perm_cond: str | None = None
 
         for attr in el.attrs:
@@ -486,6 +531,18 @@ class PyEmitter:
 
             html_name = "class" if attr.name == "className" else ("for" if attr.name == "htmlFor" else attr.name)
 
+            if tag.lower() == "textarea" and attr.name == "value":
+                # A textarea has no value attribute: the server writes the value as its content
+                if attr.kind == "expr":
+                    if plan is not None and self._expr_reactive(attr.value):
+                        if el_id is None:
+                            el_id = self._next_el_id()
+                        plan.attrs.append({"el": el_id, "attr": "value", "code": attr.value, "line": attr.line})
+                    textarea_value = f"({self._replace_jsx_in_python(attr.value, None)})"
+                else:
+                    textarea_value = json.dumps(attr.value if attr.kind == "string" else "")
+                continue
+
             if attr.kind == "bool":
                 attr_parts.append(json.dumps(f" {html_name}"))
             elif attr.kind == "string":
@@ -506,8 +563,10 @@ class PyEmitter:
 
         if is_void:
             rendered = f"__LynRawHtml({open_tag})"
+        elif textarea_value is not None:
+            rendered = f"__LynRawHtml({open_tag} + __LynRawHtml.textarea_value({textarea_value}) + {json.dumps(f'</{tag}>')})"
         elif raw_html_expr is not None:
-            rendered = f"__LynRawHtml({open_tag} + ('' if ({raw_html_expr}) is None or ({raw_html_expr}) is False else str({raw_html_expr})) + {json.dumps(f'</{tag}>')})"
+            rendered = f"__LynRawHtml({open_tag} + __LynRawHtml.inner_html({raw_html_expr}) + {json.dumps(f'</{tag}>')})"
         else:
             child_exprs = [self._emit_jsx_python(c, plan, is_root=False) for c in el.children]
             if not child_exprs:

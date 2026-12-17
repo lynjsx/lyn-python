@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections import deque
@@ -31,6 +32,18 @@ class BrowserRuntime:
             with open(path, "r", encoding="utf-8") as fh:
                 cls._cache[name] = fh.read()
         return cls._cache[name]
+
+    @classmethod
+    def version(cls) -> str:
+        """A fingerprint of the browser runtime a page uses (<meta name="lyn-version">). SPA navigation swaps a page in
+        place only when the next page has the same one; after a deploy that changes the runtime it loads the page in
+        full, so the new scripts run."""
+        if "__version__" not in cls._cache:
+            digest = hashlib.sha256()
+            for name in sorted(SERVED_ASSETS | {f"{m}.js" for m in INLINE_MODULES} | {"py.json"}):
+                digest.update(name.encode() + b"\0" + cls.dist_file(name).encode("utf-8") + b"\0")
+            cls._cache["__version__"] = digest.hexdigest()[:16]
+        return cls._cache["__version__"]
 
     @classmethod
     def py_catalog(cls) -> dict[str, Any]:
