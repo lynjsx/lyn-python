@@ -59,6 +59,9 @@ as `Eve, <x@evil.com>` can't add a recipient:
 Mail.deliver(to=Mail.address(user["name"], user["email"]), subject="Welcome", text="Hi!")
 ```
 
+`to` is one address, or a list of them. `Mail.deliver(to="a@x.io, b@y.io")` raises `ValueError`, so a form field can't
+add recipients. `from_addr` is checked the same way.
+
 ## Testing Emails (`Mail.fake()`)
 
 ```python

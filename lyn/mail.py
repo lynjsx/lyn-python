@@ -24,6 +24,19 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+# One address, alone or after a name: `a@b.c`, `Ann <a@b.c>`, `"Doe, Ann" <a@b.c>`.
+_ADDR = r"[^\s,;:<>()\[\]\"\\@]+@(?:[^\s,;:<>()\[\]\"\\@]+|\[[0-9A-Za-z:.]+\])"
+_ONE_ADDRESS_RE = re.compile(rf'{_ADDR}|(?:"(?:[^"\\\r\n]|\\[^\r\n])*" *|[^",;:<>()@\\\r\n]*)<{_ADDR}>')
+
+
+def _one_address(value: Any) -> str:
+    """`value`, or ValueError when it isn't exactly one address: "a@x, b@y" from a form would reach both."""
+    text = str(value).strip()
+    if not _ONE_ADDRESS_RE.fullmatch(text):
+        raise ValueError(f"Expected one email address, got {value!r} (pass a list for several recipients)")
+    return text
+
+
 @dataclass
 class Message:
     to: str | list[str]
@@ -168,8 +181,8 @@ class Mail:
         headers: dict[str, str] | None = None,
     ) -> Message:
         msg = Message(
-            to=to,
-            from_addr=from_addr or cls.default_from or "noreply@localhost",
+            to=[_one_address(a) for a in to] if isinstance(to, (list, tuple)) else _one_address(to),
+            from_addr=_one_address(from_addr or cls.default_from or "noreply@localhost"),
             subject=subject,
             html=html,
             text=text,
