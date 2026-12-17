@@ -167,7 +167,7 @@ class HardeningRound2Test(unittest.TestCase):
     def test_h37_dev_server_drops_slow_clients(self) -> None:
         with patch.object(DevServer, "HEADER_TIMEOUT", 0.6, create=True), patch.object(DevServer, "BODY_TIMEOUT", 0.6, create=True):
             srv = self.serve(self.app())
-            for start in (b"GET / HTTP/1.1\r\nX-Slow: ", b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"):
+            for start in (b"GET /half", b"GET / HTTP/1.1\r\nX-Slow: ", b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"):
                 with socket.create_connection(("127.0.0.1", srv.port), timeout=0.1) as sock:
                     sock.sendall(start)
                     t0, closed = time.monotonic(), False
@@ -387,7 +387,7 @@ class HardeningRound2Test(unittest.TestCase):
                 "id": uid, "name": name, "email": f"{name}@x.io", "password": Auth.hash_password("pw"), "role": role, "api_token": "TOKEN" + name,
             })
         Permissions.create_role("Support", "support", permissions=["support.console", "tickets.*"])
-        Permissions.create_role("Manager", "manager", permissions=["support.console", "rbac.manage", "tickets.read"])
+        Permissions.create_role("Manager", "manager", permissions=["support.console", "admin.rbac", "tickets.read"])
         app = self.app()
         app.admin(ability="support.console", **kw)
         return app
@@ -411,7 +411,7 @@ class HardeningRound2Test(unittest.TestCase):
             self.api(app, sam, "POST", "rbac/roles", grab),
             self.api(app, sam, "POST", "rbac/groups", {"name": "G", "roleIds": [1], "memberIds": ["2"]}),
             self.api(app, sam, "DELETE", "rbac/roles", {"id": 1}),
-            self.api(app, sam, "DELETE", "rbac/permissions", {"key": "rbac.manage"}),
+            self.api(app, sam, "DELETE", "rbac/permissions", {"key": "admin.rbac"}),
             self.api(app, sam, "GET", "rbac"),
             self.api(app, sam, "GET", "rbac/inspect?userId=1"),
         ):
@@ -723,6 +723,191 @@ class HardeningRound2Test(unittest.TestCase):
             with open(os.path.join(folder, fn), encoding="utf-8") as fh:
                 for ref in re.findall(r"uses:\s*(\S+)", fh.read()):
                     self.assertRegex(ref, r"@[0-9a-f]{40}\Z")
+
+    # --- Leads shared by the other ports ---------------------------------------------------------------------
+
+    def test_h45_app_users_do_not_enter_a_console_without_an_ability(self) -> None:
+        self.admin_app()
+        os.environ["LYN_ADMIN_PASSWORD"] = "env-password"
+        app = self.app()
+        app.admin()
+        hdrs = {**ADMIN_HDRS, "cookie": "lyn_session=" + Auth.encode_session({"id": 2, "role": "support"})}
+        self.assertEqual(self.api(app, hdrs, "GET", "schema").status, 401)
+        self.assertEqual(self.login(app, "sam@x.io")[0], 401)
+
+    def test_h45_ordinary_account_is_no_administrator(self) -> None:
+        self.admin_app()
+        app = self.app()
+        app.admin()  # no gate at all: localhost development
+        self.assertEqual(self.login(app, "sam@x.io")[0], 403)
+        status, root = self.login(app, "root@x.io")
+        self.assertEqual((status, self.api(app, root, "GET", "rbac").status), (200, 200))
+        Db.table("users").where("id", 1).update({"role": "support"})
+        self.assertEqual(self.api(app, root, "GET", "schema").status, 403)
+
+    def test_h45_quick_sign_in_needs_a_local_host_name(self) -> None:
+        self.admin_app()
+        os.environ["LYN_ADMIN_PASSWORD"] = "env-password"
+        app = self.app()
+        app.hot(True)
+        evil = {**ADMIN_HDRS, "host": "evil.example", "origin": "http://evil.example", "sec-fetch-site": "same-origin"}
+        self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", evil, json.dumps({"id": 1})).status, 403)
+        self.assertNotIn("root@x.io", call(app, "GET", "/_lyn/admin/login", {"host": "evil.example"}).body_string)
+        self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", ADMIN_HDRS, json.dumps({"id": 1})).status, 200)
+
+    def test_h53_login_in_a_host_app_view_is_for_that_request(self) -> None:
+        from lyn.integrations.asgi import mount_fastapi
+        from lyn.integrations.django import DjangoAdapter
+        from lyn.integrations.wsgi import WsgiMiddleware
+
+        app = self.app()
+
+        def view(who: str) -> object:
+            if who == "ann":
+                Auth.login({"id": 1})
+            return Auth.user()
+
+        host = WsgiMiddleware(lambda env, _start: [view(env["PATH_INFO"][1:])], app)
+        self.assertEqual(host({"PATH_INFO": "/ann"}, None), [{"id": 1}])
+        self.assertEqual(host({"PATH_INFO": "/guest"}, None), [None])
+
+        mw = DjangoAdapter(app).middleware(lambda r: view(r.path[1:]), response_factory=None)
+        self.assertEqual([mw(SimpleNamespace(path=p)) for p in ("/ann", "/guest")], [{"id": 1}, None])
+
+        class FastApi:
+            def __init__(self) -> None:
+                self.app: object = self.endpoint
+
+            def mount(self, _prefix: str, _app: object) -> None:
+                pass
+
+            def add_middleware(self, cls: type) -> None:
+                self.app = cls(self.app)
+
+            async def endpoint(self, scope: dict, _receive: object, send: object) -> None:
+                # Sync dependencies and endpoints each run in a thread, with a copy of the context
+                await asyncio.to_thread(view, scope["path"][1:])
+                send.append(await asyncio.to_thread(Auth.user))
+
+        fast, seen = FastApi(), []
+        mount_fastapi(fast, app)
+
+        async def main() -> None:
+            for path in ("/ann", "/guest"):
+                await fast.app({"type": "http", "path": path}, None, seen)
+
+        asyncio.run(main())
+        self.assertEqual(seen, [{"id": 1}, None])
+
+        # Mounted from the app's lifespan: Starlette takes no more middleware then
+        started = SimpleNamespace(mount=lambda *_a: None, middleware_stack=fast.endpoint)
+        mount_fastapi(started, app)
+        fast.app, seen[:] = started.middleware_stack, []
+        asyncio.run(main())
+        self.assertEqual(seen, [{"id": 1}, None])
+
+    def test_h53_resolver_is_asked_again_outside_a_request(self) -> None:
+        current: list[object] = [{"id": 1}]
+        Auth.configure(current_user_resolver=lambda: current[0])
+        self.assertEqual(Auth.user(), {"id": 1})
+        current[0] = None
+        self.assertIsNone(Auth.user())
+
+    def test_h48_helpers_only_the_server_calls_are_not_sent(self) -> None:
+        app = self.app({"ui/pages/index.lynpy": (
+            "def sign(x):\n    return x + 'sk_live_KEY'\n\ndef label(x):\n    return pad(x)\n\n"
+            "def pad(x):\n    return '#' + str(x)\n\n"
+            "def Index():\n    n = state(0)\n    size = len(sign('a'))\n"
+            "    return <button data-size={size} onClick={lambda: (n := n + 1)}>{label(n)}</button>\n"
+        )})
+        html = call(app, "GET", "/").body_string
+        self.assertNotIn("sk_live_KEY", html)
+        self.assertIn("__pe.fn.label =", html)
+        self.assertIn("__pe.fn.pad =", html)
+
+    def test_h47_limits_hold_across_processes_with_a_shared_store(self) -> None:
+        Cache.use(FileStore(self.tmp()))
+        rule, req = SimpleNamespace(max=3, per=86_400), SimpleNamespace(client_ip="192.0.2.1")
+        for _ in range(3):
+            RateLimiter().hit("f", rule, req)  # a limiter each, as in a process each
+        with self.assertRaises(RpcError):
+            RateLimiter().hit("f", rule, req)
+        Cache.flush()
+        with self.assertRaises(RpcError):
+            RateLimiter().hit("f", rule, req)
+
+        limiters = [admin_mod._LoginLimiter() for _ in range(5)]
+        self.assertEqual([x.attempt("k", 4, 86_400)[0] for x in limiters], [True] * 4 + [False])
+        limiters[0].clear("k", 86_400)
+        self.assertTrue(limiters[0].attempt("k", 4, 86_400)[0])
+
+    def test_h47_limits_go_on_when_the_shared_store_is_down(self) -> None:
+        store = RedisStore()
+        Cache.use(store)
+        rl, rule, req = RateLimiter(), SimpleNamespace(max=2, per=86_400), SimpleNamespace(client_ip="192.0.2.1")
+        with patch.object(store, "command", side_effect=ConnectionError("down")):
+            rl.hit("f", rule, req)
+            rl.hit("f", rule, req)
+            with self.assertRaises(RpcError):
+                rl.hit("f", rule, req)
+
+    def test_h36_file_store_drops_expired_files(self) -> None:
+        d = self.tmp()
+        store = FileStore(d)
+        for i in range(50):
+            store.put(f"k{i}", 1, ttl=-120)
+        store.put("keep", 1)
+        store._next_prune = 0.0
+        store.put("x", 1)
+        self.assertEqual(len([f for f in os.listdir(d) if f.endswith(".cache")]), 2)
+
+    def test_h37_a_live_client_that_does_not_read_is_dropped(self) -> None:
+        Live.channel("pub", lambda user=None: True)
+        chunks = self._stream(self.app()).iter_bytes()
+        next(chunks)
+        for i in range(Live.MAX_EVENTS + 10):
+            Live.notify("pub", i)
+        self.assertEqual(Live._sse_queues, [])
+        t0 = time.monotonic()
+        self.assertLess(len(list(chunks)), 10)
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+    def test_h37_connection_limit_leaves_files_for_the_app(self) -> None:
+        import resource
+
+        with patch("resource.getrlimit", return_value=(100, 100)):
+            srv = dev_mod._LynHTTPServer(("127.0.0.1", 0), object)  # type: ignore[arg-type]
+        self.addCleanup(srv.server_close)
+        self.assertEqual(srv._slots._value, 50)
+        self.assertGreater(resource.RLIMIT_NOFILE, 0)
+
+    def test_h43_new_keeps_existing_files(self) -> None:
+        from contextlib import redirect_stdout
+
+        from lyn.cli import Cli
+
+        d = self.tmp()
+        with open(os.path.join(d, "lyn.json"), "w", encoding="utf-8") as fh:
+            fh.write("{\"mine\": 1}")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(Cli.run(["new", d]), 0)
+        with open(os.path.join(d, "lyn.json"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "{\"mine\": 1}")
+        self.assertTrue(os.path.isfile(os.path.join(d, "ui", "pages", "index.lynpy")))
+
+    def test_h47_writes_of_others_stay_out_of_a_transaction(self) -> None:
+        Db.connect(os.path.join(self.tmp(), "a.db"))
+        Db.connection().execute("CREATE TABLE t (x TEXT)")
+        go = threading.Event()
+        other = threading.Thread(target=lambda: (go.wait(5), Db.table("t").insert({"x": "other"})))
+        other.start()
+        with self.assertRaises(KeyError), Db.connection().transaction():
+            Db.table("t").insert({"x": "mine"})
+            go.set()
+            time.sleep(0.2)
+            raise KeyError
+        other.join()
+        self.assertEqual([r["x"] for r in Db.table("t").get()], ["other"])
 
 
 if __name__ == "__main__":
