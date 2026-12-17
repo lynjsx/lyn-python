@@ -993,7 +993,7 @@ class Permissions:
             role = user.get("role", "")
             extra_perms = user.get("permissions")
             if uid is not None and isinstance(uid, (int, str)):
-                suffix = f"|p:{','.join(sorted(str(x) for x in extra_perms))}" if isinstance(extra_perms, (list, tuple)) else ""
+                suffix = f"|p:{','.join(sorted(str(x) for x in extra_perms))}" if isinstance(extra_perms, (list, tuple, set)) else ""
                 return f"u:{uid}|r:{role}{suffix}"
         return None
 

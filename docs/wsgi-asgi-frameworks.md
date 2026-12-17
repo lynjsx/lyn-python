@@ -52,6 +52,9 @@ async def home():
     return f"<!doctype html><html><body>{island}</body></html>"
 ```
 
+`Auth.login()` in an endpoint or dependency holds for that request only. Call `mount_fastapi` after `add_middleware` for
+your own middleware, so that it runs inside that scope too.
+
 ## 4. Flask (Jinja2 `{{ lyn(...) }}` Helper)
 
 ```python
@@ -83,5 +86,8 @@ def dashboard(request):
     island = lyn_django.render_component("Counter", initial=10)
     return HttpResponse(f"<!doctype html><html><body>{island}</body></html>")
 ```
+
+`Auth.login()` in a view holds for that request only when this middleware is installed. Without it, wrap the view's work in
+`with Auth.request_scope():`.
 
 Because `RawHtml` implements `__html__()`, Django and Jinja2 templates render it safely without double-escaping.

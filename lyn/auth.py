@@ -5,6 +5,7 @@ CSRF helpers, OAuth 2.0 PKCE S256 helpers, and session/security/CORS middlewares
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 import hashlib
 import hmac
@@ -16,7 +17,7 @@ import secrets
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .env import Env
 from .errors import LynError
@@ -29,6 +30,9 @@ _request_user_var: ContextVar[Any] = ContextVar("lyn_auth_request_user", default
 # current_user_resolver's answer is cached for this request only, never for the whole process.
 _in_request: ContextVar[bool] = ContextVar("lyn_auth_in_request", default=False)
 _request_resolved: ContextVar[Any] = ContextVar("lyn_auth_request_resolved", default=_UNSET)
+# The user login() set during this request. A holder, not the value: a framework may run parts of one request in
+# copies of its context (FastAPI's threads), where a ContextVar set in one is not seen in the others.
+_request_login: ContextVar[dict[str, Any] | None] = ContextVar("lyn_auth_request_login", default=None)
 # Permissions.effective_permissions() answers for this request; None outside one.
 _request_permissions: ContextVar[dict[str, list[str]] | None] = ContextVar("lyn_auth_permissions", default=None)
 MIN_SECRET_BYTES = 32
@@ -108,14 +112,27 @@ class Auth:
             _request_user_var.set(_UNSET),
             _request_resolved.set(_UNSET),
             _request_permissions.set({}),
+            _request_login.set({}),
         )
 
     @classmethod
     def end_request(cls, tokens: tuple[Token[Any], ...]) -> None:
+        _request_login.reset(tokens[4])
         _request_permissions.reset(tokens[3])
         _request_resolved.reset(tokens[2])
         _request_user_var.reset(tokens[1])
         _in_request.reset(tokens[0])
+
+    @classmethod
+    @contextmanager
+    def request_scope(cls) -> Iterator[None]:
+        """Keeps login() / logout() and the resolver's answer inside the block. App, and the Flask, Django and FastAPI
+        integrations, do this for every request; use it around a request handled without any of them."""
+        tokens = cls.begin_request()
+        try:
+            yield
+        finally:
+            cls.end_request(tokens)
 
     @classmethod
     def in_request(cls) -> bool:
@@ -129,7 +146,7 @@ class Auth:
     def login(cls, user: Any) -> None:
         """Sets the current user: for this request only while App handles one, else for the process (CLI, tests)."""
         if _in_request.get():
-            _request_user_var.set(user)
+            cls._set_request_user(user)
         else:
             cls._session_user = user
             cls._cached_user = user
@@ -140,7 +157,7 @@ class Auth:
     def logout(cls) -> None:
         """Clears the current user (this request's only, inside a request). Use revoke_session() for the token."""
         if _in_request.get():
-            _request_user_var.set(None)
+            cls._set_request_user(None)
         else:
             cls._session_user = None
             cls._cached_user = None
@@ -149,11 +166,22 @@ class Auth:
                 _request_user_var.set(None)
         cls._clear_permissions_cache()
 
+    @staticmethod
+    def _set_request_user(user: Any) -> None:
+        box = _request_login.get()
+        if box is not None:
+            box["user"] = user
+        if box is None or _request_user_var.get() is not _UNSET:
+            _request_user_var.set(user)
+
     @classmethod
     def user(cls) -> Any:
         req_u = _request_user_var.get()
         if req_u is not _UNSET:
             return req_u
+        box = _request_login.get()
+        if box:
+            return box["user"]
         if _in_request.get():
             # Never a user another request logged in or resolved: ask the resolver once per request.
             if cls._current_user_resolver is None:
@@ -164,10 +192,9 @@ class Auth:
                 _request_resolved.set(cached)
             return cached
         if cls._current_user_resolver is not None:
-            if not cls._user_loaded:
-                cls._cached_user = cls._current_user_resolver()
-                cls._user_loaded = True
-            return cls._cached_user
+            # Asked each time unless login() was called: this may be a request of another framework (a Django template
+            # with a component in it), and the next one is somebody else's.
+            return cls._cached_user if cls._user_loaded else cls._current_user_resolver()
         return cls._session_user
 
     @classmethod

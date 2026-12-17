@@ -55,7 +55,9 @@ Auth.revoke_user_sessions(user["id"])
 Every token has its own id (`_sid`), so each login makes a new one. `Auth.revoke_session()` keeps the id in
 `Cache` until the token would have expired: with several processes, use a shared store (`Cache.use(...)` with
 Redis or a shared folder). `Cache.flush()` leaves these entries in place. While `App` handles a request, `Auth.login()` / `Auth.logout()` change only that
-request's user, never other requests'.
+request's user, never other requests'. The Flask, Django and FastAPI integrations do the same for the views of the host
+app. Where none of them handles the request, put it in `with Auth.request_scope():`; outside one, `Auth.login()` sets
+the user of the whole process (for scripts and tests).
 
 ## Protecting RPCs & Endpoints (`@auth`, `@rate_limit`)
 
@@ -75,7 +77,8 @@ who opens an `@auth` page is redirected to `Auth.login_redirect()`; a user witho
 has an ability when `user.can(ability)` is true, or, for a dict user, when it is in `user["abilities"]` or equals
 `user["role"]` (`role == "admin"` has every ability). Rate limits count per function and client IP
 (`Request.client_ip`: behind a reverse proxy, list it in `trusted_proxies` or `LYN_TRUSTED_PROXIES`, or every
-visitor shares the proxy's address). An IPv6 client counts by its /64 network.
+visitor shares the proxy's address). An IPv6 client counts by its /64 network. With several processes, set a
+shared `Cache` store (Redis or a folder), or each process counts on its own.
 
 ### Cross-site requests
 
