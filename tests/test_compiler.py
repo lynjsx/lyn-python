@@ -168,7 +168,7 @@ def ProductCard(name: str, price: float):
 const window = globalThis;
 const __pe = {{ php: {{}}, fn: {{}}, h: (tag, attrs, ...kids) => ({{ tag, attrs, kids }}), frag: (...k) => k }};
 let registered = null;
-const __lyn = {{ register: (name, def) => {{ registered = {{ name, def }}; }} }};
+const __lyn = {{ register: (name, def) => {{ registered = {{ name, def }}; }}, guard: (name, fn) => fn() }};
 {py_bundle}
 {cf.js_code}
 const s = {{ qty: 3, tags: ["py", "python", "lynpy"] }};
@@ -232,7 +232,7 @@ const __pe = {{
   h: (tag, props, ...children) => ({{ tag, props, children }}),
 }};
 let reg = null;
-const __lyn = {{ register: (name, def) => {{ reg = def; }} }};
+const __lyn = {{ register: (name, def) => {{ reg = def; }}, guard: (name, fn) => fn() }};
 {cf.js_code}
 const s = {{ items: [{{id: 10, name: "Sencha"}}, {{id: 20, name: "Matcha"}}], picked: 0 }};
 const p = {{}};

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import CompileError
-from .analyzer import CallSpec, ComponentDef, FileAnalysis, FunctionDef, is_browser_pure_expr
+from .analyzer import CALL_STATE_SLOTS, CallSpec, ComponentDef, FileAnalysis, FunctionDef, is_browser_pure_expr
 from .py_emitter import IslandPlan
 from .py_to_js import PyToJs, js_local
 
@@ -259,7 +259,7 @@ class JsEmitter:
         for lv in comp.live_vars:
             state_vars.add(lv.name)
         for cs in comp.call_specs:
-            for slot in ("data", "status", "error", "loading", "progress"):
+            for slot in CALL_STATE_SLOTS:
                 if slot in cs.vars:
                     state_vars.add(cs.vars[slot])
 
@@ -380,10 +380,13 @@ class JsEmitter:
             self._used_modules.add("nav")
 
         plan.used_props = {name: True for name in sorted(self._used_props)}
-        return f"__lyn.register({json.dumps(comp.name)}, {{ {', '.join(def_fields)} }});"
+        # In lyn.guard(): an exception in this component's code is reported with its name, and the components after
+        # it on the page (in this file and in the others the page's script holds) still register and hydrate
+        name = json.dumps(comp.name)
+        return f"__lyn.guard({name}, () => {{ __lyn.register({name}, {{ {', '.join(def_fields)} }}); }});"
 
     def _emit_call_spec_js(self, cs: CallSpec, make_trans: Any) -> str:
-        vars_dict = {slot: cs.vars[slot] for slot in ("data", "status", "error", "loading", "progress") if slot in cs.vars}
+        vars_dict = {js_slot: cs.vars[slot] for slot, js_slot in CALL_STATE_SLOTS.items() if slot in cs.vars}
         fields = [f"vars: {json.dumps(vars_dict)}"]
 
         if cs.is_callback and isinstance(cs.target_node, ast.Lambda):

@@ -61,11 +61,18 @@ state, other names are locals of the handler (scoped as Python scopes them), and
 clauses, unpacking, swaps (`xs[i], xs[j] = xs[j], xs[i]`), loops, keyword arguments and nested `def`s all work. Any
 Python name can be used, `new`, `default` and `this` included. [Browser stdlib](browser-stdlib.md#statements-in-browser-code)
 lists the statements and methods; anything else is a compile error with its line from `lynpy check`, `compile` and
-`serve`, never JavaScript that fails in the page. An island whose code still throws while the page hydrates is
-reported (`report(err, component, "hydrating")`) and the page's other islands keep working.
+`serve`, never JavaScript that fails in the page. An island whose code still throws is reported with its
+component's name (a `lyn:error` event on `window`, `{ detail: { error, component, where } }`, and the console) and
+keeps what it showed, and the page's other islands keep working: while its code registers (`where` is
+`"registering"`), hydrates (`"hydrating"`, or `"rendering block 0"` for one block of markup it renders), or updates
+(`"updating"`, `"updating text binding 0"`, `"updating block 0"`). Each block of an island is its own: one that
+throws leaves the island's others working.
 
 `<textarea value={text}>` works like `<input value={...}>`: the server renders the value as the textarea's content,
 and the browser keeps it in step with the state.
+
+A keyed row (`<li key={t["id"]}>`) that moves when its list changes keeps the focus and the caret of the input in it:
+typing in a row that a re-sort moves goes on where it was.
 
 ### Sharing code between handlers
 
@@ -121,16 +128,44 @@ newer call has replaced.
 Track external REST APIs, multipart `File`/`Blob` uploads with 0–100% `progress`, or async callbacks with race protection and automatic abort on unmount:
 
 ```python
-data, status, error, loading, run, progress = call("/api/upload", method="POST")
+data, status, error, loading, run, progress, error_data, code = call("/api/upload", method="POST")
 ```
 
-Slots unpacked (use `_` to ignore any slot):
+Slots unpacked (use `_` to ignore any slot, and leave out the ones after the last you need):
 - `data`: decoded JSON or text response (initialized from `initial=...`)
 - `status`: `"idle" | "loading" | "success" | "error"`
 - `error`: error string or `None`
 - `loading`: `True` while in flight
 - `run`: callable trigger (`run()` or `run(file)` or `run(url, body)`)
 - `progress`: integer `0..100` upload progress (uses `XMLHttpRequest` automatically when bound)
+- `error_data`: what a failed response said beyond its message, or `None`: the `"data"` of a JSON error answer
+  (`{"errors": {"title": ["must be at least 3 characters"]}}` for `validate()`'s `422`, or what an `RpcError(...,
+  data=...)` of a server function carries), or `{"errors": ...}` for an API that answers `{"errors": ...}`. `None`
+  again when the next call starts and after one that succeeds.
+- `code`: the HTTP status of the last response (`200`, `201`, `422`...): `0` before the first response, while a
+  call is loading, and after a network error. A callback that returns something other than a `Response` (a server
+  function's result, say) counts as `200`; a server function that raises `RpcError` gives its status. A response
+  that a newer call replaced, or that arrives after the island left the page, never sets it.
+
+Per-field errors from a form's `422`:
+
+```python
+@route("/api/tasks", method="POST")
+def create_task(title: str = ""):
+    return validate({"title": title}, {"title": "required|min:3"})
+
+def NewTask():
+    title = state("")
+    _, _, error, loading, save, _, error_data, code = call("/api/tasks", method="POST", body={"title": title}, lazy=True)
+    return <form onSubmit={lambda e: (e.preventDefault(), save())}>
+        <input value={title} onInput={lambda e: (title := e.target.value)} />
+        <small>{error_data["errors"]["title"][0] if error_data and "title" in error_data["errors"] else ""}</small>
+        <button disabled={loading}>Save</button>
+        {<p>Rejected ({code}): {error}</p> if code >= 400 else None}
+    </form>
+```
+
+Binding `progress` makes the call an `XMLHttpRequest`; skip it with `_` to keep `fetch()`.
 
 ## HTML5 Drag-and-Drop
 

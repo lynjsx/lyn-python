@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import CompileError
-from .analyzer import ComponentDef, FileAnalysis, FunctionDef
+from .analyzer import CALL_STATE_SLOTS, ComponentDef, FileAnalysis, FunctionDef
 from .jsx_ast import (
     VOID_TAGS,
     ComponentNode,
@@ -245,7 +245,7 @@ class PyEmitter:
         for lv in comp.live_vars:
             names.add(lv.name)
         for cs in comp.call_specs:
-            for slot in ("data", "status", "error", "loading", "progress"):
+            for slot in CALL_STATE_SLOTS:
                 if slot in cs.vars:
                     names.add(cs.vars[slot])
         return names
@@ -257,7 +257,7 @@ class PyEmitter:
         plan: IslandPlan | None,
         state_var_names: set[str],
     ) -> str:
-        # 1. `data, status, error, loading, run, progress = call(...)`
+        # 1. `data, status, error, loading, run, progress, error_data, code = call(...)`
         if (
             comp.is_interactive
             and isinstance(stmt, ast.Assign)
@@ -292,6 +292,15 @@ class PyEmitter:
                     lines.append(f"{v} = __LYN_NOOP")
                 if "progress" in spec.vars:
                     v = spec.vars["progress"]
+                    lines.append(f"{v} = 0")
+                    lines.append(f"__lyn_state[{v!r}] = 0")
+                if "error_data" in spec.vars:
+                    v = spec.vars["error_data"]
+                    lines.append(f"{v} = None")
+                    lines.append(f"__lyn_state[{v!r}] = None")
+                # (the HTTP status of the last response: none yet)
+                if "code" in spec.vars:
+                    v = spec.vars["code"]
                     lines.append(f"{v} = 0")
                     lines.append(f"__lyn_state[{v!r}] = 0")
                 return "\n".join(lines)

@@ -15,8 +15,8 @@ When an interactive `.lynpy` component uses Python built-ins, comprehensions, f-
   order strings by code point (`"😀"` sorts after `"\uffff"`).
 - **Numbers display as Python writes them.** `str()`, f-strings, `repr()` and the text the browser puts in the page
   follow Python's `str()` of a float: `0.1 + 0.2` is `0.30000000000000004`, `1e-07` stays `1e-07`, `-0.0`, `inf`,
-  `-inf` and `nan`. The text the server rendered stays the same when the page hydrates. (A whole float is the
-  exception: see below.)
+  `-inf` and `nan`. The text the server rendered stays the same when the page hydrates, a whole float and an int
+  past 2^53 too (see below).
 - **f-strings, `format()` and format specs**: the whole format-spec mini-language for ints, floats and strings: fill
   and align (`<`, `>`, `^`, `=`), sign (`+`, `-`, space), `#`, `0`, width, `,` and `_` grouping, precision, and the
   types `b c d e E f F g G n o s x X %` (`n` without a locale, as `d` or `g`). Rounding is exact and half to even
@@ -104,8 +104,9 @@ The helpers raise the error Python would, with its class name as the JavaScript 
 Messages are those of a current CPython; older Python versions word some of them differently (`7 // 0` was
 `integer division or modulo by zero`). Compare the class, not the message, where it matters.
 
-An island whose code raises while the page hydrates is reported (`report(err, component, "hydrating")`); the other
-islands on the page still hydrate.
+An island whose code raises while the page hydrates or updates is reported with its component's name (a `lyn:error`
+event on `window`), keeps what it showed, and the other islands on the page still hydrate and update (see
+[Components](components.md#event-handlers-two-pythonic-styles)).
 
 ## Supported Built-ins & Methods
 
@@ -150,7 +151,9 @@ runs the same fixtures as Python and, compiled, in Node, and pins each of these 
 - **A whole float is an int.** `2.0` and `2` are the same number in JS: `str(10 / 2)` is `"5"` in the browser and
   `"5.0"` in Python, and `str(1e22)` is written with all its digits (`10000000000000000000000`), as Python writes
   the int, and `isinstance(2.0, float)` is `False` (`isinstance(2.0, int)` is `True`). Format numbers explicitly
-  (`f"{x:.1f}"`) where it matters.
+  (`f"{x:.1f}"`) where it matters. The page keeps the server's text when it hydrates: `<li>{price}</li>` with
+  `price = 2.0` shows `2.0` until `price` changes (other state changing doesn't touch it), as does an int past 2^53
+  (below), also in text that mixes values (`<b>{price} {unit}</b>`).
 - **Ints are exact up to ±(2^53 − 1)** (9007199254740991). A bigger int is held as the nearest float:
   `2 ** 53 + 1` is `9007199254740992` in the browser, and `2 ** 1000` loses its last digits. Its type never
   changes (it is still an `int`, never a float or a `bigint`); only its value is rounded. Keep big ids and money in

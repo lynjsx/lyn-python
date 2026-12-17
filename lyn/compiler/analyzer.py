@@ -179,6 +179,15 @@ class LiveVar:
     line: int
 
 
+# The values call() gives, in the order they are unpacked (`_` skips one). error_data and code are the browser
+# runtime's errorData and code (call.js): what a failed response said beyond its message (a 422's per-field
+# {"errors": {...}}), and the HTTP status of the last response.
+CALL_SLOTS = ("data", "status", "error", "loading", "run", "progress", "error_data", "code")
+# The reactive ones (run is a function), and the name call.js gives each
+CALL_STATE_SLOTS = {"data": "data", "status": "status", "error": "error", "loading": "loading", "progress": "progress",
+                    "error_data": "errorData", "code": "code"}
+
+
 @dataclass
 class CallSpec:
     vars: dict[str, str]
@@ -721,7 +730,7 @@ class Analyzer:
                     store_counts[n.id] = store_counts.get(n.id, 0) + 1
 
         for stmt in def_node.body:
-            # 1. `data, status, error, loading, run, progress = call(...)`
+            # 1. `data, status, error, loading, run, progress, error_data, code = call(...)`
             if (
                 isinstance(stmt, ast.Assign)
                 and len(stmt.targets) == 1
@@ -861,7 +870,7 @@ class Analyzer:
         )
 
     def _extract_call_spec(self, assign: ast.Assign) -> CallSpec:
-        slots = ("data", "status", "error", "loading", "run", "progress")
+        slots = CALL_SLOTS
         target = assign.targets[0]
         assert isinstance(target, (ast.Tuple, ast.List))
         vars_map: dict[str, str] = {}

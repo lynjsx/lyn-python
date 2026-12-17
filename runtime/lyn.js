@@ -11,7 +11,10 @@
  *  - nav, hmr                 as files of their own: navigation for 'spa' pages, hot reloading in development
  *
  * Errors in event handlers and bindings are reported with console.error and a "lyn:error" event on
- * window ({ detail: { error, component, where } }); they never stop the rest of the page from working.
+ * window ({ detail: { error, component, where } }); they never stop the rest of the page from working. The same
+ * goes for a component whose code throws while it registers (lyn.guard()), hydrates or updates, and for a
+ * runtime module that fails to load: that island is reported with its component's name and stays as it was,
+ * and every other island keeps working.
  */
 (function (global) {
   'use strict';
@@ -1033,6 +1036,24 @@
     return v !== null && typeof v === 'object' && isArrayLike(v) ? valuesOf(v).map(textOf).join('') : php.strval(v);
   }
 
+  const NUMBER = /^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/;
+
+  /**
+   * Whether hydration keeps the server's text a where the browser would write b: the same text or number written
+   * another way (Python's 2.0, which JSON gives the browser as 2, or an int past 2^53 the browser holds rounded), or
+   * any text with lyn.keepServerText set. As runtime/blocks.js decides it for text in blocks (see sameNumber() there).
+   */
+  function keepsServerText(a, b) {
+    if (a === b || lyn.keepServerText === true) return true;
+    if (!NUMBER.test(a) || !NUMBER.test(b)) return false;
+    const x = Number(a);
+    const y = Number(b);
+    if (x === y || php.strval(x) === b) return true;
+    if (!(Math.abs(y) > Number.MAX_SAFE_INTEGER)) return false;
+    const digits = a.trim().split(/[eE]/)[0].replace(/[-+.]/g, '').replace(/^0+/, '').length;
+    return digits >= 15 && digits <= 100 && Number(y.toPrecision(digits)) === x;
+  }
+
   /**
    * el.closest(selector) and node.parentElement as the browser defines them. A <form> answers el.closest or
    * el.parentElement with the control of that name, so <form><input name="closest"></form> in html={...} content
@@ -1177,6 +1198,25 @@
       }
     }
 
+    // The text each binding last computed: an update writes a binding's node only when that text changes, so the
+    // text the server wrote that hydration keeps (see keepsServerText) stays until the binding's value changes
+    const shownTexts = new Map();
+
+    /** On hydration: the bindings whose server text is kept. Others (a page out of date) are written on the next update. */
+    function seedTexts() {
+      if (!def.texts) return;
+      for (const [slotId, fn] of Object.entries(def.texts)) {
+        const node = textSlots.get(slotId);
+        if (!node) continue;
+        try {
+          const str = textOf(fn(state, props));
+          if (keepsServerText(node.nodeValue, str)) shownTexts.set(slotId, str);
+        } catch (err) {
+          // (reported when it updates)
+        }
+      }
+    }
+
     function updateTexts() {
       if (!def.texts) return;
       for (const [slotId, fn] of Object.entries(def.texts)) {
@@ -1184,8 +1224,9 @@
         if (!node) continue;
         try {
           const str = textOf(fn(state, props));
-          if (node.nodeValue !== str) {
-            node.nodeValue = str;
+          if (shownTexts.get(slotId) !== str) {
+            if (node.nodeValue !== str) node.nodeValue = str;
+            shownTexts.set(slotId, str);
           }
         } catch (err) {
           report(err, compName, 'updating text binding ' + slotId);
@@ -1261,19 +1302,27 @@
     }
 
     function update() {
-      const blocksChanged = rendering(() => {
-        updateTexts();
-        updatePage();
-        updateAttrs();
-        return updateBlocks();
-      });
+      let blocksChanged = false;
+      try {
+        blocksChanged = rendering(() => {
+          updateTexts();
+          updatePage();
+          updateAttrs();
+          return updateBlocks();
+        });
+      } catch (err) {
+        report(err, compName, 'updating');
+      }
       if (blocksChanged) hydrateAll();
     }
 
     rootEl.__peUpdate = update;
 
     // Blocks are rendered by the browser on mount so their elements get event handlers
-    rendering(updateBlocks);
+    rendering(() => {
+      seedTexts();
+      return updateBlocks();
+    });
     if (def.page) {
       for (let i = 0; i < def.page.length; i++) {
         if (def.page[i].kind === 'head') {
@@ -1296,13 +1345,17 @@
     for (const [el, fn, key] of mounts) mount(el, fn, key);
   }
 
+  /**
+   * Hydrates every island on the page that has its component registered and isn't hydrated yet. Each one on its
+   * own: one that throws is reported with its component's name and stays as the server rendered it, and the
+   * others still hydrate.
+   */
   function hydrateAll() {
     const roots = document.querySelectorAll('[data-pe-id]');
     roots.forEach((root) => {
       if (inHtml(root)) return;
       const compName = root.getAttribute('data-pe-comp');
       if (compName && registry.has(compName)) {
-        // One island that fails stays as the server rendered it; the others on the page still hydrate
         try {
           hydrateIsland(root, registry.get(compName), compName);
         } catch (err) {
@@ -1358,11 +1411,28 @@
     // The island whose markup is being rendered: { update, name }
     rendering: null,
     register(name, def) {
+      if (def === null || typeof def !== 'object') {
+        report(new TypeError('its browser code is not a component definition'), name, 'registering');
+        return;
+      }
       registry.set(name, def);
       if (document.readyState !== 'loading') {
         hydrateAll();
       }
     },
+    /**
+     * Runs fn, the browser code of one component (its registration, as the compiler writes it), so that an exception
+     * in it is reported with the component's name instead of stopping the code of the components after it.
+     */
+    guard(name, fn) {
+      try {
+        fn();
+      } catch (err) {
+        report(err, name, 'registering');
+      }
+    },
+    /** Reports an error as the runtime does (console.error and a "lyn:error" event). */
+    report,
     hydrateAll,
     /** Runs the onMount cleanups of root and the elements inside it, before root leaves the page. */
     unmount,
@@ -1372,7 +1442,12 @@
      */
     extend(name, factory) {
       if (modules[name]) return;
-      modules[name] = factory({ global, lyn, php, modules, report, runHandler, applyAttr, isPlainObject, reactive, raw, writes, hydrateAll, rpcUrl, pageUrl, whenReady, mount, unmount, inHtml, closestOf, parentElementOf }) || {};
+      // A module that fails to load is reported, and left out: the islands that need it say so (see need())
+      try {
+        modules[name] = factory({ global, lyn, php, modules, report, runHandler, applyAttr, isPlainObject, reactive, raw, writes, hydrateAll, rpcUrl, pageUrl, whenReady, mount, unmount, inHtml, closestOf, parentElementOf }) || {};
+      } catch (err) {
+        report(err, null, 'loading the "' + name + '" runtime module');
+      }
     },
     // Shows another page of the app: a normal page load, done in place by the nav module on 'spa' pages.
     // With { shallow: true } on the same origin, updates the URL via the History API without loading.
@@ -1403,7 +1478,10 @@
     parseHtml(html) {
       return new DOMParser().parseFromString(html, 'text/html');
     },
-    evalScript: null
+    evalScript: null,
+    // Hydration keeps all the text the server wrote until its value changes (not only numbers written another
+    // way, which it always keeps: see blocks.js keepsServerText()); set before the components' code runs
+    keepServerText: false
   };
 
   global.__lyn = lyn;

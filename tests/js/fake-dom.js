@@ -88,7 +88,16 @@ FakeNode.TEXT_NODE = 3;
 FakeNode.COMMENT_NODE = 8;
 FakeNode.DOCUMENT_FRAGMENT_NODE = 11;
 
-class FakeText extends FakeNode { constructor(v) { super(3); this.nodeValue = v; } }
+class FakeText extends FakeNode {
+  constructor(v) { super(3); this.nodeValue = v; }
+  /** Text.splitText(): this node keeps the text before offset (UTF-16 units), a new node after it the rest. */
+  splitText(offset) {
+    const rest = new FakeText(this.nodeValue.slice(offset));
+    this.nodeValue = this.nodeValue.slice(0, offset);
+    if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
+    return rest;
+  }
+}
 class FakeComment extends FakeNode { constructor(v) { super(8); this.nodeValue = v; } }
 class FakeFragment extends FakeNode { constructor() { super(11); } }
 
