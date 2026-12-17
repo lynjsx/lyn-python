@@ -1036,6 +1036,24 @@
     return v !== null && typeof v === 'object' && isArrayLike(v) ? valuesOf(v).map(textOf).join('') : php.strval(v);
   }
 
+  const NUMBER = /^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/;
+
+  /**
+   * Whether hydration keeps the server's text a where the browser would write b: the same text or number written
+   * another way (Python's 2.0, which JSON gives the browser as 2, or an int past 2^53 the browser holds rounded), or
+   * any text with lyn.keepServerText set. As runtime/blocks.js decides it for text in blocks (see sameNumber() there).
+   */
+  function keepsServerText(a, b) {
+    if (a === b || lyn.keepServerText === true) return true;
+    if (!NUMBER.test(a) || !NUMBER.test(b)) return false;
+    const x = Number(a);
+    const y = Number(b);
+    if (x === y || php.strval(x) === b) return true;
+    if (!(Math.abs(y) > Number.MAX_SAFE_INTEGER)) return false;
+    const digits = a.trim().split(/[eE]/)[0].replace(/[-+.]/g, '').replace(/^0+/, '').length;
+    return digits >= 15 && digits <= 100 && Number(y.toPrecision(digits)) === x;
+  }
+
   /**
    * el.closest(selector) and node.parentElement as the browser defines them. A <form> answers el.closest or
    * el.parentElement with the control of that name, so <form><input name="closest"></form> in html={...} content
@@ -1180,6 +1198,25 @@
       }
     }
 
+    // The text each binding last computed: an update writes a binding's node only when that text changes, so the
+    // text the server wrote that hydration keeps (see keepsServerText) stays until the binding's value changes
+    const shownTexts = new Map();
+
+    /** On hydration: the bindings whose server text is kept. Others (a page out of date) are written on the next update. */
+    function seedTexts() {
+      if (!def.texts) return;
+      for (const [slotId, fn] of Object.entries(def.texts)) {
+        const node = textSlots.get(slotId);
+        if (!node) continue;
+        try {
+          const str = textOf(fn(state, props));
+          if (keepsServerText(node.nodeValue, str)) shownTexts.set(slotId, str);
+        } catch (err) {
+          // (reported when it updates)
+        }
+      }
+    }
+
     function updateTexts() {
       if (!def.texts) return;
       for (const [slotId, fn] of Object.entries(def.texts)) {
@@ -1187,8 +1224,9 @@
         if (!node) continue;
         try {
           const str = textOf(fn(state, props));
-          if (node.nodeValue !== str) {
-            node.nodeValue = str;
+          if (shownTexts.get(slotId) !== str) {
+            if (node.nodeValue !== str) node.nodeValue = str;
+            shownTexts.set(slotId, str);
           }
         } catch (err) {
           report(err, compName, 'updating text binding ' + slotId);
@@ -1281,7 +1319,10 @@
     rootEl.__peUpdate = update;
 
     // Blocks are rendered by the browser on mount so their elements get event handlers
-    rendering(updateBlocks);
+    rendering(() => {
+      seedTexts();
+      return updateBlocks();
+    });
     if (def.page) {
       for (let i = 0; i < def.page.length; i++) {
         if (def.page[i].kind === 'head') {

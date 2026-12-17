@@ -152,9 +152,8 @@ runs the same fixtures as Python and, compiled, in Node, and pins each of these 
   `"5.0"` in Python, and `str(1e22)` is written with all its digits (`10000000000000000000000`), as Python writes
   the int, and `isinstance(2.0, float)` is `False` (`isinstance(2.0, int)` is `True`). Format numbers explicitly
   (`f"{x:.1f}"`) where it matters. The page keeps the server's text when it hydrates: `<li>{price}</li>` with
-  `price = 2.0` shows `2.0` until `price` changes, as does an int past 2^53 (below). In markup the browser renders (a
-  list or a condition), this holds for text that is the number alone: text that mixes it with other values in one
-  element, `<b>{price} {unit}</b>`, shows the browser's `2` when the page hydrates.
+  `price = 2.0` shows `2.0` until `price` changes (other state changing doesn't touch it), as does an int past 2^53
+  (below), also in text that mixes values (`<b>{price} {unit}</b>`).
 - **Ints are exact up to ±(2^53 − 1)** (9007199254740991). A bigger int is held as the nearest float:
   `2 ** 53 + 1` is `9007199254740992` in the browser, and `2 ** 1000` loses its last digits. Its type never
   changes (it is still an `int`, never a float or a `bigint`); only its value is rounded. Keep big ids and money in

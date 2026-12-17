@@ -67,11 +67,19 @@ def Index():
     big = state(2**60 + 1)
     whole = state(2.0)
     show = state(True)
+    n = state(0)
+    other = state(0)
     return <div>
         <ul>{[<li>{v}</li> for v in vals]}</ul>
         {<p><b>{whole}</b> <u>{big}</u></p> if show else <i>hidden</i>}
+        {<p id="mixed">{whole} {big}</p> if show else None}
+        {<p id="twice">{n}{n}</p> if show else None}
+        <p id="bound">{whole}</p>
+        <p id="other">{other}</p>
         <button id="add" onClick={lambda: (vals := vals + [3.5])}>add</button>
         <button id="bump" onClick={lambda: (whole := whole + 1)}>bump</button>
+        <button id="inc" onClick={lambda: (n := n + 1)}>inc</button>
+        <button id="poke" onClick={lambda: (other := other + 1)}>poke</button>
     </div>
 '''
 
@@ -143,12 +151,18 @@ class RuntimeSyncTest(unittest.TestCase):
     def test_hydration_keeps_the_servers_number_text_in_blocks(self) -> None:
         """Python writes 2.0 and 2**60 + 1 as the server rendered them; JSON gives the browser 2 and a rounded float,
         which blocks.js wrote over the server's text on load. It keeps the server's text now (lyn.keepServerText
-        stays off: only text that differs in how a number is written is kept)."""
+        stays off: only text that differs in how a number is written is kept): in a list, in a condition, in mixed
+        text that the server wrote as one text node (split into one node per value), and in a text binding, which
+        lyn.js writes only when its value changes, not on an update of other state."""
         _, app = self._app(NUMBERS_PAGE)
         page = call(app, "GET", "/", {"accept": "text/html"})
         self.assertEqual(page.status, 200, page.body_string)
         self.assertIn("<li>2.0</li><li>1152921504606846977</li><li>-0.5</li>", page.body_string)
         self.assertIn("<p><b>2.0</b> <u>1152921504606846977</u></p>", page.body_string)
+        # Mixed text in a block is one text node in the page; a text binding has its own
+        self.assertIn('<p id="mixed">2.0 1152921504606846977</p>', page.body_string)
+        self.assertIn('<p id="twice">00</p>', page.body_string)
+        self.assertIn('<p id="bound"><!--pe:t:0-->2.0<!--/pe:t:0--></p>', page.body_string)
         self.assertEqual(self._scenario("numbers", {"/": self._page(page)}), "ok")
 
     def test_one_island_that_throws_does_not_stop_the_others(self) -> None:

@@ -70,12 +70,31 @@ const scenarios = {
     await settle();
     assert.deepStrictEqual(texts(b, 'li'), ['2.0', '1152921504606846977', '-0.5'], 'a map keeps the server\'s text');
     assert.deepStrictEqual([b.$('b').textContent, b.$('u').textContent], ['2.0', '1152921504606846977'], 'a condition keeps the server\'s text');
+    const nodes = (id) => b.$('#' + id).childNodes.map((c) => c.nodeValue);
+    assert.deepStrictEqual(nodes('mixed'), ['2.0', ' ', '1152921504606846977'], 'mixed text: the server\'s, one node per value');
+    assert.deepStrictEqual(nodes('twice'), ['0', '0'], '{n}{n} with n = 0');
+    assert.strictEqual(b.$('#bound').textContent, '2.0', 'a text binding keeps the server\'s text');
+
+    // Other state changes: what the server wrote stays
+    b.$('#poke').click();
+    await settle();
+    assert.strictEqual(b.$('#other').textContent, '1');
+    assert.strictEqual(b.$('#bound').textContent, '2.0', 'a text binding keeps it on an unrelated update');
+    assert.deepStrictEqual(nodes('mixed'), ['2.0', ' ', '1152921504606846977']);
     b.$('#add').click();
     await settle();
     assert.deepStrictEqual(texts(b, 'li'), ['2.0', '1152921504606846977', '-0.5', '3.5'], 'rows whose value didn\'t change keep it');
+    b.$('#inc').click();
+    await settle();
+    assert.deepStrictEqual(nodes('twice'), ['1', '1'], '{n}{n} updates both');
+    assert.deepStrictEqual(nodes('mixed'), ['2.0', ' ', '1152921504606846977']);
+
+    // A changed value is the browser's; the others keep theirs
     b.$('#bump').click();
     await settle();
     assert.deepStrictEqual([b.$('b').textContent, b.$('u').textContent], ['3', '1152921504606846977'], 'a changed value is the browser\'s');
+    assert.strictEqual(b.$('#mixed').textContent, '3 1152921504606846977', 'mixed text: only the changed piece');
+    assert.strictEqual(b.$('#bound').textContent, '3');
     assert.strictEqual(b.errors.length, 0, JSON.stringify(b.errors));
   },
 
