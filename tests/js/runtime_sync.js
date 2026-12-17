@@ -1,7 +1,8 @@
 'use strict';
 
 // The browser runtime files lyn-python copies from Lyn PHP (blocks.js, call.js, components.js, hmr.js) with
-// lyn-python's own lyn.js, on pages the framework rendered.
+// lyn-python's own lyn.js and nav.js, on pages the framework rendered (or, for navigation, hot reloading and tag names
+// from data, pages written in the test the way the framework writes them).
 //   node runtime_sync.js <scenario> <pages.json> <runtime/dist>
 // pages.json maps a path to { status, headers, body } as the app answered it (fake-browser.js serves them, for
 // fetch() too, whatever the method). Prints "ok", or the failure with exit code 1.
@@ -132,6 +133,208 @@ const scenarios = {
     b.$('#before').click();
     await settle();
     assert.strictEqual(b.$('#before').textContent, '2', 'the others still update');
+  },
+
+  // Three component scripts (as while debugging), the middle one doesn't parse: after a navigation the scripts after
+  // it still run, so the islands after it work. It is reported once, with its component. First through
+  // lyn.evalScript, then as a browser runs an added <script> (its error goes to the window's "error" event).
+  async brokenScripts() {
+    const b = browser('/');
+    b.start(runtime);
+    await settle();
+    const link = (text) => b.$$('a').find((a) => a.textContent === text);
+    const island = (comp) => b.$('[data-pe-comp="' + comp + '"]');
+    const works = (comp) => {
+      const el = island(comp);
+      el.querySelector('button').dispatchEvent({ type: 'click' });
+      return !!el.__peState && el.__peState.n === 1;
+    };
+    const failures = () => b.errors.map((e) => e.component + ': ' + e.where + ': ' + e.error.name);
+
+    link('Eval').dispatchEvent({ type: 'click' });
+    await settle(30);
+    assert.deepStrictEqual(b.fullLoads, [], 'swapped in place');
+    assert.strictEqual(global.location.pathname, '/eval');
+    assert.deepStrictEqual(failures(), ['BrokenE: navigating: SyntaxError'], 'the broken script is reported once, with its component');
+    assert.ok(works('FirstE'), 'the island before it works');
+    assert.ok(works('ThirdE'), 'the island after it works');
+    assert.strictEqual(island('BrokenE').__peState, undefined, 'the broken one stays static');
+
+    // As a browser runs an added <script>: its error isn't thrown to the code that added it, but fired on the window
+    global.__lyn.evalScript = null;
+    const errorListeners = new Map();
+    const addEventListener = global.addEventListener;
+    global.addEventListener = (type, fn) => {
+      if (type === 'error') errorListeners.set(fn, true);
+      else addEventListener(type, fn);
+    };
+    global.removeEventListener = (type, fn) => { if (type === 'error') errorListeners.delete(fn); };
+    const body = global.document.body;
+    const appendChild = body.appendChild;
+    const prevented = [];
+    body.appendChild = function (node) {
+      const out = appendChild.call(this, node);
+      if (node.tagName === 'SCRIPT' && !node.hasAttribute('type')) {
+        try {
+          (0, eval)(node.textContent);
+        } catch (error) {
+          const event = { type: 'error', error, message: String(error), defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+          for (const fn of [...errorListeners.keys()]) fn(event);
+          prevented.push(event.defaultPrevented);
+        }
+      }
+      return out;
+    };
+    b.errors.length = 0;
+    link('Browser').dispatchEvent({ type: 'click' });
+    await settle(30);
+    assert.strictEqual(global.location.pathname, '/browser');
+    assert.deepStrictEqual(failures(), ['BrokenB: navigating: SyntaxError'], 'reported once, from the error event');
+    assert.deepStrictEqual(prevented, [true], 'and not also left to the browser as uncaught');
+    assert.strictEqual(errorListeners.size, 0, 'the listener is gone once the script ran');
+    assert.ok(works('FirstB'), 'the island before it works');
+    assert.ok(works('ThirdB'), 'the island after it works');
+    // An error event without an error (a script from elsewhere, its details hidden) is reported too
+    body.appendChild = function (node) {
+      const out = appendChild.call(this, node);
+      if (node.tagName === 'SCRIPT' && !node.hasAttribute('type')) {
+        for (const fn of [...errorListeners.keys()]) fn({ type: 'error', message: 'Script error.' });
+      }
+      return out;
+    };
+    b.errors.length = 0;
+    link('Eval').dispatchEvent({ type: 'click' });
+    await settle(30);
+    assert.deepStrictEqual(b.errors.map((e) => e.component + ': ' + e.error.message), ['FirstE: Script error.', 'BrokenE: Script error.', 'ThirdE: Script error.']);
+  },
+
+  // A hot reload whose edited page has a script that throws ahead of the islands after it: those still get their code
+  async brokenScriptsHot() {
+    const b = browser('/');
+    b.start(runtime);
+    assert.strictEqual(global.__lyn.hmrMode(), 'poll');
+    await settle(10);
+    global.__lyn.hmrInterval = 1e9;
+    assert.deepStrictEqual(b.errors, []);
+    pages['/'] = pages['edited'];
+    pages['/_lyn/hmr'].body = '{"code":"b","css":"a"}';
+    assert.strictEqual(await global.__lyn.hmrCheck(), 'code');
+    assert.strictEqual(global.__brokenRuns, 1);
+    assert.deepStrictEqual(b.errors.map((e) => e.component + ': ' + e.where + ': ' + e.error.message), ['null: hot reload: broken'], 'reported once');
+    for (const comp of ['FirstHot', 'ThirdHot']) {
+      const el = b.$('[data-pe-comp="' + comp + '"]');
+      el.querySelector('button').dispatchEvent({ type: 'click' });
+      assert.strictEqual(el.__peState && el.__peState.n, 1, comp + ' works');
+    }
+    assert.strictEqual(b.$('[data-pe-comp="BrokenHot"]').__peState, undefined);
+  },
+
+  // SPA navigation from a page whose islands need no runtime module to one whose island needs blocks.js and call.js:
+  // lyn-python writes those modules into the page's components script (not as <script src> files), so they arrive
+  // and run with the new page's components, and its island works
+  async spaModules() {
+    const b = browser('/');
+    b.start(runtime);
+    await settle();
+    assert.ok(!global.__pe.h, 'the first page has no blocks module');
+    b.$('#a').click();
+    await settle();
+    assert.strictEqual(b.$('#a').textContent, '1');
+    b.$$('a').find((a) => a.textContent === 'B').dispatchEvent({ type: 'click' });
+    await settle(30);
+    assert.deepStrictEqual(b.fullLoads, [], 'swapped in place');
+    assert.strictEqual(global.location.pathname, '/b');
+    assert.strictEqual(b.$('#shown'), null);
+    b.$('#t').click();
+    await settle();
+    assert.strictEqual(b.$('#shown') && b.$('#shown').textContent, 'shown', 'the block (blocks.js) renders');
+    b.$('#go').click();
+    await settle(20);
+    assert.strictEqual(b.$('#st').textContent, 'success', 'the call (call.js) runs');
+    assert.ok(b.fetches.some((f) => f.url === '/api/ping'));
+    assert.deepStrictEqual(b.errors, []);
+  },
+
+  // An island whose blocks take their tag names from state (compiled Python names its tags in its source; this is
+  // what a hand-written definition could do): <script> (any case, also in SVG), <base> and what is not a tag name
+  // render nothing and are reported once each; a template holding one gets an inert <template>
+  async tagsFromData() {
+    const b = browser('/');
+    const made = [];
+    const doc = global.document;
+    const createElement = doc.createElement.bind(doc);
+    const createElementNS = doc.createElementNS.bind(doc);
+    doc.createElement = (t) => { made.push(String(t).toLowerCase()); return createElement(t); };
+    doc.createElementNS = (ns, t) => { made.push(String(t).toLowerCase()); return createElementNS(ns, t); };
+    b.start(runtime);
+    await settle();
+    const tpl = JSON.stringify({ tree: ['div', {}, ['SCRIPT', {}, 'window.ran = true'], ['b', {}, 0]], parts: [[[1, 0], 2, null]] });
+    global.__lyn.register('Port', {
+      blocks: {
+        0: (s) => __pe.h(s.tag, null, s.text),
+        1: (s) => __pe.frag(__pe.h('b', null, 'before'), __pe.h(s.tag, null, s.text), __pe.h('i', null, 'after')),
+        2: (s) => (s.on ? __pe.t(tpl, null, [s.text]) : null),
+        3: (s) => __pe.h(s.svgTag, { r: '1' }, s.text),
+      },
+    }); // (registering hydrates it)
+    await settle();
+    const island = b.$('[data-pe-comp="Port"]');
+    const P = island.__peState;
+    const errors = b.errors;
+    const reports = () => errors.map((e) => e.component + ': ' + e.where);
+    const tags = (node = island) => node.childNodes.filter((n) => n.nodeType === 1).flatMap((el) => [el.tagName.toLowerCase(), ...tags(el)]);
+    assert.ok(P, 'the island hydrated');
+    assert.deepStrictEqual(tags(), ['p', 'b', 'p', 'i', 'svg', 'circle']);
+
+    P.tag = 'script';
+    P.text = 'window.ran = true';
+    await settle();
+    assert.deepStrictEqual(tags(), ['b', 'i', 'svg', 'circle'], 'a <script> from data renders nothing; what is around it stays');
+    assert.deepStrictEqual(reports(), ['Port: rendering <script>'], 'reported once');
+    for (const tag of ['SCRIPT', 'ScRiPt']) {
+      P.tag = tag;
+      P.text = 'window.ran = "' + tag + '"';
+      await settle();
+      assert.deepStrictEqual(tags(), ['b', 'i', 'svg', 'circle'], 'in any case');
+    }
+    assert.strictEqual(errors.length, 1, 'still reported once');
+    P.tag = 'base';
+    P.text = '';
+    await settle();
+    assert.deepStrictEqual(tags(), ['b', 'i', 'svg', 'circle'], 'nor a <base>');
+    P.tag = '#node';
+    await settle();
+    P.tag = 42;
+    await settle();
+    assert.deepStrictEqual(tags(), ['b', 'i', 'svg', 'circle'], 'nor what is not a tag name');
+    P.svgTag = 'script';
+    await settle();
+    P.svgTag = 'svg:script';
+    await settle();
+    assert.deepStrictEqual(tags(), ['b', 'i', 'svg'], 'nor an SVG script');
+
+    // A template that holds one keeps its shape, with an inert <template> where the script was
+    P.on = true;
+    P.text = 'hole';
+    await settle();
+    const div = island.querySelector('div');
+    assert.deepStrictEqual(div.childNodes.map((n) => n.tagName.toLowerCase()), ['template', 'b']);
+    assert.strictEqual(div.querySelector('b').textContent, 'hole', "the template's values still go where they belong");
+
+    // The island goes on working
+    P.tag = 'p';
+    P.text = 'back';
+    P.svgTag = 'circle';
+    await settle();
+    assert.deepStrictEqual(tags(), ['p', 'b', 'p', 'i', 'div', 'template', 'b', 'svg', 'circle']);
+    assert.strictEqual(island.querySelector('p').textContent, 'back');
+    assert.ok(!made.includes('script') && !made.includes('base') && !made.includes('svg:script'), 'no such element was ever made: ' + made.join(','));
+    assert.strictEqual(global.ran, undefined);
+    assert.deepStrictEqual(reports(), [
+      'Port: rendering <script>', 'Port: rendering <base>', 'Port: rendering <#node>', 'Port: rendering <42>', 'Port: rendering <svg:script>',
+    ], 'each refused name once (any case)');
+    assert.ok(/could run data as code/.test(errors[0].error.message));
+    assert.ok(/not a tag name/.test(errors[2].error.message));
   },
 };
 

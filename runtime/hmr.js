@@ -237,7 +237,8 @@ __lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
       body.insertBefore(node, runtimeTag && runtimeTag.parentNode === body ? runtimeTag : null);
     }
     const t3 = clock();
-    for (const script of components) runScript(script.textContent);
+    // Each on its own: one that throws is reported, and the islands after it still get their code
+    for (const script of components) runScript(script.textContent, 'hot reload');
     hydrateAll();
     for (const id of restored) {
       const el = document.querySelector('[data-pe-id="' + id + '"]');
