@@ -362,6 +362,8 @@ Without a `registry.json`, Studio finds components from the folder names.
 **Pinned to a commit.** A branch keeps moving, so Studio reads everything for one listing from the same commit, and
 installs that commit: what you reviewed is what you get. Listings are cached for 5 minutes; **Refresh** reloads.
 
+Redirects are followed only within the same host, and a component is never written through a symlink.
+
 **The lock file.** Each install from GitHub is recorded in `lyn-ui.lock.json` at your app's root:
 
 ```json

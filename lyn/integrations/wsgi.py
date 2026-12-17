@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterable
 
+from ..auth import Auth
 from ..http.app import App
 from ..project import Project
 
@@ -29,4 +30,6 @@ class WsgiMiddleware:
         path = str(environ.get("PATH_INFO", "/"))
         if path == self._prefix or path.startswith(self._prefix + "/"):
             return self.lyn_app(environ, start_response)
-        return self._host_app(environ, start_response)
+        # Auth.login() in a view of the host app must not sign in the next visitor
+        with Auth.request_scope():
+            return self._host_app(environ, start_response)

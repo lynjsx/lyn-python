@@ -8,7 +8,7 @@
  * so that layout and its islands keep their state, then updates the URL, title, scroll and focus. Anything
  * that can't be done in place (another site, a non-Lyn response, a new deploy) is a normal page load.
  */
-__lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) => {
+__lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady, inHtml }) => {
   const nav = {
     controller: null,
     seq: 0,
@@ -54,6 +54,21 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
     return url;
   }
 
+  /**
+   * Whether the browser would show this response as a page of the site. A download (Content-Disposition:
+   * attachment) or a sandboxed document (Content-Security-Policy: sandbox) is how a site serves HTML it doesn't
+   * trust, such as a file someone uploaded: swapped in here, its scripts would run as the site's own.
+   */
+  function isPage(type, disposition, csp) {
+    return type.indexOf('text/html') >= 0 && !/^\s*attachment/i.test(disposition) && !/(^|[;,])\s*sandbox\b/i.test(csp);
+  }
+
+  /** The nonces a Content-Security-Policy header allows, or null when it has none (and nonces don't matter). */
+  function cspNonces(csp) {
+    const found = csp.match(/'nonce-[^']+'/g);
+    return found ? found.map((n) => n.slice(7, -1)) : null;
+  }
+
   async function fetchPage(href, signal) {
     const res = await fetch(href, {
       method: 'GET',
@@ -62,11 +77,13 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
       signal
     });
     const type = res.headers.get('content-type') || '';
+    const csp = res.headers.get('content-security-policy') || '';
     return {
       url: res.url, // the final URL, after redirects
       status: res.status,
       timing: res.headers.get('server-timing') || '',
-      html: type.indexOf('text/html') >= 0 ? await res.text() : null
+      nonces: cspNonces(csp),
+      html: isPage(type, res.headers.get('content-disposition') || '', csp) ? await res.text() : null
     };
   }
 
@@ -97,7 +114,8 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
   function slotOf(doc, layout) {
     const slots = doc.querySelectorAll('lyn-slot');
     for (let i = 0; i < slots.length; i++) {
-      if ((slots[i].getAttribute('data-pe-slot') || '') === layout) return slots[i];
+      // (one inside html={...} content came with that HTML, not from Lyn)
+      if ((slots[i].getAttribute('data-pe-slot') || '') === layout && !inHtml(slots[i])) return slots[i];
     }
     return null;
   }
@@ -109,6 +127,14 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
   function scriptNonce() {
     const runtime = document.querySelector('script[data-lyn-runtime]');
     return runtime ? (runtime.nonce || runtime.getAttribute('nonce') || '') : '';
+  }
+
+  /**
+   * Whether the fetched page's own policy would run this script: with nonces in its Content-Security-Policy, only a
+   * script that has one. Scripts run here get this page's nonce, so one injected into the new page would pass.
+   */
+  function allowedBy(nonces, script) {
+    return !nonces || nonces.indexOf(script.nonce || script.getAttribute('nonce') || '') >= 0;
   }
 
   /** Runs a script from a fetched page (component registrations) with this page's CSP nonce. */
@@ -126,7 +152,7 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
   }
 
   /** Adds the new page's <head> elements this document doesn't have yet (stylesheets, meta tags). */
-  function mergeHead(next) {
+  function mergeHead(next, nonces) {
     const head = document.head;
     const have = new Set(Array.from(head.children).map((el) => el.outerHTML));
     for (const el of Array.from(next.head.children)) {
@@ -142,10 +168,13 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
         }
       }
       if (tag === 'script') {
+        const allowed = allowedBy(nonces, el);
+        if (!allowed && !el.getAttribute('src')) continue;
         const s = document.createElement('script');
         for (const attr of Array.from(el.attributes)) s.setAttribute(attr.name, attr.value);
         const nonce = scriptNonce();
-        if (nonce) s.setAttribute('nonce', nonce);
+        // (a script with a src may be allowed by its host instead: this page's policy decides, without the nonce)
+        if (nonce && allowed) s.setAttribute('nonce', nonce);
         s.textContent = el.textContent;
         head.appendChild(s);
       } else {
@@ -160,7 +189,7 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
   }
 
   /** Swaps the new page in below the deepest shared layout. Returns false if it can't. */
-  function swapPage(next) {
+  function swapPage(next, nonces) {
     const before = layoutsOf(document);
     const after = layoutsOf(next);
     let shared = 0;
@@ -172,7 +201,7 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
 
     document.title = next.title;
     setMeta('lyn-layouts', after.join(','));
-    mergeHead(next);
+    mergeHead(next, nonces);
 
     // onMount cleanups (intervals, listeners) of what leaves the page
     for (const node of Array.from(oldSlot.childNodes)) lyn.unmount(node);
@@ -180,7 +209,9 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
     for (const node of Array.from(newSlot.childNodes)) oldSlot.appendChild(node);
 
     // One script, or while debugging, the runtime's part and then each component's
-    for (const script of Array.from(next.querySelectorAll('script[data-lyn-components]'))) runScript(script.textContent);
+    for (const script of Array.from(next.querySelectorAll('script[data-lyn-components]'))) {
+      if (allowedBy(nonces, script)) runScript(script.textContent);
+    }
     hydrateAll();
     return oldSlot;
   }
@@ -307,7 +338,7 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
       if (opts.replace) global.history.replaceState(state, '', finalUrl.href);
       else global.history.pushState(state, '', finalUrl.href);
     }
-    const slot = swapPage(next);
+    const slot = swapPage(next, page.nonces);
     if (!slot) {
       fullLoad(finalUrl.href);
       return;

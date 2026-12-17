@@ -38,8 +38,11 @@ clean = validate(
 
 Supported rules: `required`, `string`, `int` / `integer`, `numeric`, `email`, `min:N`, `max:N`, `in:a,b,c`. On a field with
 `int` / `integer` / `numeric`, `min` and `max` compare the number (`"100"` fails `integer|max:10`); otherwise they compare a
-string's length. An unknown rule name raises `ValueError`, so a typo can't pass silently. Failures raise `ValidationError`
+string's length, or count a list's items. An unknown rule name raises `ValueError`, so a typo can't pass silently. Failures raise `ValidationError`
 which `App` renders as HTTP `422` with `{"ok": false, "error": "...", "data": {"errors": {...}}}`.
+
+JSON bodies are parsed strictly: `NaN`, `Infinity` and numbers too big for a float make the body invalid, and
+`float` parameters don't accept `"nan"` or `"inf"`.
 
 ## Middleware (`app.use()`)
 

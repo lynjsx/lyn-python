@@ -47,12 +47,17 @@ return Response.json({"ok": True}, headers={"set-cookie": Auth.session_cookie(to
 
 # at logout: the token stops working at once, not only when it expires
 Auth.revoke_session(req.cookies.get("lyn_session"))
+
+# when the password changes or the account is disabled: every token made for this user so far (payload "id")
+Auth.revoke_user_sessions(user["id"])
 ```
 
 Every token has its own id (`_sid`), so each login makes a new one. `Auth.revoke_session()` keeps the id in
 `Cache` until the token would have expired: with several processes, use a shared store (`Cache.use(...)` with
-Redis or a shared folder). While `App` handles a request, `Auth.login()` / `Auth.logout()` change only that
-request's user, never other requests'.
+Redis or a shared folder). `Cache.flush()` leaves these entries in place. While `App` handles a request, `Auth.login()` / `Auth.logout()` change only that
+request's user, never other requests'. The Flask, Django and FastAPI integrations do the same for the views of the host
+app. Where none of them handles the request, put it in `with Auth.request_scope():`; outside one, `Auth.login()` sets
+the user of the whole process (for scripts and tests).
 
 ## Protecting RPCs & Endpoints (`@auth`, `@rate_limit`)
 
@@ -72,7 +77,29 @@ who opens an `@auth` page is redirected to `Auth.login_redirect()`; a user witho
 has an ability when `user.can(ability)` is true, or, for a dict user, when it is in `user["abilities"]` or equals
 `user["role"]` (`role == "admin"` has every ability). Rate limits count per function and client IP
 (`Request.client_ip`: behind a reverse proxy, list it in `trusted_proxies` or `LYN_TRUSTED_PROXIES`, or every
-visitor shares the proxy's address).
+visitor shares the proxy's address). An IPv6 client counts by its /64 network. With several processes, set a
+shared `Cache` store (Redis or a folder), or each process counts on its own.
+
+### What a guard covers
+
+`@auth`, `@permission` and `@rate_limit` check calls from outside: a page, an endpoint, an RPC call (each one in a
+batch), a call from the admin console.
+
+- On a **`Layout`** they hold for every page inside it, except the sign-in page (`Auth.login_redirect()`).
+- On a **component** inside a page, `@auth` and `@permission` leave it out for visitors they refuse. `@rate_limit` works
+  on pages and layouts only.
+- **Your own code isn't checked.** A page that calls `list_orders()` while it renders gets the orders, also when
+  `list_orders` has `@auth` for its RPC calls. Put `@auth` on the page too.
+- A function or component with a guard, or any other decorator, is never compiled into browser JavaScript (only
+  `functools.cache` and `lru_cache` are ignored there).
+
+Write arguments out: `@auth("admin")`, `@rate_limit(max=30, per=60)`. A guard that can't work is a compile error: a constant
+instead of a string, an unknown option, a second `@auth`, a guard on a function that nothing outside can call or inside
+another function, a bare `auth("admin")` with no `def` below it. To reuse a guard, name it: `boss_only = auth("boss")`, then
+`@boss_only`. `Permissions.grant([...])` while a request is handled holds for that request; at startup it holds for everybody.
+
+Middleware sees `req.path` as routes are matched with it: decoded, and without a trailing slash (`/admin/` is
+`/admin`). Still, a guard on the page or its layout is safer than comparing paths.
 
 ### Cross-site requests
 

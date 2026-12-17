@@ -190,6 +190,8 @@ class PyToJs:
         self._state_vars = set(state_vars or ())
         self._derived_vars = dict(derived_vars or {})
         self._prop_vars = set(prop_vars or ())
+        self.used_props: set[str] = set()
+        self.used_fns: set[str] = set()
         self._local_handlers = dict(local_handlers or {})
         self._call_runners = dict(call_runners or {})
         self._server_fns = set(server_fns or ())
@@ -570,6 +572,7 @@ class PyToJs:
         if name in self._state_vars:
             return f"s.{name}"
         if name in self._prop_vars:
+            self.used_props.add(name)
             return f"p.{name}"
         return name
 
@@ -583,6 +586,7 @@ class PyToJs:
         if name in self._derived_vars:
             return f"({self.emit_expr(self._derived_vars[name])})"
         if name in self._prop_vars:
+            self.used_props.add(name)
             return f"p.{name}"
         if name in self._call_runners:
             self.used_modules.add("call")
@@ -594,6 +598,7 @@ class PyToJs:
             self._use_py(BUILTIN_MAP[name])
             return f"__pe.py.{BUILTIN_MAP[name]}"
         if name in self._browser_fns:
+            self.used_fns.add(name)
             return f"__pe.fn.{name}"
         return name
 
@@ -1063,6 +1068,7 @@ class PyToJs:
                 return f"await __lyn.callServer({json.dumps(fname)}, [{', '.join(js_args)}])"
 
             if fname in self._browser_fns:
+                self.used_fns.add(fname)
                 return f"__pe.fn.{fname}({', '.join(js_args)})"
 
             if fname == "sorted":

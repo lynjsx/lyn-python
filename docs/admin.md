@@ -293,16 +293,18 @@ When an `Admin.TABLE` and an `Admin.IMPORT` share the same `group`, the table to
 
 ## 7. Built-in Login, Localhost Picker & Production Security
 
-`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with per-IP brute-force rate limiting (`10` attempts / `60s`), signed purpose-separated HttpOnly cookies, and a Sign Out button in the topbar.
+`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (counted in `Cache` when that is a shared store; `10` attempts / `60s` from one address, `30` / 15 minutes on one account from all addresses), signed purpose-separated HttpOnly cookies, and a Sign Out button in the topbar.
 
 Credentials are verified automatically in this priority order:
 1. **Custom verifier**: `app.admin(authenticate=lambda email, password, req: ...)`
 2. **Environment credentials**: `LYN_ADMIN_PASSWORD_HASH` (or `LYN_ADMIN_PASSWORD`) + optional `LYN_ADMIN_EMAIL` / `LYN_ADMIN_USER` (defaults to `admin`)
-3. **Database `users` table (`Auth`)**: verifies email/username against `Auth.table_name()` and `Auth.password_column()` with constant-time dummy-hash protection
+3. **Database `users` table (`Auth`)**: verifies email/username against `Auth.table_name()` and `Auth.password_column()` with constant-time dummy-hash protection. Without an `ability`, `guard` or `authenticate`, only administrators get in: an admin `role` (below), or the `admin` or `*` permission. Any other account gets `403`
+
+A session lasts 24 hours and follows its login: for a database account, the row is read again on each request, so a changed role counts at once and a changed password or a deleted row ends the session. A changed `LYN_ADMIN_PASSWORD*` ends sessions made with the old one. The framework can't recheck an `authenticate=` login: call `Auth.revoke_user_sessions(user_id)` to end those.
 
 ### Localhost Quick Admin Sign-In (Development Only)
 
-When running on localhost (`127.0.0.1` / `::1`) in development (`APP_ENV != "production"`), the login screen automatically displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `("admin", "super", "superadmin", "super_admin", "owner")` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, and the endpoint is **strictly disabled in production**.
+When running on localhost (`127.0.0.1` / `::1`) in development (`APP_ENV != "production"`), the login screen automatically displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `("admin", "super", "superadmin", "super_admin", "owner")` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, and the endpoint is **strictly disabled in production**. It needs a local address in the browser too: `localhost`, `*.localhost`, an IP address, or a name in `allowed_hosts`. Any other name could be a website that points its own domain at your machine.
 
 ### Production Configuration (Fail-Closed)
 
@@ -335,7 +337,7 @@ app.admin(
 Security guarantees enforced on every request:
 - Every `/_lyn/admin/api/*` call requires `X-Lyn-Admin: 1`, same-origin `Origin`/`Host`, and non-`cross-site` `Sec-Fetch-Site`.
 - Per-item `@admin(ability="...")` (or `@auth("...")`) hides unauthorized items from `/_lyn/admin/api/schema` and refuses direct `/_lyn/admin/api/invoke` calls with HTTP `403`.
-- Target functions' own `@auth`, `@permission`, and `@rate_limit` decorators are always enforced on invocation.
+- Target functions' own `@auth`, `@permission`, and `@rate_limit` decorators are always enforced on invocation, on `Admin.register(...)` handlers too, and so is the app's `Config.rpc_guard` (except for `@route` endpoints).
 - Responses always include `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-origin`, and `Referrer-Policy: no-referrer`.
 
 ---
@@ -343,6 +345,15 @@ Security guarantees enforced on every request:
 ## 8. Granular RBAC — Permission Objects, Roles & User Groups
 
 Lyn Admin includes a built-in **Access Control** tab (`/_lyn/admin#rbac/roles`) where administrators create **Roles**, assign granular **Permission Objects** via categorized checkboxes (or wildcards like `*` and `tasks.*`), create **User Groups**, assign Roles to User Groups, manage group members, and inspect any user's effective permissions live.
+
+### Who may change roles
+
+Getting into the console isn't enough to use Access Control, or a support account could give itself every permission:
+
+- **Full access**: `role` is `admin`, `super`, `superadmin`, `super_admin` or `owner`; the user holds `admin` or `*`; the console itself is gated with `ability="admin"`; the console is in its localhost development mode; a `guard` let in somebody who isn't a signed-in user; or `authenticate` returned a user without a role.
+- **The `admin.rbac` permission**: may see the tab and edit roles and groups, but only give, take away or edit permissions they hold themselves.
+
+Everybody else gets a `403` on that tab. The inspector shows a user's id, name, email and role, never the row's other columns.
 
 ### 4 Ways Developers Define & Check Permission Objects
 

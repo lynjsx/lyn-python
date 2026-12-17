@@ -29,6 +29,8 @@ class JsEmitter:
         self._used_modules: set[str] = set()
         self._used_py: set[str] = set()
         self._component_js: dict[str, str] = {}
+        self._used_props: set[str] = set()
+        self._used_fns: set[str] = set()
         self._referenced_components: set[str] = set()
 
     def emit(self) -> JsEmitResult:
@@ -44,12 +46,6 @@ class JsEmitter:
 
         parts: list[str] = []
 
-        # Emit pure Python helpers compiled to JS (`__pe.fn.<name>`) when the file has islands
-        if self._island_plans:
-            for fn in self._analysis.functions:
-                if fn.can_run_in_browser and not fn.called_from_handlers:
-                    parts.append(self._emit_browser_helper(fn, browser_fns))
-
         island_chunks: list[str] = []
         for comp_name, plan in self._island_plans.items():
             js = self._emit_island(plan, server_fns, browser_fns, component_names)
@@ -59,10 +55,21 @@ class JsEmitter:
         # Emit client component templates for any same-file stateless components rendered inside dynamic blocks
         for cname in sorted(self._referenced_components):
             cdef = comp_by_name.get(cname)
-            if cdef is not None and not cdef.is_interactive:
+            # One with a guard or another decorator stays on the server: the browser would skip it, and show the markup.
+            guarded = cdef is not None and (cdef.auth or cdef.rate_limit or cdef.permissions or cdef.ast_node.decorator_list)
+            if cdef is not None and not cdef.is_interactive and not guarded:
                 parts.append(self._emit_client_component_template(cdef, browser_fns, component_names))
 
         parts.extend(island_chunks)
+
+        # Pure Python helpers compiled to JS (`__pe.fn.<name>`): those the code above calls, and the ones they call.
+        # One that only server code uses stays there, with whatever key or rule is written in it.
+        helpers: dict[str, str] = {}
+        while missing := self._used_fns - helpers.keys():
+            for fn in self._analysis.functions:
+                if fn.name in missing:
+                    helpers[fn.name] = self._emit_browser_helper(fn, browser_fns)
+        parts[:0] = [helpers[fn.name] for fn in self._analysis.functions if fn.name in helpers]
 
         return JsEmitResult(
             js_code="\n".join(parts),
@@ -107,6 +114,7 @@ class JsEmitter:
         component_names: set[str],
     ) -> str:
         comp = plan.component
+        self._used_props: set[str] = set()
 
         state_vars: set[str] = set()
         for sv in comp.state_vars:
@@ -233,6 +241,7 @@ class JsEmitter:
         if comp.uses_nav:
             self._used_modules.add("nav")
 
+        plan.used_props = {name: True for name in sorted(self._used_props)}
         return f"__lyn.register({json.dumps(comp.name)}, {{ {', '.join(def_fields)} }});"
 
     def _emit_call_spec_js(self, cs: CallSpec, make_trans: Any) -> str:
@@ -288,5 +297,7 @@ class JsEmitter:
 
     def _merge_usage(self, trans: PyToJs) -> None:
         self._used_py.update(trans.used_py)
+        self._used_props.update(trans.used_props)
+        self._used_fns.update(trans.used_fns)
         self._used_modules.update(trans.used_modules)
         self._referenced_components.update(trans.used_components)

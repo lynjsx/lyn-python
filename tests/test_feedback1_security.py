@@ -425,7 +425,7 @@ class Feedback1SecurityTest(unittest.TestCase):
         with self.assertRaises(PayloadTooLarge):
             Request.from_wsgi({"REQUEST_METHOD": "POST", "CONTENT_LENGTH": str(64 << 20), "wsgi.input": Endless()})
         with self.assertRaises(PayloadTooLarge):
-            Request.from_wsgi({"REQUEST_METHOD": "POST", "wsgi.input": Endless()}, max_body_bytes=1024)
+            Request.from_wsgi({"REQUEST_METHOD": "POST", "wsgi.input_terminated": True, "wsgi.input": Endless()}, max_body_bytes=1024)
         app = self.app({"ui/pages/index.lynpy": INDEX}, max_body_bytes=1024)
         statuses: list[int] = []
         app({"REQUEST_METHOD": "POST", "PATH_INFO": "/x", "CONTENT_LENGTH": "4096", "wsgi.input": Endless()}, lambda s, h: statuses.append(int(s.split()[0])))

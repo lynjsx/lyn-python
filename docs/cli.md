@@ -6,7 +6,7 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 
 | Command | Purpose |
 | --- | --- |
-| `lynpy new <dir>` | Scaffold a new `.lynpy` project with layout, interactive home page, static page, and CSS |
+| `lynpy new <dir>` | Scaffold a new `.lynpy` project with layout, interactive home page, static page, and CSS. Files already there are kept |
 | `lynpy serve [dir] [--port 8080] [--host 127.0.0.1] [--no-hot] [--split=ROLE]` | Start the multi-threaded dev server with state-preserving HMR and Lyn Studio |
 | `lynpy check [dir] [--format=text\|json\|github]` | Compile & validate all `.lynpy` files without starting a server (ideal for CI) |
 | `lynpy list [dir] [--json]` | Print discovered pages, endpoints, components, and server RPC functions |

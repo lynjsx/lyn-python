@@ -5,17 +5,19 @@ CSRF helpers, OAuth 2.0 PKCE S256 helpers, and session/security/CORS middlewares
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 import hashlib
 import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .env import Env
 from .errors import LynError
@@ -28,7 +30,14 @@ _request_user_var: ContextVar[Any] = ContextVar("lyn_auth_request_user", default
 # current_user_resolver's answer is cached for this request only, never for the whole process.
 _in_request: ContextVar[bool] = ContextVar("lyn_auth_in_request", default=False)
 _request_resolved: ContextVar[Any] = ContextVar("lyn_auth_request_resolved", default=_UNSET)
+# The user login() set, and the permissions Permissions.grant() gave, during this request. A holder, not the value: a framework may run parts of one request in
+# copies of its context (FastAPI's threads), where a ContextVar set in one is not seen in the others.
+_request_box: ContextVar[dict[str, Any] | None] = ContextVar("lyn_auth_request_box", default=None)
+# Permissions.effective_permissions() answers for this request; None outside one.
+_request_permissions: ContextVar[dict[str, list[str]] | None] = ContextVar("lyn_auth_permissions", default=None)
 MIN_SECRET_BYTES = 32
+_COOKIE_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_COOKIE_VALUE_RE = re.compile(r"[!#-+\--:<-\[\]-~]*")
 # PBKDF2 iteration counts accepted from a stored hash: a huge count would make verifying it a denial of service.
 MIN_PASSWORD_ITERATIONS = 1_000
 MAX_PASSWORD_ITERATIONS = 10_000_000
@@ -96,15 +105,34 @@ class Auth:
         _request_user_var.reset(token)
 
     @classmethod
-    def begin_request(cls) -> tuple[Token[bool], Token[Any], Token[Any]]:
+    def begin_request(cls) -> tuple[Token[Any], ...]:
         """Marks the start of a request (App does this): user changes stay inside it. Pass the result to end_request."""
-        return (_in_request.set(True), _request_user_var.set(_UNSET), _request_resolved.set(_UNSET))
+        return (
+            _in_request.set(True),
+            _request_user_var.set(_UNSET),
+            _request_resolved.set(_UNSET),
+            _request_permissions.set({}),
+            _request_box.set({}),
+        )
 
     @classmethod
-    def end_request(cls, tokens: tuple[Token[bool], Token[Any], Token[Any]]) -> None:
+    def end_request(cls, tokens: tuple[Token[Any], ...]) -> None:
+        _request_box.reset(tokens[4])
+        _request_permissions.reset(tokens[3])
         _request_resolved.reset(tokens[2])
         _request_user_var.reset(tokens[1])
         _in_request.reset(tokens[0])
+
+    @classmethod
+    @contextmanager
+    def request_scope(cls) -> Iterator[None]:
+        """Keeps login() / logout() and the resolver's answer inside the block. App, and the Flask, Django and FastAPI
+        integrations, do this for every request; use it around a request handled without any of them."""
+        tokens = cls.begin_request()
+        try:
+            yield
+        finally:
+            cls.end_request(tokens)
 
     @classmethod
     def in_request(cls) -> bool:
@@ -118,7 +146,7 @@ class Auth:
     def login(cls, user: Any) -> None:
         """Sets the current user: for this request only while App handles one, else for the process (CLI, tests)."""
         if _in_request.get():
-            _request_user_var.set(user)
+            cls._set_request_user(user)
         else:
             cls._session_user = user
             cls._cached_user = user
@@ -129,7 +157,7 @@ class Auth:
     def logout(cls) -> None:
         """Clears the current user (this request's only, inside a request). Use revoke_session() for the token."""
         if _in_request.get():
-            _request_user_var.set(None)
+            cls._set_request_user(None)
         else:
             cls._session_user = None
             cls._cached_user = None
@@ -138,11 +166,22 @@ class Auth:
                 _request_user_var.set(None)
         cls._clear_permissions_cache()
 
+    @staticmethod
+    def _set_request_user(user: Any) -> None:
+        box = _request_box.get()
+        if box is not None:
+            box["user"] = user
+        if box is None or _request_user_var.get() is not _UNSET:
+            _request_user_var.set(user)
+
     @classmethod
     def user(cls) -> Any:
         req_u = _request_user_var.get()
         if req_u is not _UNSET:
             return req_u
+        box = _request_box.get()
+        if box and "user" in box:
+            return box["user"]
         if _in_request.get():
             # Never a user another request logged in or resolved: ask the resolver once per request.
             if cls._current_user_resolver is None:
@@ -153,10 +192,9 @@ class Auth:
                 _request_resolved.set(cached)
             return cached
         if cls._current_user_resolver is not None:
-            if not cls._user_loaded:
-                cls._cached_user = cls._current_user_resolver()
-                cls._user_loaded = True
-            return cls._cached_user
+            # Asked each time unless login() was called: this may be a request of another framework (a Django template
+            # with a component in it), and the next one is somebody else's.
+            return cls._cached_user if cls._user_loaded else cls._current_user_resolver()
         return cls._session_user
 
     @classmethod
@@ -315,6 +353,7 @@ class Auth:
         one is made at every login and revoke_session() can end one before it expires."""
         data = dict(payload)
         data["_exp"] = int(time.time()) + int(ttl)
+        data["_iat"] = time.time()
         data["_sid"] = secrets.token_hex(16)
         raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
         b64 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
@@ -338,7 +377,7 @@ class Auth:
                 return None
             if time.time() > float(parsed["_exp"]):
                 return None
-            if cls.is_revoked(parsed.get("_sid")):
+            if cls.is_revoked(parsed.get("_sid")) or cls.is_cut_off(parsed.get("id"), parsed.get("_iat")):
                 return None
             return parsed
         except LynError:
@@ -376,6 +415,29 @@ class Auth:
 
         return bool(Cache.get(cls.REVOKED_PREFIX + sid))
 
+    CUTOFF_PREFIX = "lyn:session-cutoff:"
+
+    @classmethod
+    def revoke_user_sessions(cls, user_id: Any) -> None:
+        """Ends every session token made so far for the user with this id (the payload's `id`): call it when a
+        password changes or an account is disabled. Like revoke_session(), it needs a shared Cache store when several
+        processes serve the app."""
+        from .cache import Cache
+
+        Cache.put(cls.CUTOFF_PREFIX + str(user_id), time.time())
+
+    @classmethod
+    def is_cut_off(cls, user_id: Any, issued_at: Any) -> bool:
+        """True for a token made before revoke_user_sessions(user_id); one without an issue time counts as older."""
+        if not isinstance(user_id, (str, int)) or isinstance(user_id, bool):
+            return False
+        from .cache import Cache
+
+        cutoff = Cache.get(cls.CUTOFF_PREFIX + str(user_id))
+        if cutoff is None:
+            return False
+        return not isinstance(issued_at, (int, float)) or float(issued_at) <= float(cutoff)
+
     @classmethod
     def _token_sid(cls, token: str | None, purpose: str) -> tuple[str | None, float]:
         """The `_sid` and `_exp` of a validly signed token for `purpose`, else (None, 0)."""
@@ -405,6 +467,11 @@ class Auth:
         same_site: str = "Lax",
     ) -> str:
         """A `Set-Cookie` value for a session token: HttpOnly, SameSite=Lax and Secure by default."""
+        # A `;` or a line break in any of them would add cookie attributes or headers.
+        if not _COOKIE_NAME_RE.fullmatch(str(name)) or not _COOKIE_VALUE_RE.fullmatch(str(token)):
+            raise ValueError("Invalid cookie name or value")
+        if same_site not in ("Lax", "Strict", "None"):
+            raise ValueError("same_site must be Lax, Strict or None")
         parts = [f"{name}={token}", "Path=/", f"Max-Age={int(ttl)}", "HttpOnly", f"SameSite={same_site}"]
         if secure:
             parts.append("Secure")

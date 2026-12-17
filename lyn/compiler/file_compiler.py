@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 from .analyzer import Analyzer, ComponentDef, FunctionDef
 from .js_emitter import JsEmitter
-from .py_emitter import PyEmitter
+from .py_emitter import PyEmitter, keep_used_props
 
 
 @dataclass
@@ -51,7 +51,7 @@ class FileCompiler:
         return CompiledFile(
             file=self._file,
             module_name=self._module_name,
-            python_code=py_res.python_code,
+            python_code=keep_used_props(py_res.python_code, py_res.island_plans),
             js_code=js_res.js_code,
             component_js=js_res.component_js,
             components=analysis.components,

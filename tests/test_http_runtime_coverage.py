@@ -360,7 +360,7 @@ class HttpAndRuntimeLowLevelCoverageTest(unittest.TestCase):
         # RateLimiter prune old bucket
         rl = RateLimiter()
         rl._buckets["old:1.2.3.4"] = [0.0]
-        rl._prune(time.monotonic() + 5000.0, 60.0)
+        rl._prune(time.monotonic() + 5000.0)
         self.assertNotIn("old:1.2.3.4", rl._buckets)
 
         # ServerRegistry dispatch/invoke/coercion/named params/service offload

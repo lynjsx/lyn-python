@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
+import re
 import select
 import socket
 import threading
 import time
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -15,10 +18,93 @@ from .request import PayloadTooLarge, Request
 from .response import Response
 
 
+_CTL_RE = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+_HEADER_LINE_RE = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):")
+_LENGTH_RE = re.compile(rb"[0-9]{1,18}")
+
+
 class _LynHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     block_on_close = False
+    max_connections = 256
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._slots = threading.BoundedSemaphore(self._connection_limit())
+        super().__init__(*args, **kwargs)
+
+    def _connection_limit(self) -> int:
+        """`max_connections`, or half of the files this process may open when that is less: the app needs some too."""
+        try:
+            import resource
+
+            soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        except (ImportError, OSError, ValueError):
+            return self.max_connections
+        return max(1, min(self.max_connections, soft // 2)) if soft > 0 else self.max_connections
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            # A thread for every connection a client cares to open would exhaust the machine.
+            try:
+                request.settimeout(1.0)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Reads a socket until `deadline` (time.monotonic()), so a client that sends one byte at a time can't hold its
+    thread for longer than one that sends nothing."""
+
+    def __init__(self, sock: Any) -> None:
+        self.sock = sock
+        self.deadline = float("inf")
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("request took too long")
+        old = self.sock.gettimeout()
+        self.sock.settimeout(left if old is None else min(left, old))
+        try:
+            return self.sock.recv_into(buffer)
+        finally:
+            self.sock.settimeout(old)
+
+
+class _HeaderLines:
+    """Passes header lines through to http.server's parser and keeps them as received: that parser folds or skips the
+    malformed ones, where a proxy in front may read them differently."""
+
+    def __init__(self, rfile: Any, max_bytes: int) -> None:
+        self.rfile = rfile
+        self.left = max_bytes
+        self.lines: list[bytes] = []
+
+    def readline(self, limit: int = -1) -> bytes:
+        line = self.rfile.readline(limit)
+        self.left -= len(line)
+        if self.left < 0:
+            raise HTTPException("headers too large")
+        self.lines.append(line)
+        return line
 
 
 def _client_disconnected(sock: Any) -> bool:
@@ -34,6 +120,11 @@ def _client_disconnected(sock: Any) -> bool:
 
 class DevServer:
     HMR_POLL_INTERVAL = 0.15
+    # Seconds: one read or write, a request's headers (with the idle wait before them), its body.
+    IO_TIMEOUT = 30.0
+    HEADER_TIMEOUT = 30.0
+    BODY_TIMEOUT = 60.0
+    MAX_HEADER_BYTES = 64 * 1024
 
     def __init__(self, app: App, *, host: str = "127.0.0.1", port: int = 8080, quiet: bool = False) -> None:
         self.app = app
@@ -52,6 +143,85 @@ class DevServer:
 
         class LynRequestHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            # Seconds one read or write may wait for the client.
+            timeout = DevServer.IO_TIMEOUT
+
+            def version_string(self) -> str:
+                return "lyn"
+
+            def setup(self) -> None:
+                super().setup()
+                self._reader = _DeadlineReader(self.connection)
+                self.rfile = io.BufferedReader(self._reader)
+
+            def handle_one_request(self) -> None:
+                self._reader.deadline = time.monotonic() + DevServer.HEADER_TIMEOUT
+                try:
+                    super().handle_one_request()
+                except (ConnectionError, TimeoutError):
+                    self.close_connection = True
+
+            def parse_request(self) -> bool:
+                """http.server's parsing, plus what it lets through: a request whose end two servers can read
+                differently (request smuggling), and control characters."""
+                if _CTL_RE.search(self.raw_requestline.rstrip(b"\r\n")):
+                    return self._refuse(400, "Bad request line")
+                rfile = self.rfile
+                seen = _HeaderLines(rfile, DevServer.MAX_HEADER_BYTES)
+                self.rfile = seen  # type: ignore[assignment]
+                try:
+                    if not super().parse_request():
+                        return False
+                finally:
+                    self.rfile = rfile
+                counts: dict[bytes, int] = {}
+                for line in seen.lines:
+                    text = line[:-2] if line.endswith(b"\r\n") else line.rstrip(b"\n")
+                    if not text:
+                        continue
+                    m = _HEADER_LINE_RE.match(text)
+                    if m is None or _CTL_RE.search(text):
+                        return self._refuse(400, "Bad header")
+                    name = m.group(1).lower()
+                    counts[name] = counts.get(name, 0) + 1
+                    if name == b"content-length" and not _LENGTH_RE.fullmatch(text[m.end() :].strip(b" \t")):
+                        return self._refuse(400, "Invalid Content-Length")
+                if counts.get(b"host", 0) > 1 or counts.get(b"content-length", 0) > 1:
+                    return self._refuse(400, "Repeated header")
+                if counts.get(b"transfer-encoding"):
+                    if counts.get(b"content-length"):
+                        return self._refuse(400, "Content-Length with Transfer-Encoding")
+                    return self._refuse(501, "Transfer-Encoding is not supported: send a Content-Length")
+                return True
+
+            def _refuse(self, status: int, message: str) -> bool:
+                """Answers and closes: what follows on the connection can't be told from a new request."""
+                self.close_connection = True
+                self.requestline = self.raw_requestline.decode("latin-1").rstrip("\r\n")
+                self.command = self.command or "GET"
+                if self.request_version == "HTTP/0.9":
+                    self.request_version = self.protocol_version
+                data = json.dumps({"ok": False, "error": message}).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self._write(data)
+                return False
+
+            def _write(self, data: bytes) -> None:
+                # In pieces: the socket timeout covers one whole sendall().
+                for i in range(0, len(data), 65536):
+                    self.wfile.write(data[i : i + 65536])
+
+            def _read_body(self, length: int) -> bytes:
+                # A minute, and more for a big body: at least 16 KB a second.
+                self._reader.deadline = time.monotonic() + DevServer.BODY_TIMEOUT + length / 16384
+                body = self.rfile.read(length) if length > 0 else b""
+                if len(body) < length:
+                    raise ConnectionError("request body cut short")
+                return body
 
             def log_message(self, format: str, *args: Any) -> None:
                 if not quiet:
@@ -101,19 +271,13 @@ class DevServer:
 
             def _handle_all(self) -> None:
                 limit = lyn_app.project.config.max_body_bytes
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    length = -1
-                if length < 0:
-                    res = Response.json({"ok": False, "error": "Invalid Content-Length"}, status=400)
-                    self.close_connection = True
-                elif limit is not None and length > limit:
+                length = int(self.headers.get("Content-Length") or 0)
+                if limit is not None and length > limit:
                     # Answer without reading the body, then drop the connection (its unread bytes are garbage).
                     res = lyn_app._error_json(PayloadTooLarge(limit))
                     self.close_connection = True
                 else:
-                    body = self.rfile.read(length) if length > 0 else b""
+                    body = self._read_body(length)
                     hdrs = {k.lower(): v for k, v in self.headers.items()}
                     req = Request.build(
                         method=self.command,
@@ -139,24 +303,29 @@ class DevServer:
                         self.send_header(k, v)
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    for chunk in res.iter_bytes():
-                        if not chunk:
-                            continue
-                        try:
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                        except (BrokenPipeError, ConnectionResetError):
-                            break
                     self.close_connection = True
+                    chunks = res.iter_bytes()
+                    try:
+                        for chunk in chunks:
+                            if chunk:
+                                self._write(chunk)
+                            elif _client_disconnected(self.connection):
+                                break
+                    except OSError:
+                        pass
+                    finally:
+                        chunks.close()
                 else:
                     data = res.body_bytes
                     for k, v in res.header_items():
                         self.send_header(k, v)
                     if "content-length" not in res.headers:
                         self.send_header("Content-Length", str(len(data)))
+                    if self.close_connection:
+                        self.send_header("Connection", "close")
                     self.end_headers()
                     if self.command != "HEAD":
-                        self.wfile.write(data)
+                        self._write(data)
 
             do_GET = _handle_all
             do_POST = _handle_all

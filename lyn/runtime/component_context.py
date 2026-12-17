@@ -135,6 +135,14 @@ class ComponentContext:
 
         raise LynError(f"Unknown Lyn component <{name}>")
 
+    @staticmethod
+    def _auth_allows(ability: str | None) -> bool:
+        from ..auth import Auth
+        from .server_registry import user_can
+
+        user = Auth.user()
+        return user is not None and (not ability or user_can(user, ability))
+
     @classmethod
     def _invoke(cls, fn: Callable[..., Any], kwargs: dict[str, Any], *, permission: Any = None) -> Any:
         from ..permissions import Permissions
@@ -145,6 +153,8 @@ class ComponentContext:
             if not Permissions.allowed(str(permission)):
                 return RawHtml("")
 
+        if hasattr(fn, "_lyn_auth") and not cls._auth_allows(fn._lyn_auth):
+            return RawHtml("")
         for perm_meta in getattr(fn, "_lyn_permissions", []) or []:
             if getattr(perm_meta, "enforce", True) and not Permissions.allowed(perm_meta.key):
                 return RawHtml(getattr(perm_meta, "fallback", ""))

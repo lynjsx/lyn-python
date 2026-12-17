@@ -11,7 +11,9 @@ import threading
 import time
 from typing import Any, Callable
 
-from ._fs import make_private_dir, write_private
+from ._fs import FileLock, make_private_dir, write_private
+from .env import Env
+from .errors import RpcError
 from .runtime.live_hub import LiveHub
 
 
@@ -34,6 +36,36 @@ class JobContext:
         )
 
 
+class _Guard:
+    """`with guard:` holds the manager's lock and, with a storage directory, the one between processes; then it takes
+    over what other processes wrote there."""
+
+    def __init__(self, manager: QueueManager) -> None:
+        self._manager = manager
+
+    def __enter__(self) -> None:
+        m = self._manager
+        m._lock.acquire()
+        try:
+            if m._dir_lock is not None:
+                m._dir_lock.__enter__()
+                try:
+                    m._sync()
+                except BaseException:
+                    m._dir_lock.__exit__()
+                    raise
+        except BaseException:
+            m._lock.release()
+            raise
+
+    def __exit__(self, *exc: Any) -> None:
+        try:
+            if self._manager._dir_lock is not None:
+                self._manager._dir_lock.__exit__()
+        finally:
+            self._manager._lock.release()
+
+
 class QueueManager:
     def __init__(self, storage_dir: str | None = None) -> None:
         self._storage_dir = os.path.abspath(storage_dir) if storage_dir else None
@@ -43,8 +75,12 @@ class QueueManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
         self._lock = threading.Lock()
-        if self._storage_dir:
-            self._load_persisted()
+        self._dir_lock = FileLock(os.path.join(self._storage_dir, ".lock")) if self._storage_dir else None
+        self._seen_mark: bytes | None = None
+        self._stamps: dict[str, tuple[int, ...]] = {}
+        self._guard = _Guard(self)
+        with self._guard:
+            pass
 
     def define(self, name: str, handler: Callable[[Any, JobContext], Any], *, max_attempts: int = 3) -> None:
         self._handlers[str(name)] = {"handler": handler, "max_attempts": int(max_attempts)}
@@ -60,7 +96,7 @@ class QueueManager:
     ) -> str:
         spec = self._handlers.get(str(name))
         now = time.time()
-        with self._lock:
+        with self._guard:
             if unique_key is not None:
                 for existing in self._jobs.values():
                     if (
@@ -100,7 +136,7 @@ class QueueManager:
         status: str | None = None,
         extra: Any = None,
     ) -> dict[str, Any] | None:
-        with self._lock:
+        with self._guard:
             rec = self._jobs.get(str(job_id))
             if rec is None:
                 return None
@@ -116,25 +152,32 @@ class QueueManager:
         return dict(rec)
 
     def progress(self, job_id: str) -> dict[str, Any] | None:
-        with self._lock:
+        with self._guard:
             rec = self._jobs.get(str(job_id))
             if rec is None:
                 return None
+            error, message = rec["error"], rec["message"]
+            if error is not None and Env.is_production():
+                # This goes to the visitor who waits for the job; the exception's own text (a DSN, a path, SQL)
+                # stays in failed_jobs() and stats().
+                public = rec.get("public_error") or "Internal Server Error"
+                message = str(message).replace(error, public) if error else message
+                error = public
             return {
                 "id": rec["id"],
                 "name": rec["name"],
                 "status": rec["status"],
                 "percent": rec["percent"],
-                "message": rec["message"],
+                "message": message,
                 "attempts": rec["attempts"],
-                "error": rec["error"],
+                "error": error,
                 "result": rec["result"],
             }
 
     def work_next(self, *, now: float | None = None) -> dict[str, Any] | None:
         ts = time.time() if now is None else float(now)
         rec: dict[str, Any] | None = None
-        with self._lock:
+        with self._guard:
             for jid in self._order:
                 j = self._jobs.get(jid)
                 if j and j["status"] == "queued" and j["available_at"] <= ts:
@@ -154,7 +197,7 @@ class QueueManager:
         try:
             ctx = JobContext(self, rec)
             res = spec["handler"](rec["payload"], ctx)
-            with self._lock:
+            with self._guard:
                 rec["status"] = "completed"
                 rec["percent"] = 100
                 if rec["message"] == "Queued":
@@ -165,7 +208,7 @@ class QueueManager:
             self._publish_progress(rec)
             return dict(rec)
         except Exception as exc:
-            return self._fail_job(rec, str(exc))
+            return self._fail_job(rec, str(exc), str(exc) if isinstance(exc, RpcError) else None)
 
     def work_all(self, *, now: float | None = None) -> list[dict[str, Any]]:
         ran: list[dict[str, Any]] = []
@@ -178,7 +221,7 @@ class QueueManager:
 
     def retry_failed(self, job_id: str | None = None) -> int:
         count = 0
-        with self._lock:
+        with self._guard:
             for rec in self._jobs.values():
                 if rec["status"] == "failed" and (job_id is None or rec["id"] == job_id):
                     rec["status"] = "queued"
@@ -191,7 +234,7 @@ class QueueManager:
         return count
 
     def stats(self) -> dict[str, Any]:
-        with self._lock:
+        with self._guard:
             all_jobs = list(self._jobs.values())
             return {
                 "queued": sum(1 for j in all_jobs if j["status"] == "queued"),
@@ -202,12 +245,13 @@ class QueueManager:
             }
 
     def failed_jobs(self) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._guard:
             return [dict(j) for j in self._jobs.values() if j["status"] == "failed"]
 
-    def _fail_job(self, rec: dict[str, Any], err_msg: str) -> dict[str, Any]:
-        with self._lock:
+    def _fail_job(self, rec: dict[str, Any], err_msg: str, public_error: str | None = None) -> dict[str, Any]:
+        with self._guard:
             rec["error"] = err_msg
+            rec["public_error"] = public_error
             if rec["attempts"] < rec["max_attempts"]:
                 rec["status"] = "queued"
                 rec["available_at"] = time.time() + (2 ** rec["attempts"])
@@ -231,19 +275,61 @@ class QueueManager:
             return
         path = os.path.join(self._storage_dir, f"{rec['id']}.json")
         write_private(path, json.dumps(rec, default=str))
+        self._stamps[rec["id"]] = self._stamp(os.stat(path))
+        if self._dir_lock is not None:
+            self._seen_mark = self._dir_lock.changed()
 
-    def _load_persisted(self) -> None:
-        if not self._storage_dir:
+    @staticmethod
+    def _stamp(st: os.stat_result) -> tuple[int, ...]:
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _sync(self) -> None:
+        """Reads the job files other processes added, changed or removed since the last time (the locks are held)."""
+        assert self._storage_dir is not None and self._dir_lock is not None
+        mark = self._dir_lock.mark()
+        if mark == self._seen_mark:
             return
-        for fn in sorted(os.listdir(self._storage_dir)):
-            if fn.startswith("job_") and fn.endswith(".json"):
-                try:
-                    with open(os.path.join(self._storage_dir, fn), "r", encoding="utf-8") as fh:
-                        rec = json.load(fh)
-                    self._jobs[rec["id"]] = rec
-                    self._order.append(rec["id"])
-                except Exception:
-                    pass
+        if not mark:
+            mark = self._dir_lock.changed()
+        fresh: list[dict[str, Any]] = []
+        present: set[str] = set()
+        for entry in os.scandir(self._storage_dir):
+            if not (entry.name.startswith("job_") and entry.name.endswith(".json")):
+                continue
+            jid = entry.name[:-5]
+            present.add(jid)
+            try:
+                stamp = self._stamp(os.stat(entry.path))
+                if self._stamps.get(jid) == stamp:
+                    continue
+                with open(entry.path, "r", encoding="utf-8") as fh:
+                    rec = json.load(fh)
+                if rec["id"] != jid or not self._REQUIRED <= rec.keys():
+                    continue
+                float(rec["created_at"])
+            except Exception:
+                continue
+            self._stamps[jid] = stamp
+            known = self._jobs.get(jid)
+            if known is not None:
+                known.clear()  # in place: the record may be in use by a running job
+                known.update(rec)
+            else:
+                self._jobs[jid] = rec
+                fresh.append(rec)
+        self._order.extend(r["id"] for r in sorted(fresh, key=lambda r: float(r["created_at"])))
+        gone = self._jobs.keys() - present
+        if gone:
+            for jid in gone:
+                del self._jobs[jid]
+                self._stamps.pop(jid, None)
+            self._order = [j for j in self._order if j not in gone]
+        self._seen_mark = mark
+
+    _REQUIRED = frozenset(
+        ("name", "payload", "status", "percent", "message", "attempts", "max_attempts", "available_at", "created_at")
+        + ("error", "result")
+    )
 
 
 class Queue:

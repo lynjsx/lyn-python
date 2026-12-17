@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from ..auth import Auth
 from ..http.app import App
 from ..http.request import Request
 from ..project import Project
@@ -67,6 +68,8 @@ class DjangoAdapter:
                 for k, v in headers.items():
                     resp[k] = v
                 return resp
-            return get_response(django_request)
+            # Auth.login() in a Django view must not sign in the next visitor
+            with Auth.request_scope():
+                return get_response(django_request)
 
         return _mw

@@ -43,3 +43,6 @@ live_notify("tasks", {"action": "create", "id": 5})
 
 - `GET /_lyn/live?channels=tasks&since=0` returns `{cursor, etag, events}` with `ETag` / `If-None-Match` `304 Not Modified` support and cross-tab `BroadcastChannel` sharing.
 - `GET /_lyn/live?channels=tasks&since=0&stream=1` upgrades to a live Server-Sent Events (`text/event-stream`) connection.
+- One process keeps at most `max_live_streams` (200) streams open and answers `503` past that, and one client address `max_live_streams_per_client` (20), then `429`; both are `lyn.json` keys. An `EventSource` doesn't reconnect after those, so fall back to polling. The limit per client isn't applied to visitors behind a proxy that isn't in `trusted_proxies`, since they share one address.
+- A stream whose client stops reading is dropped once its queue of waiting events is full.
+- A stream with no authorized channel ends at once. A guard that raises an exception denies the channel.

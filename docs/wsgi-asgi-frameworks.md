@@ -27,6 +27,13 @@ worker thread (`asyncio.to_thread`), and pulls `live()` SSE streams in threads t
 SSE stream never blocks the event loop, and a stream stops when its client disconnects. Request bodies larger
 than `max_body_bytes` (16 MiB by default) get HTTP 413, under WSGI, ASGI and the dev server alike.
 
+Pages are sent with `Cache-Control: private, no-cache` (each holds its visitor's CSRF token), and so are endpoint
+answers to requests with a cookie or an `Authorization` header; RPC answers and errors are `no-store`. A response that
+sets its own `Cache-Control` keeps it.
+
+The built-in server behind `lynpy serve` is for development. It takes a body only with a `Content-Length` (chunked
+uploads get HTTP 501), refuses malformed headers, drops clients that take too long, and serves at most 256 connections.
+
 ## 3. FastAPI & Starlette
 
 Mount Lyn's runtime endpoints (`/_lyn/assets`, `/_lyn/rpc`, `/_lyn/live`, `/_lyn/studio`) and embed `.lynpy` islands directly into FastAPI HTML responses:
@@ -44,6 +51,9 @@ async def home():
     island = lyn_ui.render("Counter", initial=5)
     return f"<!doctype html><html><body>{island}</body></html>"
 ```
+
+`Auth.login()` in an endpoint or dependency holds for that request only. Call `mount_fastapi` after `add_middleware` for
+your own middleware, so that it runs inside that scope too.
 
 ## 4. Flask (Jinja2 `{{ lyn(...) }}` Helper)
 
@@ -76,5 +86,8 @@ def dashboard(request):
     island = lyn_django.render_component("Counter", initial=10)
     return HttpResponse(f"<!doctype html><html><body>{island}</body></html>")
 ```
+
+`Auth.login()` in a view holds for that request only when this middleware is installed. Without it, wrap the view's work in
+`with Auth.request_scope():`.
 
 Because `RawHtml` implements `__html__()`, Django and Jinja2 templates render it safely without double-escaping.

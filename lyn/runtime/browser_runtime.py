@@ -11,7 +11,11 @@ import os
 from collections import deque
 from typing import Any
 
-DIST_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "runtime", "dist"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# Next to this file in an installed package, runtime/dist at the top of the repository in a checkout.
+DIST_DIR = os.path.join(_HERE, "dist")
+if not os.path.isdir(DIST_DIR):
+    DIST_DIR = os.path.abspath(os.path.join(_HERE, "..", "..", "runtime", "dist"))
 INLINE_MODULES = ("blocks", "components", "context", "live", "call", "server")
 SERVED_ASSETS = frozenset({"lyn.js", "nav.js", "hmr.js"})
 

@@ -199,7 +199,7 @@ class HardeningBaselineTest(unittest.TestCase):
             "ui/pages/out.lynpy": "def Out():\n    Page.redirect('https://partner.example/', allow_external=True)\n    return <p>x</p>\n",
         })
         self.assertEqual(call(app, "GET", "/go/home").headers.get("location"), "home")
-        res = call(app, "GET", "/go/%2F%2Fevil.example")
+        res = call(app, "GET", "/go/javascript:alert(1)")
         self.assertEqual(res.status, 500)
         self.assertNotIn("location", res.headers)
         self.assertEqual(call(app, "GET", "/out").headers.get("location"), "https://partner.example/")
@@ -455,7 +455,8 @@ class HardeningBaselineTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(root, "cache")).st_mode), 0o700)
         qdir = os.path.join(root, "jobs")
         mgr = QueueManager(qdir)
-        mgr._persist({"id": "job_1", "name": "x"})
+        with mgr._guard:
+            mgr._persist({"id": "job_1", "name": "x"})
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(qdir, "job_1.json")).st_mode), 0o600)
 
     # H-31 S3 keys can't climb out of the bucket path.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from ..auth import Auth
 from ..http.app import App
 from ..project import Project
 from ..runtime.raw_html import RawHtml
@@ -28,11 +29,27 @@ class AsgiApp:
         return RawHtml(html)
 
 
+class RequestScope:
+    """ASGI middleware: Auth.login() in an endpoint of the host app holds for that request only."""
+
+    def __init__(self, app: Callable[..., Any]) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]) -> None:
+        if scope.get("type") not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        with Auth.request_scope():
+            await self.app(scope, receive, send)
+
+
 def mount_fastapi(fastapi_app: Any, path_or_project: str | Project | App, *, mount_path: str = "/_lyn", hot: bool = False) -> AsgiApp:
     """Mounts Lyn's runtime endpoints (`/_lyn/assets`, `/_lyn/rpc`, `/_lyn/live`, `/_lyn/studio`) onto a FastAPI/Starlette app.
 
     Because FastAPI's `.mount("/_lyn", ...)` strips the prefix from `scope["path"]`,
     this wrapper restores the mount prefix before dispatching into `lyn_app.asgi`.
+
+    Also adds `RequestScope` to the app. Call this after adding your own middleware, so that theirs run inside it.
     """
     asgi = AsgiApp(path_or_project, hot=hot)
     prefix = mount_path.rstrip("/")
@@ -45,4 +62,9 @@ def mount_fastapi(fastapi_app: Any, path_or_project: str | Project | App, *, mou
         await asgi(scope, receive, send)
 
     fastapi_app.mount(prefix, prefixed_asgi)
+    started = getattr(fastapi_app, "middleware_stack", None)
+    if started is not None:  # mounted while the app starts (its lifespan), when add_middleware() refuses
+        fastapi_app.middleware_stack = RequestScope(started)
+    elif hasattr(fastapi_app, "add_middleware"):
+        fastapi_app.add_middleware(RequestScope)
     return asgi

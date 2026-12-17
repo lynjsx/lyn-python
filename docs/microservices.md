@@ -43,11 +43,11 @@ lynpy serve --port 8081 --split=billing
   arguments, the calling user, a timestamp and a nonce, signed with HMAC-SHA256 (`X-Lyn-Service-Sig`) over the
   method, the RPC path and the body (`POST /_lyn/rpc\n` + body), so a signature is good for that call only.
 - The service node checks the signature, refuses calls more than 60 seconds old or whose nonce it has already
-  seen (replays), and runs the function as the forwarded user, so `@auth("ability")` works on the node too.
+  seen (replays; in all processes of the node when they share a `Cache` store), and runs the function as the forwarded user, so `@auth("ability")` works on the node too.
   A user that isn't a dict is forwarded as `user.to_dict()`, or `{"id": user.id}`.
 - On a node started with `--split=billing`, the `@service("billing")` functions refuse direct calls from
   browsers (403): only signed mesh calls reach them. Without `LYN_SERVICE_SECRET` the node accepts no mesh
-  calls (503), and `Service.call` refuses to send unsigned ones.
+  calls (503), and `Service.call` refuses to send unsigned ones. In production the secret must be at least 32 bytes.
 - Still keep service nodes on a private network: the signature proves who called, but the node is an RPC server.
 
 ## Domain Event Bus (`lyn.Events`)

@@ -32,6 +32,14 @@ def ExportProgress(job_id: str):
     return <progress max="100" value={status["percent"] if status else 0} />
 ```
 
+In production (`LYN_ENV` / `APP_ENV` = `production`) `job_progress()` and the `job:<id>` channel give a failed job's
+error as `Internal Server Error`, because the exception's text can hold a path, SQL or a password. Raise
+`lyn.errors.RpcError("The file has no rows")` for a message the visitor should see. `Queue.failed_jobs()` and
+`Queue.stats()` have the real error.
+
+Several worker processes may share one `Queue.use_directory()` folder: each job is claimed by one of them, and
+`unique_key` holds across all of them (on Windows, only within one process).
+
 Run workers via CLI:
 
 ```bash

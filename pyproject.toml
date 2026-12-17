@@ -30,9 +30,25 @@ dependencies = []
 [project.scripts]
 lynpy = "lyn.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["lyn*"]
+# Everything installs below lyn/. The built browser runtime is in runtime/dist here and in lyn/runtime/dist once
+# installed: a top-level runtime/ folder in site-packages is one that any other package could write into.
+# tests/test_hardening_round2.py checks that this list names every package.
+[tool.setuptools]
+packages = [
+    "lyn",
+    "lyn.compiler",
+    "lyn.http",
+    "lyn.integrations",
+    "lyn.lsp",
+    "lyn.runtime",
+    "lyn.runtime.dist",
+    "lyn.testing",
+    "lyn.ui",
+]
+
+[tool.setuptools.package-dir]
+"lyn.runtime.dist" = "runtime/dist"
 
 [tool.setuptools.package-data]
-lyn = ["../runtime/dist/*", "ui/components/*.lynpy", "ui/demos/*.lynpy"]
+lyn = ["ui/components/*.lynpy", "ui/demos/*.lynpy"]
+"lyn.runtime.dist" = ["*.js", "*.json"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Callable
 
@@ -10,7 +11,7 @@ from ..auth import Auth
 from ..cache import Cache
 from ..db import Db
 from ..env import Env
-from ..errors import ValidationError
+from ..errors import LynError, ValidationError
 from ..events import Events
 from ..mail import Mail
 from ..permissions import Permission, Permissions, is_allowed, isAllowed, permission
@@ -23,22 +24,34 @@ from .page import Page
 from .raw_html import RawHtml
 from .z_index import ZIndex
 
-_INT_RE = re.compile(r"^-?\d+$")
-_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_NUMBER_RE = re.compile(r"^-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
+# Used with fullmatch(): `$` would also accept a trailing newline. Each must match in linear time, since the text
+# comes from a client and `re` holds the interpreter lock while it runs.
+_INT_RE = re.compile(r"-?[0-9]+")
+_NUMBER_RE = re.compile(r"-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?")
+MAX_EMAIL_LENGTH = 320
 _NUMERIC_RULES = frozenset({"integer", "int", "numeric"})
 _KNOWN_RULES = frozenset({"required", "string", "integer", "int", "numeric", "email", "min", "max", "in"})
 
 
-def _number(val: Any) -> float | None:
-    """The numeric value of an int, float or numeric string (bools aren't numbers), else None."""
+def _number(val: Any) -> int | float | None:
+    """The numeric value of an int, float or numeric string, else None. Bools, NaN and infinity aren't numbers."""
     if isinstance(val, bool):
         return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    if isinstance(val, str) and _NUMBER_RE.match(val.strip()):
-        return float(val.strip())
-    return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        if not _NUMBER_RE.fullmatch(val.strip()):
+            return None
+        val = float(val.strip())
+    return val if isinstance(val, float) and math.isfinite(val) else None
+
+
+def _is_email(val: Any) -> bool:
+    """`local@domain.tld` in a string, with one `@`, no whitespace and at most 320 characters."""
+    if not isinstance(val, str) or len(val) > MAX_EMAIL_LENGTH or any(c.isspace() for c in val):
+        return False
+    local, at, domain = val.partition("@")
+    return bool(local and at and "@" not in domain and "." in domain[1:-1])
 
 
 # --- Decorators (also parsed statically by Analyzer) ---
@@ -59,6 +72,8 @@ def auth(ability: str | Callable[..., Any] | None = None) -> Any:
         return ability
 
     def decorator(fn: Any) -> Any:
+        if hasattr(fn, "_lyn_auth"):
+            raise LynError(f"{fn.__name__}() has two auth() guards, and only one would count")
         fn._lyn_auth = ability
         return fn
 
@@ -127,8 +142,9 @@ def navigate(_url: str, **_opts: Any) -> None:
 def validate(data: dict[str, Any], rules: dict[str, str | list[str]]) -> dict[str, Any]:
     """Validates input dict against Lyn rule strings (`required|string|int|numeric|email|min:N|max:N|in:a,b`).
 
-    `min` / `max` compare the number for a field with `int` / `integer` / `numeric`, else a string's length. Returns a dict of validated fields, or raises `ValidationError` (HTTP 422). An unknown rule
-    name raises ValueError: a typo never passes silently.
+    `min` / `max` compare the number for a field with `int` / `integer` / `numeric`, else a string's length or how
+    many items a list or dict has. Returns a dict of validated fields, or raises `ValidationError` (HTTP 422).
+    An unknown rule name raises ValueError: a typo never passes silently.
     """
     inp = {str(k): v for k, v in (data or {}).items()} if isinstance(data, dict) else {}
     clean: dict[str, Any] = {}
@@ -159,27 +175,30 @@ def validate(data: dict[str, Any], rules: dict[str, str | list[str]]) -> dict[st
             elif name in ("integer", "int"):
                 if val is not None and not (
                     (isinstance(val, int) and not isinstance(val, bool))
-                    or (isinstance(val, str) and _INT_RE.match(val))
+                    or (isinstance(val, str) and _INT_RE.fullmatch(val))
                 ):
                     field_errs.append("must be an integer")
             elif name == "numeric":
                 if val is not None and _number(val) is None:
                     field_errs.append("must be a number")
             elif name == "email":
-                if val is not None and str(val) != "" and not _EMAIL_RE.match(str(val)):
+                if val is not None and val != "" and not _is_email(val):
                     field_errs.append("must be a valid email")
             elif name in ("min", "max"):
                 lim = float(arg)
                 shown = int(lim) if lim.is_integer() else lim
-                num = _number(val) if numeric_field else (
-                    val if isinstance(val, (int, float)) and not isinstance(val, bool) else None
-                )
+                num = _number(val) if numeric_field or isinstance(val, (int, float)) else None
                 if num is not None:
                     if (name == "min" and num < lim) or (name == "max" and num > lim):
                         field_errs.append(f"must be at {'least' if name == 'min' else 'most'} {shown}")
                 elif isinstance(val, str) and not numeric_field:
                     if (name == "min" and len(val) < lim) or (name == "max" and len(val) > lim):
                         field_errs.append(f"must be at {'least' if name == 'min' else 'most'} {shown} characters")
+                elif isinstance(val, (list, dict)) and not numeric_field:
+                    if (name == "min" and len(val) < lim) or (name == "max" and len(val) > lim):
+                        field_errs.append(f"must have at {'least' if name == 'min' else 'most'} {shown} items")
+                elif isinstance(val, float) and not numeric_field:
+                    field_errs.append("must be a finite number")
             elif name == "in":
                 allowed = arg.split(",")
                 if val is not None and str(val) not in allowed:

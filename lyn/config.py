@@ -42,6 +42,10 @@ class Config:
         self.max_body_bytes: int = 16 * 1024 * 1024
         # Largest JSON body (RPC calls, JSON endpoints), in bytes; bigger ones get HTTP 413.
         self.max_json_bytes: int = 1024 * 1024
+        # live() event streams (`/_lyn/live?stream=1`) open at once in this process, and for one client address.
+        # Past the limits: HTTP 503 and 429.
+        self.max_live_streams: int = 200
+        self.max_live_streams_per_client: int = 20
         # Default security headers (see DEFAULT_SECURITY_HEADERS); a response's own header always wins.
         self.security_headers: dict[str, str | None] = dict(DEFAULT_SECURITY_HEADERS)
         # Strict-Transport-Security on HTTPS responses: None sends DEFAULT_HSTS in production only, False never,
@@ -102,6 +106,10 @@ class Config:
                 cfg.max_body_bytes = int(data["max_body_bytes"])
             if data.get("max_json_bytes"):
                 cfg.max_json_bytes = int(data["max_json_bytes"])
+            if data.get("max_live_streams"):
+                cfg.max_live_streams = int(data["max_live_streams"])
+            if data.get("max_live_streams_per_client"):
+                cfg.max_live_streams_per_client = int(data["max_live_streams_per_client"])
             if isinstance(data.get("security_headers"), dict):
                 for name, val in data["security_headers"].items():
                     cfg.security_headers[str(name).lower()] = None if val in (None, False, "") else str(val)

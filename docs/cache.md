@@ -20,9 +20,19 @@ report = Cache.remember("report:daily", lambda: build_daily_report(), ttl=300)
 # Atomic counters
 hits = Cache.increment("page:hits", by=1, ttl=3600)
 
+# Set only if the key isn't there yet, in one step: one of several callers gets True
+if Cache.add(f"used-token:{token_id}", 1, ttl=3600):
+    accept_single_use_token()
+
 Cache.forget("stats:home")
 Cache.flush()
 ```
+
+`Cache.flush()` keeps the entries that hold a refusal (logged-out sessions, used service mesh nonces, `@rate_limit` and
+login counts), so clearing the
+cache never lets one back in. `increment` and `add` are atomic across processes with `FileStore` and `RedisStore`
+(on Windows, `FileStore` locks between threads only). A custom store passed to `Cache.use()` should have `add` too.
+`FileStore` deletes expired files as it writes, at most once a minute.
 
 ## Switching Drivers
 

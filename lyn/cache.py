@@ -4,19 +4,39 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import random
 import socket
 import threading
 import time
 from typing import Any, Callable
 
-from ._fs import make_private_dir, write_private
+from ._fs import FileLock, make_private_dir, write_private
+
+# Keys that keep something refused (a logged-out session, a used nonce): `flush()` leaves them, or clearing the cache
+# would let it back in.
+PROTECTED_PREFIXES = ("lyn:revoked-session:", "lyn:session-cutoff:", "lyn:nonce:", "lyn:rate:")
+
+
+log = logging.getLogger("lyn")
 
 
 class MemoryStore:
+    PRUNE_ABOVE = 1024
+
     def __init__(self) -> None:
         self._data: dict[str, tuple[Any, float | None]] = {}
         self._lock = threading.Lock()
+        self._next_prune = 0.0
+
+    def _prune(self) -> None:
+        # Expired entries nobody asks for again (nonces, per-visitor keys) would otherwise stay for good.
+        now = time.time()
+        if len(self._data) > self.PRUNE_ABOVE and now >= self._next_prune:
+            self._next_prune = now + 30.0
+            for k in [k for k, (_, exp) in self._data.items() if exp is not None and now > exp]:
+                del self._data[k]
 
     def get(self, key: str) -> Any:
         with self._lock:
@@ -31,9 +51,20 @@ class MemoryStore:
 
     def put(self, key: str, value: Any, *, ttl: float | None = None) -> Any:
         with self._lock:
+            self._prune()
             exp = time.time() + float(ttl) if ttl is not None else None
             self._data[str(key)] = (value, exp)
             return value
+
+    def add(self, key: str, value: Any, *, ttl: float | None = None) -> bool:
+        """Stores `value` only if `key` isn't set, in one step. False when it was."""
+        with self._lock:
+            self._prune()
+            entry = self._data.get(str(key))
+            if entry is not None and (entry[1] is None or time.time() <= entry[1]):
+                return False
+            self._data[str(key)] = (value, time.time() + float(ttl) if ttl is not None else None)
+            return True
 
     def remember(self, key: str, fn: Callable[[], Any], *, ttl: float | None = None) -> Any:
         val = self.get(key)
@@ -43,6 +74,7 @@ class MemoryStore:
 
     def increment(self, key: str, by: int = 1, *, ttl: float | None = None) -> int:
         with self._lock:
+            self._prune()
             k = str(key)
             entry = self._data.get(k)
             cur_val = 0
@@ -63,14 +95,19 @@ class MemoryStore:
 
     def flush(self) -> bool:
         with self._lock:
-            self._data.clear()
+            self._data = {k: v for k, v in self._data.items() if k.startswith(PROTECTED_PREFIXES)}
         return True
 
 
 class FileStore:
+    PRUNE_EVERY = 60.0  # seconds
+    PRUNE_FILES = 2000  # files looked at in one go
+
     def __init__(self, directory: str) -> None:
         self._dir = os.path.abspath(str(directory))
         make_private_dir(self._dir)
+        self._lock = FileLock(os.path.join(self._dir, ".lock"))
+        self._next_prune = time.monotonic() + self.PRUNE_EVERY
 
     def _file_for(self, key: str) -> str:
         digest = hashlib.sha1(str(key).encode("utf-8")).hexdigest()
@@ -78,26 +115,68 @@ class FileStore:
 
     def get(self, key: str) -> Any:
         path = self._file_for(key)
-        if not os.path.isfile(path):
-            return None
+        payload = self._read(path)
+        if payload is not None and self._expired(payload):
+            with self._lock:
+                # Read again: another process may have stored a fresh value in between.
+                payload = self._read(path)
+                if payload is not None and self._expired(payload):
+                    self._remove(path)
+                    return None
+        return None if payload is None else payload.get("value")
+
+    @staticmethod
+    def _read(path: str) -> dict[str, Any] | None:
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 payload = json.load(fh)
-            exp = payload.get("expires_at")
-            if exp is not None and time.time() > float(exp):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-                return None
-            return payload.get("value")
-        except Exception:
+            return payload if isinstance(payload, dict) else None
+        except (OSError, ValueError):
             return None
 
+    @staticmethod
+    def _expired(payload: dict[str, Any]) -> bool:
+        exp = payload.get("expires_at")
+        return exp is not None and time.time() > float(exp)
+
+    @staticmethod
+    def _remove(path: str) -> None:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def _write(self, key: str, value: Any, ttl: float | None) -> None:
+        payload = {"value": value, "expires_at": time.time() + float(ttl) if ttl is not None else None}
+        if str(key).startswith(PROTECTED_PREFIXES):
+            payload["keep"] = True  # the file's name is a hash, and flush() must know
+        write_private(self._file_for(key), json.dumps(payload))
+        if time.monotonic() >= self._next_prune:
+            self._next_prune = time.monotonic() + self.PRUNE_EVERY
+            self._prune()
+
+    def _prune(self) -> None:
+        # Expired entries nobody reads again (nonces, rate limit counts) would fill the disk.
+        names = [n for n in os.listdir(self._dir) if n.endswith(".cache")]
+        for name in random.sample(names, min(len(names), self.PRUNE_FILES)):
+            path = os.path.join(self._dir, name)
+            payload = self._read(path)
+            # A minute's grace: the file can't be one that another process is just about to count on.
+            if payload is not None and payload.get("expires_at") is not None and time.time() > float(payload["expires_at"]) + 60:
+                self._remove(path)
+
     def put(self, key: str, value: Any, *, ttl: float | None = None) -> Any:
-        exp = time.time() + float(ttl) if ttl is not None else None
-        write_private(self._file_for(key), json.dumps({"value": value, "expires_at": exp}))
+        self._write(key, value, ttl)
         return value
+
+    def add(self, key: str, value: Any, *, ttl: float | None = None) -> bool:
+        """Stores `value` only if `key` isn't set, in one step across processes. False when it was."""
+        with self._lock:
+            payload = self._read(self._file_for(key))
+            if payload is not None and not self._expired(payload):
+                return False
+            self._write(key, value, ttl)
+            return True
 
     def remember(self, key: str, fn: Callable[[], Any], *, ttl: float | None = None) -> Any:
         val = self.get(key)
@@ -106,23 +185,24 @@ class FileStore:
         return self.put(key, fn(), ttl=ttl)
 
     def increment(self, key: str, by: int = 1, *, ttl: float | None = None) -> int:
-        cur = int(self.get(key) or 0) + int(by)
-        self.put(key, cur, ttl=ttl)
-        return cur
+        with self._lock:
+            payload = self._read(self._file_for(key))
+            live = payload is not None and not self._expired(payload)
+            cur = int((payload.get("value") if live else 0) or 0) + int(by)
+            self._write(key, cur, ttl)
+            return cur
 
     def forget(self, key: str) -> bool:
-        path = self._file_for(key)
-        if os.path.isfile(path):
-            os.remove(path)
+        self._remove(self._file_for(key))
         return True
 
     def flush(self) -> bool:
         for fn in os.listdir(self._dir):
+            path = os.path.join(self._dir, fn)
             if fn.endswith(".cache"):
-                try:
-                    os.remove(os.path.join(self._dir, fn))
-                except OSError:
-                    pass
+                payload = self._read(path)
+                if payload is None or not payload.get("keep") or self._expired(payload):
+                    self._remove(path)
         return True
 
 
@@ -154,12 +234,25 @@ class RedisStore:
             return raw
 
     def put(self, key: str, value: Any, *, ttl: float | None = None) -> Any:
-        encoded = json.dumps(value)
-        if ttl is not None and int(ttl) > 0:
-            self.command("SETEX", f"{self._prefix}{key}", str(int(ttl)), encoded)
+        k, encoded = f"{self._prefix}{key}", json.dumps(value)
+        if ttl is None:
+            self.command("SET", k, encoded)
+        elif float(ttl) <= 0:
+            self.command("DEL", k)
         else:
-            self.command("SET", f"{self._prefix}{key}", encoded)
+            self.command("SET", k, encoded, "PX", self._millis(ttl))
         return value
+
+    @staticmethod
+    def _millis(ttl: float) -> str:
+        return str(max(1, int(float(ttl) * 1000)))
+
+    def add(self, key: str, value: Any, *, ttl: float | None = None) -> bool:
+        """Stores `value` only if `key` isn't set, in one step. False when it was."""
+        if ttl is not None and float(ttl) <= 0:
+            return self.get(key) is None
+        expiry = ["PX", self._millis(ttl)] if ttl is not None else []
+        return self.command("SET", f"{self._prefix}{key}", json.dumps(value), "NX", *expiry) is not None
 
     def remember(self, key: str, fn: Callable[[], Any], *, ttl: float | None = None) -> Any:
         val = self.get(key)
@@ -170,8 +263,8 @@ class RedisStore:
     def increment(self, key: str, by: int = 1, *, ttl: float | None = None) -> int:
         k = f"{self._prefix}{key}"
         res = int(self.command("INCRBY", k, str(int(by))))
-        if ttl is not None and int(ttl) > 0:
-            self.command("EXPIRE", k, str(int(ttl)))
+        if ttl is not None:
+            self.command("PEXPIRE", k, self._millis(ttl))
         return res
 
     def forget(self, key: str) -> bool:
@@ -200,8 +293,9 @@ class RedisStore:
     @classmethod
     def _read_resp(cls, rf: Any) -> Any:
         line = rf.readline()
-        if not line:
-            return None
+        if not line.endswith(b"\n"):
+            # Not None: that reads as "no such key", and a session revoked in Redis would count as valid.
+            raise ConnectionError("Redis closed the connection before answering")
         prefix = chr(line[0])
         body = line[1:].rstrip(b"\r\n").decode("utf-8", errors="replace")
         if prefix == "+":
@@ -214,8 +308,10 @@ class RedisStore:
             length = int(body)
             if length < 0:
                 return None
-            data = rf.read(length)
-            rf.read(2)
+            data = rf.read(length + 2)
+            if len(data) < length + 2:
+                raise ConnectionError("Redis closed the connection before answering")
+            data = data[:length]
             return data.decode("utf-8", errors="replace")
         if prefix == "*":
             cnt = int(body)
@@ -251,6 +347,12 @@ class Cache:
         return cls.store().put(key, val, ttl=ttl)
 
     @classmethod
+    def add(cls, key: str, val: Any, *, ttl: float | None = None) -> bool:
+        """Stores `val` only if `key` isn't set, in one step: True for exactly one of several callers (a single-use
+        token, a lock). In every process when the store is shared (file, Redis)."""
+        return cls.store().add(key, val, ttl=ttl)
+
+    @classmethod
     def remember(cls, key: str, fn: Callable[[], Any], *, ttl: float | None = None) -> Any:
         return cls.store().remember(key, fn, ttl=ttl)
 
@@ -261,6 +363,32 @@ class Cache:
     @classmethod
     def forget(cls, key: str) -> bool:
         return cls.store().forget(key)
+
+    @classmethod
+    def _limit_key(cls, key: str, per: float) -> str:
+        window = max(1, int(per))
+        return f"lyn:rate:{hashlib.sha256(str(key).encode('utf-8', 'replace')).hexdigest()[:32]}:{int(time.time()) // window}"
+
+    @classmethod
+    def within_limit(cls, key: str, limit: int, per: float) -> bool | None:
+        """Counts a hit in a store that processes share, and says if there were at most `limit` in this window of `per`
+        seconds. None when the store isn't shared or doesn't answer: then the caller's own count has to do."""
+        store = cls.store()
+        if isinstance(store, MemoryStore) or not hasattr(store, "increment"):
+            return None
+        try:
+            return int(store.increment(cls._limit_key(key, per), ttl=2 * max(1, int(per)))) <= int(limit)
+        except Exception as exc:
+            log.warning("rate limits are counted per process: the cache store failed (%s)", type(exc).__name__)
+            return None
+
+    @classmethod
+    def clear_limit(cls, key: str, per: float) -> None:
+        if not isinstance(cls.store(), MemoryStore):
+            try:
+                cls.store().forget(cls._limit_key(key, per))
+            except Exception:
+                pass
 
     @classmethod
     def flush(cls) -> bool:

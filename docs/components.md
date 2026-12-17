@@ -9,6 +9,7 @@ In `.lynpy`, **Capitalized functions** (`def Counter(...)`) are UI components an
 
 - If a component declares **no** `state()`, `context()`, `live()`, `call()`, reactive `Page.*`, or `on*` event handlers, it is **static** and ships **0 bytes of JavaScript**.
 - If it uses any of those, `lyn-python` hydrates it as a lightweight island (`data-pe-id` + JSON state script) and bundles only the JS runtime modules it uses.
+- An island's page state holds the props its browser code reads, and no others. A prop that a handler or a reactive part does read is in the page's source in full: pass `name={user["name"]}` rather than the whole `user` row.
 
 ## Reactive State (`state()`) & Derived Locals
 
@@ -92,7 +93,7 @@ All HTML5 DnD events (`onDragStart`, `onDragOver`, `onDragEnter`, `onDragLeave`,
 
 ## Granular Permission Rendering (`permission="..."`, `@permission`, `isAllowed`)
 
-Guard JSX elements, child components, or whole `.lynpy` components with **Permission Objects** managed by the built-in RBAC engine (`permission`, `is_allowed`, and `isAllowed` are automatically available in every `.lynpy` file). Unauthorized elements are omitted during both Python SSR and reactive browser updates, and the `permission` attribute is stripped so it never leaks into DOM HTML:
+Guard JSX elements, child components, or whole `.lynpy` components with **Permission Objects** managed by the built-in RBAC engine (`permission`, `is_allowed`, and `isAllowed` are automatically available in every `.lynpy` file). Unauthorized elements are omitted during both Python SSR and reactive browser updates, and the `permission` attribute is stripped so it never leaks into DOM HTML. (Markup that the browser re-renders is in the page's JavaScript, where anyone can read it: keep secrets in data that the server sends, not in the markup. A component with `@permission` or `@auth` stays on the server, so use one in a block the browser doesn't re-render.)
 
 ```python
 # 1. Component-level permission decorator (with optional fallback markup)

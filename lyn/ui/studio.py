@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -32,7 +33,7 @@ MAX_DEMOS = 32
 _demos: dict[str, tuple[str, float]] = {}
 _demos_lock = threading.Lock()
 _render_lock = threading.Lock()
-_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+_TOKEN_RE = re.compile(r"[0-9a-f]{32}\Z")
 _SCRIPT_SRC_RE = re.compile(r'<script src="[^"]*/([a-z]+)\.js"></script>')
 
 
@@ -70,6 +71,10 @@ def render_demo(component_name: str, component_source: str, demo_source: str) ->
         if res.status != 200:
             raise UiError(f"The demo failed to render (HTTP {res.status}): {html[:300]}")
     finally:
+        # The app put its root on the import path. Left there, whoever creates that folder again (in a shared /tmp)
+        # would decide what this process imports next.
+        while tmp in sys.path:
+            sys.path.remove(tmp)
         shutil.rmtree(tmp, ignore_errors=True)
 
     def inline(m: re.Match[str]) -> str:
@@ -265,7 +270,7 @@ class UiStudioApi:
         repo, branch = self._repo_branch(data)
         commit = data.get("commit")
         # Install the commit the user looked at, not wherever the branch points by now
-        commit = commit if isinstance(commit, str) and re.match(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$", commit) else None
+        commit = commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) else None
         res = RemoteRegistry.install(file, self._components_dir(), repo, branch, overwrite=bool(data.get("force")), commit=commit)
         self._project.refresh()
         return Response.json({"ok": True, "path": self._rel(res["path"]), "commit": res["commit"], "sha256": res["sha256"], "lockFile": self._rel(res["lockFile"])})

@@ -21,6 +21,9 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from .auth import MIN_SECRET_BYTES
+from .env import Env
+
 SIG_HEADER = "x-lyn-service-sig"
 
 
@@ -63,6 +66,15 @@ class Service:
     @classmethod
     def secret(cls) -> str | None:
         return cls._secret or os.environ.get("LYN_SERVICE_SECRET") or None
+
+    @staticmethod
+    def _check_secret(secret: str) -> None:
+        # Whoever has one signed call can test guesses for the secret offline, and a right one is every user's account.
+        if Env.is_production() and len(str(secret).encode("utf-8")) < MIN_SECRET_BYTES:
+            raise ServiceError(
+                f"The service secret is shorter than {MIN_SECRET_BYTES} bytes: refusing to use it in production "
+                "(make one with: python -c 'import secrets; print(secrets.token_hex(32))')"
+            )
 
     @classmethod
     def sign(cls, body: str | bytes, secret: str, *, method: str = "POST", path: str = "/_lyn/rpc") -> str:
@@ -116,6 +128,7 @@ class Service:
         secret = cls.secret()
         if not secret:
             raise RpcError("This node has no LYN_SERVICE_SECRET, so it accepts no service mesh calls", 503)
+        cls._check_secret(secret)
         if not cls.verify_signature(body, provided_sig, secret, method=method, path=path):
             raise RpcError("Invalid service signature", 401)
         try:
@@ -131,14 +144,27 @@ class Service:
             raise RpcError("Service call expired", 401)
         if not isinstance(nonce, str) or not nonce:
             raise RpcError("Service call has no nonce", 401)
+        if not cls._first_use(nonce, current):
+            raise RpcError("Service call replayed", 401)
+        return payload
+
+    @classmethod
+    def _first_use(cls, nonce: str, current: float) -> bool:
+        """Records a nonce; False if this process, or another one sharing its `Cache` store, has seen it."""
+        from .cache import Cache
+
         with cls._nonce_lock:
             for n, exp in list(cls._seen_nonces.items()):
                 if exp < current:
                     del cls._seen_nonces[n]
             if nonce in cls._seen_nonces:
-                raise RpcError("Service call replayed", 401)
+                return False
             cls._seen_nonces[nonce] = current + 2 * cls.MAX_SKEW
-        return payload
+        # A custom store without add() can't do this in one step: then a nonce counts per process.
+        if not hasattr(Cache.store(), "add"):
+            return True
+        digest = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+        return bool(Cache.add(f"lyn:nonce:{digest}", 1, ttl=2 * cls.MAX_SKEW))
 
     @classmethod
     def call(
@@ -157,6 +183,7 @@ class Service:
             raise ServiceError(
                 f"Lyn service '{service_name}' has no secret: pass secret= to Service.register or set LYN_SERVICE_SECRET"
             )
+        cls._check_secret(cfg["secret"])
 
         url = f"{cfg['url']}{cfg['rpc_path']}"
         body = json.dumps(

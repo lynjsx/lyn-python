@@ -5,6 +5,7 @@ LogDriver (dev), and stdlib smtplib SmtpDriver (with STARTTLS / SSL / AUTH).
 from __future__ import annotations
 
 import ipaddress
+import re
 import smtplib
 import ssl
 import sys
@@ -21,6 +22,19 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(str(host).strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+# One address, alone or after a name: `a@b.c`, `Ann <a@b.c>`, `"Doe, Ann" <a@b.c>`.
+_ADDR = r"[^\s,;:<>()\[\]\"\\@]+@(?:[^\s,;:<>()\[\]\"\\@]+|\[[0-9A-Za-z:.]+\])"
+_ONE_ADDRESS_RE = re.compile(rf'{_ADDR}|(?:"(?:[^"\\\r\n]|\\[^\r\n])*" *|[^",;:<>()@\\\r\n]*)<{_ADDR}>')
+
+
+def _one_address(value: Any) -> str:
+    """`value`, or ValueError when it isn't exactly one address: "a@x, b@y" from a form would reach both."""
+    text = str(value).strip()
+    if not _ONE_ADDRESS_RE.fullmatch(text):
+        raise ValueError(f"Expected one email address, got {value!r} (pass a list for several recipients)")
+    return text
 
 
 @dataclass
@@ -45,12 +59,17 @@ class ArrayDriver:
         self.sent.clear()
 
 
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
 class LogDriver:
     def __init__(self, io: TextIO | None = None) -> None:
         self._io = io or sys.stdout
 
     def deliver(self, msg: Message) -> bool:
-        self._io.write(f"[Lyn.Mail] To: {msg.to} | From: {msg.from_addr} | Subject: {msg.subject}\n")
+        line = f"[Lyn.Mail] To: {msg.to} | From: {msg.from_addr} | Subject: {msg.subject}"
+        # A line break (or a terminal escape) in a subject must not write a log line of its own.
+        self._io.write(_CONTROL_RE.sub(lambda m: ascii(m.group(0))[1:-1], line) + "\n")
         self._io.flush()
         return True
 
@@ -162,8 +181,8 @@ class Mail:
         headers: dict[str, str] | None = None,
     ) -> Message:
         msg = Message(
-            to=to,
-            from_addr=from_addr or cls.default_from or "noreply@localhost",
+            to=[_one_address(a) for a in to] if isinstance(to, (list, tuple)) else _one_address(to),
+            from_addr=_one_address(from_addr or cls.default_from or "noreply@localhost"),
             subject=subject,
             html=html,
             text=text,

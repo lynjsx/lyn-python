@@ -129,6 +129,10 @@ def is_browser_pure_expr(node: ast.AST, known: set[str], browser_fns: set[str]) 
     return True
 
 
+# Decorators that keep somebody out. One the compiler can't read or place is an error: ignored, its target is public.
+GUARD_NAMES = frozenset({"auth", "permission", "rate_limit"})
+
+
 @dataclass
 class ParamDef:
     name: str
@@ -321,37 +325,54 @@ class Analyzer:
         pending_auth: AuthAnnotation | None = None
         pending_rate: RateLimitAnnotation | None = None
         pending_service: ServiceAnnotation | None = None
-        pending_perms: list[PermissionAnnotation] = []
+        pending_perms: list[ast.expr] = []
         pending_admin: AdminAnnotation | None = None
+        loose_guard: ast.stmt | None = None  # a guard written as a statement, until the def it belongs to
 
         for stmt in tree.body:
             # Support bare top-level DSL statements right above def (route(...), auth(...), etc.)
             if isinstance(stmt, ast.Expr):
                 ann = self._extract_annotation(stmt.value)
+                if self._guard_name(stmt.value) is not None:
+                    loose_guard = loose_guard or stmt
+                    if self._guard_name(stmt.value) == "permission":
+                        # As a decorator of the def below: that is what checks it, wherever the def is used.
+                        pending_perms.append(stmt.value)
+                        continue
                 if ann is not None:
                     if isinstance(ann, RouteAnnotation):
                         pending_route = ann
                     elif isinstance(ann, AuthAnnotation):
+                        self._refuse_second("auth", pending_auth, stmt)
                         pending_auth = ann
                     elif isinstance(ann, RateLimitAnnotation):
+                        self._refuse_second("rate_limit", pending_rate, stmt)
                         pending_rate = ann
                     elif isinstance(ann, ServiceAnnotation):
                         pending_service = ann
-                    elif isinstance(ann, PermissionAnnotation):
-                        pending_perms.append(ann)
                     elif isinstance(ann, AdminAnnotation):
                         pending_admin = ann
                     continue
 
+            if loose_guard is not None and not isinstance(stmt, ast.FunctionDef):
+                self._refuse_loose_guard(loose_guard)
+
             if isinstance(stmt, ast.FunctionDef):
+                loose_guard = None
+                stmt.decorator_list[:0] = pending_perms
+                self._check_nested_guards(stmt)
                 dec_route, dec_auth, dec_rate, dec_service, dec_perms, dec_admin = self._extract_decorators(
                     stmt.decorator_list
                 )
                 route = dec_route or pending_route
+                if dec_auth is not None:
+                    self._refuse_second("auth", pending_auth, stmt)
+                if dec_rate is not None:
+                    self._refuse_second("rate_limit", pending_rate, stmt)
                 auth = dec_auth or pending_auth
                 rate = dec_rate or pending_rate
                 service = dec_service or pending_service
-                perms = pending_perms + dec_perms
+                perms = dec_perms
                 admin_ann = dec_admin or pending_admin
                 pending_route = pending_auth = pending_rate = pending_service = None
                 pending_perms = []
@@ -383,6 +404,9 @@ class Analyzer:
                 pending_admin = None
                 top_level_stmts.append(stmt)
 
+        if loose_guard is not None:
+            self._refuse_loose_guard(loose_guard)
+
         fn_by_name = {f.name: f for f in self._functions}
         for fn in self._functions:
             fn.can_run_in_browser = (
@@ -391,6 +415,9 @@ class Analyzer:
                 and fn.service is None
                 and fn.admin is None
                 and not fn.permissions
+                and fn.rate_limit is None
+                # The browser's copy has no decorators: one that checks something would be skipped, its function readable.
+                and all(self._is_cache_decorator(d) for d in fn.ast_node.decorator_list)
                 and self._pure_browser_function(fn.ast_node, fn_by_name)
             )
 
@@ -418,6 +445,39 @@ class Analyzer:
             return seg
         return ast.unparse(node)
 
+    def _fail(self, message: str, node: ast.AST) -> CompileError:
+        return CompileError(message, file=self._file, line=getattr(node, "lineno", 1), col=getattr(node, "col_offset", 0) + 1)
+
+    @staticmethod
+    def _guard_name(expr: ast.AST) -> str | None:
+        """`auth`, `permission` or `rate_limit` when `expr` is that guard, with or without arguments."""
+        func = expr.func if isinstance(expr, ast.Call) else expr
+        return func.id if isinstance(func, ast.Name) and func.id in GUARD_NAMES else None
+
+    @staticmethod
+    def _is_cache_decorator(dec: ast.expr) -> bool:
+        if isinstance(dec, ast.Attribute) and isinstance(dec.value, ast.Name) and dec.value.id == "functools":
+            return dec.attr in ("cache", "lru_cache")
+        return isinstance(dec, ast.Name) and dec.id in ("cache", "lru_cache")
+
+    def _refuse_loose_guard(self, stmt: ast.stmt) -> None:
+        raise self._fail(f"{self._slice(stmt)} protects nothing: write it directly above the def it belongs to", stmt)
+
+    def _refuse_second(self, name: str, first: Any, node: ast.AST) -> None:
+        if first is not None:
+            raise self._fail(f"only one @{name} per function: the other one would be ignored", node)
+
+    def _check_nested_guards(self, def_node: ast.FunctionDef) -> None:
+        for n in ast.walk(def_node):
+            if n is not def_node and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in n.decorator_list:
+                    if self._guard_name(dec) is not None:
+                        raise self._fail(
+                            f"@{self._slice(dec)} does nothing on {n.name}(), which is inside {def_node.name}(): "
+                            f"put it on the server function that {n.name}() calls",
+                            dec,
+                        )
+
     def _extract_decorators(
         self, decorators: list[ast.expr]
     ) -> tuple[
@@ -439,8 +499,10 @@ class Analyzer:
             if isinstance(ann, RouteAnnotation):
                 route = ann
             elif isinstance(ann, AuthAnnotation):
+                self._refuse_second("auth", auth, dec)
                 auth = ann
             elif isinstance(ann, RateLimitAnnotation):
+                self._refuse_second("rate_limit", rate, dec)
                 rate = ann
             elif isinstance(ann, ServiceAnnotation):
                 service = ann
@@ -456,6 +518,8 @@ class Analyzer:
             return AuthAnnotation(ability=None)
         if isinstance(expr, ast.Name) and expr.id == "admin":
             return AdminAnnotation(hidden=False)
+        if isinstance(expr, ast.Name) and expr.id in ("rate_limit", "permission"):
+            raise self._fail(f"@{expr.id} needs arguments: without them it does nothing", expr)
 
         if not isinstance(expr, ast.Call):
             return None
@@ -526,34 +590,39 @@ class Analyzer:
                 return None
             methods = ["GET"]
             if len(expr.args) >= 2:
+                if not self._is_str_list(expr.args[1]):
+                    raise self._fail(f"route({first.value!r}): write its methods out as strings, or it would answer to GET", expr.args[1])
                 methods = [m.upper() for m in self._extract_str_list(expr.args[1])]
             for kw in expr.keywords:
                 if kw.arg in ("method", "methods"):
+                    if not self._is_str_list(kw.value):
+                        raise self._fail(f"route({first.value!r}): write its methods out as strings, or it would answer to GET", kw.value)
                     methods = [m.upper() for m in self._extract_str_list(kw.value)]
             return RouteAnnotation(path=first.value, methods=methods)
 
         if fn_name == "auth":
-            ability = None
-            if expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
-                ability = expr.args[0].value
-            for kw in expr.keywords:
-                if kw.arg == "ability" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                    ability = kw.value.value
-            return AuthAnnotation(ability=ability)
+            given = [*expr.args, *(kw.value for kw in expr.keywords if kw.arg == "ability")]
+            if not expr.args and not expr.keywords:
+                return AuthAnnotation(ability=None)
+            if len(given) == 1 and len(expr.args) + len(expr.keywords) == 1 and isinstance(given[0], ast.Constant):
+                ability = given[0].value
+                if ability is None or (isinstance(ability, str) and ability.strip()):
+                    return AuthAnnotation(ability=ability)
+            # Taken for a plain @auth, it would let in everybody who is signed in.
+            raise self._fail(f'{self._slice(expr)}: auth() takes one ability, written out as a string: @auth("admin")', expr)
 
         if fn_name == "rate_limit":
-            max_req = 60
-            per_sec = 60
-            if len(expr.args) >= 1 and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, int):
-                max_req = expr.args[0].value
-            if len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant) and isinstance(expr.args[1].value, int):
-                per_sec = expr.args[1].value
-            for kw in expr.keywords:
-                if kw.arg == "max" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
-                    max_req = kw.value.value
-                elif kw.arg in ("per", "decay_seconds") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
-                    per_sec = kw.value.value
-            return RateLimitAnnotation(max=max_req, per=per_sec)
+            limits = {"max": 60, "per": 60}
+            for name, val in [*zip(("max", "per", ""), expr.args), *((kw.arg, kw.value) for kw in expr.keywords)]:
+                name = "per" if name == "decay_seconds" else name
+                if name not in limits or not isinstance(val, ast.Constant) or type(val.value) is not int:
+                    raise self._fail(
+                        f"{self._slice(expr)}: rate_limit() takes max and per, written out as whole numbers: "
+                        "@rate_limit(max=30, per=60)",
+                        expr,
+                    )
+                limits[name] = val.value
+            return RateLimitAnnotation(max=limits["max"], per=limits["per"])
 
         if fn_name == "service":
             svc = "default"
@@ -562,6 +631,12 @@ class Analyzer:
             return ServiceAnnotation(name=svc)
 
         return None
+
+    @classmethod
+    def _is_str_list(cls, node: ast.expr) -> bool:
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return bool(node.elts) and all(cls._is_str_list(e) for e in node.elts)
+        return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
     def _extract_str_list(self, node: ast.expr) -> list[str]:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
