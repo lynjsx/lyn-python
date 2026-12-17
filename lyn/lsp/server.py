@@ -11,6 +11,7 @@ import sys
 from typing import Any, BinaryIO
 
 from ..compiler.analyzer import Analyzer
+from ..compiler.file_compiler import FileCompiler
 from ..errors import CompileError
 from ..version import VERSION
 
@@ -119,7 +120,7 @@ class LspServer:
     def analyze_diagnostics(self, uri: str, text: str) -> list[dict[str, Any]]:
         file_path = re.sub(r"^file://", "", uri)
         try:
-            Analyzer(text, file=file_path).analyze()
+            FileCompiler.compile_source(text, file=file_path)  # all of it: the browser code has errors of its own
             return []
         except CompileError as exc:
             line = max(0, exc.line - 1)
