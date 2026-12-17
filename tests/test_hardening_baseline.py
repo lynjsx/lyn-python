@@ -455,7 +455,8 @@ class HardeningBaselineTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(root, "cache")).st_mode), 0o700)
         qdir = os.path.join(root, "jobs")
         mgr = QueueManager(qdir)
-        mgr._persist({"id": "job_1", "name": "x"})
+        with mgr._guard:
+            mgr._persist({"id": "job_1", "name": "x"})
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(qdir, "job_1.json")).st_mode), 0o600)
 
     # H-31 S3 keys can't climb out of the bucket path.

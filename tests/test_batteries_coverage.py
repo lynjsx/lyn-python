@@ -292,7 +292,9 @@ class CacheCoverageTest(unittest.TestCase):
             srv.stop()
 
         # Direct _read_resp edge cases: EOF, error, null bulk, array, null array, unknown prefix
-        self.assertIsNone(RedisStore._read_resp(io.BytesIO(b"")))
+        for cut in (b"", b"$5\r\nab", b"+O"):
+            with self.assertRaises(ConnectionError):
+                RedisStore._read_resp(io.BytesIO(cut))
         with self.assertRaises(RuntimeError):
             RedisStore._read_resp(io.BytesIO(b"-ERR bad\r\n"))
         self.assertIsNone(RedisStore._read_resp(io.BytesIO(b"$-1\r\n")))
@@ -517,9 +519,7 @@ class StorageQueueServiceMiscCoverageTest(unittest.TestCase):
             failed_once = Queue.work_next()
             self.assertEqual(failed_once["status"], "queued")  # type: ignore[index]
 
-            # _load_persisted when storage_dir is None
-            QueueManager()._load_persisted()
-
+    
     def test_service_mesh_verification_and_http_errors(self) -> None:
         self.assertFalse(Service.verify_signature(b"{}", None, "sec"))
         self.assertFalse(Service.verify_signature(b"{}", "sig", None))
