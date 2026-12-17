@@ -1,0 +1,20 @@
+# Hostile input reflected into every kind of position.
+@route("/echo/{text}")
+def Echo(text: str):
+    Page.title(text)
+    Page.meta("description", text)
+    shown = state(text)
+    return (
+        <main>
+            <p id="txt">{text}</p>
+            <p id="attr" title={text} data-x={text} class={text} style={text}>attr</p>
+            <a id="href" href={text}>link</a>
+            <img id="src" src={text} alt={text} />
+            <form id="act" action={text}><button formaction={text}>b</button></form>
+            <iframe id="frm" src={text}></iframe>
+            <p id="st">{shown}</p>
+            <input id="in" value={shown} onInput={lambda e: (shown := e.target.value)} />
+            <a id="href2" href={shown}>reactive link</a>
+            <p id="len">{len(shown)}</p>
+        </main>
+    )

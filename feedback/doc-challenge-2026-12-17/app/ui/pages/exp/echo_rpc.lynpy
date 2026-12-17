@@ -1,0 +1,12 @@
+def echo_back(s: str) -> dict:
+    return {"len": len(s), "head": s[:20], "tail": s[-20:], "same": s}
+
+
+def EchoRpc():
+    v = state("")
+    r = state(None)
+
+    def go():
+        r = echo_back(v)
+
+    return <div><input id="v" value={v} onInput={lambda e: (v := e.target.value)} /><button id="go" onClick={go}>go</button><p id="r">{str(r["len"]) if r else ""}</p><p id="same">{"same" if r and r["same"] == v else "diff"}</p></div>

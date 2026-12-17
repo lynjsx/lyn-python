@@ -1,0 +1,396 @@
+# Server-side parsing through @route endpoints and RPCs.
+import csv
+import io
+import json
+from lyn import RpcError, Response
+
+
+# ---------- CSV ----------
+def csv_parse(text: str) -> list:
+    """RFC-4180-ish CSV parser written by hand (quoted fields, "" escapes, embedded newlines, CRLF)."""
+    rows = []
+    row = []
+    field = []
+    i = 0
+    n = len(text)
+    in_q = False
+    after_q = False
+    while i < n:
+        c = text[i]
+        if in_q:
+            if c == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    field.append('"')
+                    i += 1
+                else:
+                    in_q = False
+                    after_q = True
+            else:
+                field.append(c)
+        elif c == '"':
+            if field or after_q:
+                raise RpcError(f"stray quote at offset {i}", 422)
+            in_q = True
+        elif c == ",":
+            row.append("".join(field))
+            field = []
+            after_q = False
+        elif c == "\r" and i + 1 < n and text[i + 1] == "\n":
+            pass
+        elif c == "\n" or c == "\r":
+            row.append("".join(field))
+            rows.append(row)
+            row = []
+            field = []
+            after_q = False
+        else:
+            if after_q:
+                raise RpcError(f"text after closing quote at offset {i}", 422)
+            field.append(c)
+        i += 1
+    if in_q:
+        raise RpcError("unterminated quoted field", 422)
+    if field or row or after_q:
+        row.append("".join(field))
+        rows.append(row)
+    return rows
+
+
+def csv_report(text: str) -> dict:
+    mine = csv_parse(text)
+    ref = list(csv.reader(io.StringIO(text, newline="")))
+    widths = sorted({len(r) for r in mine})
+    return {"rows": mine, "count": len(mine), "widths": widths, "matches_stdlib": mine == ref}
+
+
+@route("/api/csv", method="POST")
+def csv_endpoint(request):
+    body = request.body.decode("utf-8") if isinstance(request.body, bytes) else str(request.body)
+    return csv_report(body)
+
+
+def parse_csv_rpc(text: str) -> dict:
+    return csv_report(text)
+
+
+# ---------- expression parser (recursive descent with precedence) ----------
+def tokenize(src: str) -> list:
+    toks = []
+    i = 0
+    while i < len(src):
+        c = src[i]
+        if c.isspace():
+            i += 1
+            continue
+        if c.isdigit() or c == ".":
+            j = i
+            while j < len(src) and (src[j].isdigit() or src[j] == "."):
+                j += 1
+            lit = src[i:j]
+            if lit.count(".") > 1 or lit == ".":
+                raise RpcError(f"bad number {lit!r} at {i}", 422)
+            toks.append(("num", float(lit) if "." in lit else int(lit)))
+            i = j
+            continue
+        if c.isalpha() or c == "_":
+            j = i
+            while j < len(src) and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            toks.append(("id", src[i:j]))
+            i = j
+            continue
+        two = src[i:i + 2]
+        if two in ("**", "<=", ">=", "==", "!=", "&&", "||"):
+            toks.append(("op", two))
+            i += 2
+            continue
+        if c in "+-*/%^()<>!,?:":
+            toks.append(("op", c))
+            i += 1
+            continue
+        raise RpcError(f"unexpected character {c!r} at {i}", 422)
+    toks.append(("end", None))
+    return toks
+
+
+class Parser:
+    FUNCS = {"min": min, "max": max, "abs": abs, "round": round}
+
+    def __init__(self, src: str, env: dict):
+        self.toks = tokenize(src)
+        self.pos = 0
+        self.env = env
+        self.depth = 0
+
+    def peek(self):
+        return self.toks[self.pos]
+
+    def take(self, kind=None, val=None):
+        t = self.toks[self.pos]
+        if (kind and t[0] != kind) or (val is not None and t[1] != val):
+            raise RpcError(f"expected {val or kind} but got {t[1]!r}", 422)
+        self.pos += 1
+        return t
+
+    def parse(self):
+        v = self.ternary()
+        if self.peek()[0] != "end":
+            raise RpcError(f"trailing input at token {self.pos}: {self.peek()[1]!r}", 422)
+        return v
+
+    def ternary(self):
+        self.depth += 1
+        if self.depth > 200:
+            raise RpcError("expression nested too deeply", 422)
+        cond = self.logic_or()
+        if self.peek() == ("op", "?"):
+            self.take()
+            a = self.ternary()
+            self.take("op", ":")
+            b = self.ternary()
+            cond = a if cond else b
+        self.depth -= 1
+        return cond
+
+    def logic_or(self):
+        v = self.logic_and()
+        while self.peek() == ("op", "||"):
+            self.take()
+            r = self.logic_and()
+            v = v or r
+        return v
+
+    def logic_and(self):
+        v = self.compare()
+        while self.peek() == ("op", "&&"):
+            self.take()
+            r = self.compare()
+            v = v and r
+        return v
+
+    def compare(self):
+        v = self.additive()
+        while self.peek()[0] == "op" and self.peek()[1] in ("<", ">", "<=", ">=", "==", "!="):
+            op = self.take()[1]
+            r = self.additive()
+            v = {"<": v < r, ">": v > r, "<=": v <= r, ">=": v >= r, "==": v == r, "!=": v != r}[op]
+        return v
+
+    def additive(self):
+        v = self.term()
+        while self.peek() in (("op", "+"), ("op", "-")):
+            op = self.take()[1]
+            r = self.term()
+            v = v + r if op == "+" else v - r
+        return v
+
+    def term(self):
+        v = self.unary()
+        while self.peek() in (("op", "*"), ("op", "/"), ("op", "%")):
+            op = self.take()[1]
+            r = self.unary()
+            if op != "*" and r == 0:
+                raise RpcError("division by zero", 422)
+            v = v * r if op == "*" else (v / r if op == "/" else v % r)
+        return v
+
+    def unary(self):
+        if self.peek() in (("op", "-"), ("op", "+"), ("op", "!")):
+            op = self.take()[1]
+            v = self.unary()
+            return -v if op == "-" else (+v if op == "+" else (not v))
+        return self.power()
+
+    def power(self):
+        base = self.atom()
+        if self.peek() in (("op", "**"), ("op", "^")):
+            self.take()
+            exp = self.unary()
+            if abs(exp) > 10000:
+                raise RpcError("exponent too large", 422)
+            return base ** exp
+        return base
+
+    def atom(self):
+        t = self.take()
+        if t[0] == "num":
+            return t[1]
+        if t == ("op", "("):
+            v = self.ternary()
+            self.take("op", ")")
+            return v
+        if t[0] == "id":
+            if self.peek() == ("op", "("):
+                self.take()
+                args = []
+                if self.peek() != ("op", ")"):
+                    args.append(self.ternary())
+                    while self.peek() == ("op", ","):
+                        self.take()
+                        args.append(self.ternary())
+                self.take("op", ")")
+                if t[1] not in self.FUNCS:
+                    raise RpcError(f"unknown function {t[1]}", 422)
+                return self.FUNCS[t[1]](*args)
+            if t[1] not in self.env:
+                raise RpcError(f"unknown variable {t[1]}", 422)
+            return self.env[t[1]]
+        raise RpcError(f"unexpected token {t[1]!r}", 422)
+
+
+def eval_expr(src: str, env: dict) -> dict:
+    p = Parser(src, env or {})
+    v = p.parse()
+    return {"value": v, "repr": repr(v), "tokens": len(p.toks) - 1}
+
+
+@route("/api/expr", method="POST")
+def expr_endpoint(src: str, env: dict = None):
+    return eval_expr(src, env or {})
+
+
+# ---------- mini markdown ----------
+def esc(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def inline_md(s: str) -> str:
+    out = []
+    i = 0
+    stack = []
+    while i < len(s):
+        if s.startswith("**", i):
+            if stack and stack[-1] == "strong":
+                out.append("</strong>")
+                stack.pop()
+            else:
+                out.append("<strong>")
+                stack.append("strong")
+            i += 2
+        elif s[i] == "*":
+            if stack and stack[-1] == "em":
+                out.append("</em>")
+                stack.pop()
+            else:
+                out.append("<em>")
+                stack.append("em")
+            i += 1
+        elif s[i] == "`":
+            j = s.find("`", i + 1)
+            if j < 0:
+                out.append(esc(s[i:]))
+                break
+            out.append("<code>" + esc(s[i + 1:j]) + "</code>")
+            i = j + 1
+        else:
+            out.append(esc(s[i]))
+            i += 1
+    while stack:
+        out.append(f"</{stack.pop()}>")
+    return "".join(out)
+
+
+def markdown(src: str) -> str:
+    html = []
+    in_list = False
+    for line in src.splitlines():
+        if line.startswith("- "):
+            if not in_list:
+                html.append("<ul>")
+                in_list = True
+            html.append("<li>" + inline_md(line[2:]) + "</li>")
+            continue
+        if in_list:
+            html.append("</ul>")
+            in_list = False
+        level = len(line) - len(line.lstrip("#"))
+        if 1 <= level <= 6 and line[level:level + 1] == " ":
+            html.append(f"<h{level}>" + inline_md(line[level + 1:]) + f"</h{level}>")
+        elif line.strip():
+            html.append("<p>" + inline_md(line) + "</p>")
+    if in_list:
+        html.append("</ul>")
+    return "\n".join(html)
+
+
+@route("/api/md", method="POST")
+def md_endpoint(src: str):
+    return {"html": markdown(src)}
+
+
+def render_md(src: str) -> str:
+    return markdown(src)
+
+
+# ---------- JSON ----------
+def depth_of(v) -> int:
+    d = 0
+    stack = [(v, 1)]
+    while stack:
+        x, k = stack.pop()
+        d = max(d, k)
+        if isinstance(x, list):
+            stack.extend((y, k + 1) for y in x)
+        elif isinstance(x, dict):
+            stack.extend((y, k + 1) for y in x.values())
+    return d
+
+
+def json_stats(doc) -> dict:
+    strings = []
+    nums = []
+    stack = [doc]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, str):
+            strings.append(x)
+        elif isinstance(x, bool) or x is None:
+            pass
+        elif isinstance(x, (int, float)):
+            nums.append(x)
+        elif isinstance(x, list):
+            stack.extend(x)
+        elif isinstance(x, dict):
+            strings.extend(x.keys())
+            stack.extend(x.values())
+    return {
+        "depth": depth_of(doc),
+        "strings": len(strings),
+        "codepoints": sum(len(s) for s in strings),
+        "utf16_units": sum(len(s.encode("utf-16-le")) // 2 for s in strings),
+        "nums": [repr(n) for n in nums][:20],
+        "num_types": sorted({type(n).__name__ for n in nums}),
+        "echo": doc if depth_of(doc) < 10 else None,
+    }
+
+
+@route("/api/json", method="POST")
+def json_endpoint(request):
+    return json_stats(request.json)
+
+
+def json_stats_rpc(doc):
+    return json_stats(doc)
+
+
+# ---------- query strings ----------
+@route("/api/qs", method="GET")
+def qs_endpoint(request, tag: list = None, n: int = 0, flag: bool = False):
+    return {
+        "tag": tag,
+        "n": n,
+        "flag": flag,
+        "query_attr": repr(getattr(request, "query", None))[:300],
+        "args_attr": repr(getattr(request, "args", None))[:300],
+        "params_attr": repr(getattr(request, "params", None))[:300],
+    }
+
+
+# ---------- echo (hostile input) ----------
+def echo(s: str) -> dict:
+    return {"len": len(s), "utf16": len(s.encode("utf-16-le", "surrogatepass")) // 2, "head": s[:40], "tail": s[-40:]}
+
+
+@route("/api/echo", methods=["GET", "POST"])
+def echo_endpoint(s: str = ""):
+    return echo(s)

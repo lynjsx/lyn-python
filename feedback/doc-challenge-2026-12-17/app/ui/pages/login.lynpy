@@ -1,0 +1,8 @@
+def Login():
+    Page.title("Login")
+    return (
+        <main>
+            <h1 id="login">Please sign in</h1>
+            <p>{Page.path()}</p>
+        </main>
+    )

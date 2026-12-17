@@ -1,0 +1,16 @@
+def Done():
+    Page.title("Wizard done")
+    data, status, error, loading, run = call("/api/wizard-summary", method="GET")
+
+    def load(el):
+        run()
+
+    return (
+        <main>
+            <h1>Summary</h1>
+            <div id="mount" onMount={load}></div>
+            <button id="load" onClick={lambda: run()}>Load</button>
+            <p id="status">{status}</p>
+            <pre id="sum">{str(data) if data else ""}</pre>
+        </main>
+    )

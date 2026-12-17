@@ -1,0 +1,33 @@
+from lyn import Auth, Response, RpcError
+
+USERS = {"ada@example.com": {"id": 1, "email": "ada@example.com", "role": "member", "abilities": ["member"], "pw": "pw-ada"},
+         "root@example.com": {"id": 2, "email": "root@example.com", "role": "admin", "abilities": [], "pw": "pw-root"}}
+
+
+@route("/api/login", method="POST")
+@rate_limit(max=5, per=60)
+def login(email: str, password: str):
+    u = USERS.get(str(email or "").lower())
+    if not u or u["pw"] != password:
+        raise RpcError("Invalid credentials", 401)
+    token = Auth.encode_session({k: v for k, v in u.items() if k != "pw"}, ttl=3600)
+    return Response.json({"ok": True, "id": u["id"]}, headers={"set-cookie": Auth.session_cookie(token, ttl=3600)})
+
+
+@route("/api/logout", method="POST")
+def logout(request):
+    Auth.revoke_session(request.cookies.get("lyn_session"))
+    return {"ok": True}
+
+
+@route("/api/me", method="GET")
+def me(request):
+    u = getattr(request, "user", None)
+    return {"user": u if isinstance(u, dict) else (None if u is None else repr(u))}
+
+
+@auth("member")
+@route("/api/member-only", method="GET")
+def member_only():
+    return {"secret": "member data"}
+

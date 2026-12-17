@@ -1,0 +1,22 @@
+def Badge():
+    cart = context("cart", [])
+    return <span id="badge">{len(cart)}:{", ".join(cart)}</span>
+
+
+def Adder(sku: str):
+    cart = context("cart", [])
+    return <button class="add" data-sku={sku} onClick={lambda: (cart := cart + [sku])}>add {sku}</button>
+
+
+def Nums():
+    vals = state([None, 0, -0.0, 2 ** 53 + 1, 0.1 + 0.2, 1e21, 1e-7, 123456789.123456789, True, "", 2 ** 64])
+    t = state(0)
+    return (
+        <main>
+            <Badge />
+            <Adder sku="a" />
+            <Adder sku="b<i>" />
+            <button id="t" onClick={lambda: (t := t + 1)}>t</button>
+            <ul id="v">{[<li key={i}>{v}|{repr(v)}|{str(v)}|{"T" if v else "F"}|{t}</li> for i, v in enumerate(vals)]}</ul>
+        </main>
+    )

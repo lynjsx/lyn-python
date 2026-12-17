@@ -1,0 +1,8 @@
+[{"nav":"http://127.0.0.1:9230/"},
+ {"eval":"window.__m=1; document.querySelector('header a[href=\"/about\"]').click(); await new Promise(r=>setTimeout(r,1500)); return [location.pathname, window.__m, document.title];"},
+ {"sleep":1000},
+ {"eval":"return [location.pathname, window.__m, document.title];"},
+ {"nav":"http://127.0.0.1:9230/wizard/step/1"},
+ {"eval":"window.__m=2; document.querySelector('header a[href=\"/about\"]').click(); await new Promise(r=>setTimeout(r,1500)); return [location.pathname, window.__m, document.title];"},
+ {"sleep":1000},
+ {"eval":"return [location.pathname, window.__m, document.title];"}]

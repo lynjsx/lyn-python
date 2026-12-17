@@ -1,0 +1,118 @@
+# Heavy server rendering: deep nesting, recursion, long conditional chains, nested loops, edge values.
+
+def build_tree(spine: int, fan: int) -> dict:
+    root = {"id": "n0", "name": "root", "children": []}
+    cur = root
+    count = 1
+    for d in range(1, spine + 1):
+        for f in range(fan):
+            cur["children"].append({"id": f"l{d}-{f}", "name": f"leaf {d}.{f}", "children": []})
+            count += 1
+        nxt = {"id": f"s{d}", "name": f"spine {d}", "children": []}
+        cur["children"].append(nxt)
+        count += 1
+        cur = nxt
+    root["count"] = count
+    return root
+
+
+def classify(n) -> str:
+    if n is None:
+        return "none"
+    elif isinstance(n, bool):
+        return "bool"
+    elif isinstance(n, str):
+        return "str"
+    elif n != n:
+        return "nan"
+    elif n == float("inf"):
+        return "+inf"
+    elif n == float("-inf"):
+        return "-inf"
+    elif n < -1000:
+        return "very negative"
+    elif n < 0:
+        return "negative"
+    elif n == 0 and str(n).startswith("-"):
+        return "negative zero"
+    elif n == 0:
+        return "zero"
+    elif n < 1:
+        return "fraction"
+    elif n < 10:
+        return "small"
+    elif n < 100:
+        return "medium"
+    elif n < 2 ** 53:
+        return "large"
+    else:
+        return "beyond 2^53"
+
+
+def grid(groups: int, rows: int, cols: int) -> list:
+    out = []
+    for g in range(groups):
+        if g == 2:
+            continue
+        grp = {"id": g, "rows": []}
+        for r in range(rows):
+            row = []
+            for c in range(cols):
+                if c > r + g:
+                    break
+                row.append(g * 100 + r * 10 + c)
+            grp["rows"].append({"id": r, "cells": row})
+        out.append(grp)
+    return out
+
+
+VALUES = [None, 0, -0.0, 0.0, 1, -1, 0.5, 0.1 + 0.2, 2 ** 53 + 1, 2 ** 64, -2 ** 63, 1e308 * 10, -1e308 * 10,
+          float("nan"), True, False, "", "0", 1e-7, 123456789.123456789, -5000, 42, 99.99]
+
+
+def Render():
+    Page.title("Heavy render")
+    tree = build_tree(60, 33)
+    g = grid(5, 6, 8)
+    empty = []
+    return (
+        <main>
+            <h1>Heavy render</h1>
+            <section id="nest">
+                <L1 n={3} label="deep"><span id="nest-child">child-at-bottom</span></L1>
+                <L1 n={-1} label=""><span>neg</span></L1>
+            </section>
+            <section id="values">
+                <table>
+                    {[<tr key={i}>
+                        <td class="i">{i}</td>
+                        <td class="raw">{v}</td>
+                        <td class="repr">{repr(v)}</td>
+                        <td class="cls">{classify(v)}</td>
+                        <td class="sc">{v and "truthy"}</td>
+                        <td class="or">{v or "falsy"}</td>
+                        <td class="nested">{(("big" if v > 100 else "mid" if v > 1 else "low") if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else ("text" if isinstance(v, str) else "other"))}</td>
+                    </tr> for i, v in enumerate(VALUES)]}
+                </table>
+            </section>
+            <section id="empty">
+                <ul>{[<li>{x}</li> for x in empty]}</ul>
+                {empty or <p class="empty-msg">No items</p>}
+                {len(empty) == 0 and <p class="and-msg">and-shown</p>}
+                {0 and <p>never</p>}
+                {None}
+                {False}
+                {True}
+            </section>
+            <section id="grid">
+                {[<table key={grp["id"]} data-g={grp["id"]}>
+                    {[<tr key={row["id"]}>
+                        {[<td key={c}>{c if c % 3 else <b>{c}</b>}</td> for c in row["cells"] if c % 7 != 0]}
+                    </tr> for row in grp["rows"]]}
+                </table> for grp in g]}
+            </section>
+            <section id="tree" data-count={tree["count"]}>
+                <ul><TreeNode node={tree} depth={0} /></ul>
+            </section>
+        </main>
+    )

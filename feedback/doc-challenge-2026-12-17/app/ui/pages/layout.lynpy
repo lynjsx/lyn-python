@@ -1,0 +1,12 @@
+def Layout(children=None):
+    Page.head('<link rel="stylesheet" href="/style.css">')
+    return (
+        <div>
+            <header>
+                <strong>lyn-python</strong>
+                <a href="/">Home</a>
+                <a href="/about">About</a>
+            </header>
+            <main>{children}</main>
+        </div>
+    )

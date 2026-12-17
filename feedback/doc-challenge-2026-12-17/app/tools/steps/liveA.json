@@ -1,0 +1,2 @@
+[{"nav":"http://127.0.0.1:9230/live"},
+ {"eval":"const before=[...document.querySelectorAll('#feed li')].map(l=>l.textContent); await new Promise(r=>setTimeout(r,7000)); return {before, after:[...document.querySelectorAll('#feed li')].map(l=>l.textContent)};"}]

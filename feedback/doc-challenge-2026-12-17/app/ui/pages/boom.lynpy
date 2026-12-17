@@ -1,0 +1,19 @@
+@route("/boom/{kind}")
+def Boom(kind: str):
+    if kind == "html":
+        raise ValueError("<script>alert('boom')</script> & </pre><img src=x onerror=alert(1)>")
+    if kind == "status":
+        Page.status(418)
+        return <p>teapot</p>
+    if kind == "redirect-ext":
+        Page.redirect("https://evil.example/")
+        return <p>x</p>
+    if kind == "redirect-slash":
+        Page.redirect("/\\evil.example")
+        return <p>x</p>
+    if kind == "redirect-ok":
+        Page.redirect("/about?x=1")
+        return <p>x</p>
+    if kind == "raw":
+        return <div html={"<b>trusted</b><script>window.__raw=1</script>"} />
+    return <p>{kind}</p>

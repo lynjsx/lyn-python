@@ -1,0 +1,2 @@
+[{"nav":"http://127.0.0.1:9230/live"},
+ {"eval":"const q=s=>document.querySelector(s); const res=[]; for(let round=0;round<5;round++){ const before=+q('#last').textContent; for(let i=0;i<50;i++){ q('#hit').click(); } for(let i=0;i<50;i++){ q('#hita').click(); } await new Promise(r=>setTimeout(r,3000)); res.push({clicks:q('#clicks').textContent,last:q('#last').textContent,lasta:q('#lasta').textContent}); } return res;"}]

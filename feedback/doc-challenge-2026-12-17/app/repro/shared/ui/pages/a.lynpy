@@ -1,0 +1,17 @@
+def double(x: int) -> int:
+    return x * 2
+
+
+def server_double(x: int) -> int:
+    return double(x)
+
+
+def A():
+    n = state(1)
+    d = double(n)
+    srv = state(0)
+
+    def ask():
+        srv = server_double(n)
+
+    return <div><button onClick={lambda: (n := n + 1)}>+</button><p>{d}</p><button onClick={ask}>ask</button><p>{srv}</p></div>

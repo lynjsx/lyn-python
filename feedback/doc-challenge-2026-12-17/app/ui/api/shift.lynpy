@@ -1,0 +1,8 @@
+@route("/api/shift", method="GET")
+def shift(a: str = "A", b: str = "B", c: int = 7):
+    return {"a": a, "b": b, "c": c}
+
+
+@route("/api/shift2/{item_id}", methods=["GET", "POST"])
+def shift2(item_id: int, request, limit: int = 10, sort: str = "id"):
+    return {"item_id": item_id, "limit": limit, "sort": sort, "method": request.method}

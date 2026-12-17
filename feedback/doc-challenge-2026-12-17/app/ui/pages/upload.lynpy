@@ -1,0 +1,17 @@
+def Upload():
+    data, status, err, loading, upload, progress = call("/api/upload", method="POST")
+
+    def on_pick(e):
+        if e.target.files[0]:
+            upload(e.target.files[0])
+
+    return (
+        <div>
+            <input id="file" type="file" disabled={loading} onChange={on_pick} />
+            {<progress id="prog" max="100" value={progress}>{progress}%</progress> if loading else None}
+            <p id="status">{status}</p>
+            <p id="pct">{progress}</p>
+            {<p id="saved">Saved: {data["filename"]} ({data["detected"]})</p> if status == "success" else None}
+            {<p id="err" class="err">{err}</p> if err is not None else None}
+        </div>
+    )

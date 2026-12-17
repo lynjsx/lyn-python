@@ -1,0 +1,10 @@
+def Kw():
+    n = state(0)
+
+    def go():
+        new = n + 1
+        default = 2
+        this = 3
+        n = new + default + this
+
+    return <div><button onClick={go}>go</button><p>{n}</p></div>

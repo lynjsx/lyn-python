@@ -1,0 +1,2 @@
+def Profile(user_id: int):
+    return <p id="u">{repr(user_id)} {type(user_id).__name__}</p>

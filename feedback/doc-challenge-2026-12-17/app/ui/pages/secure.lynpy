@@ -1,0 +1,17 @@
+@auth("admin")
+def admin_stats() -> dict:
+    return {"users": 2}
+
+
+@auth("member")
+def Secure():
+    Page.title("Members")
+    out = state("")
+
+    def load():
+        try:
+            out = str(admin_stats())
+        except Exception as ex:
+            out = f"error {ex.status}: {ex.message}"
+
+    return <main><h1 id="sec">Members area</h1><button id="adm" onClick={load}>Admin stats</button><p id="out">{out}</p></main>

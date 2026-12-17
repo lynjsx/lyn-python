@@ -1,0 +1,8 @@
+def TreeNode(node: dict, depth: int = 0):
+    kids = node["children"]
+    return (
+        <li class={"leaf" if not kids else "branch"} data-depth={depth}>
+            <span>{node["name"]}</span>
+            {<ul>{[<TreeNode key={c["id"]} node={c} depth={depth + 1} /> for c in kids]}</ul> if kids else None}
+        </li>
+    )

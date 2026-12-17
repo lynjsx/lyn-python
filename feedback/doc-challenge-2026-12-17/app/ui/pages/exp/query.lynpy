@@ -1,0 +1,8 @@
+def Query(q: str = "", page: int = 1, request=None):
+    return (
+        <section>
+            <p id="q">{repr(q)}</p>
+            <p id="page">{repr(page)}</p>
+            <p id="req">{type(request).__name__}</p>
+        </section>
+    )

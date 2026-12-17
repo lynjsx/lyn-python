@@ -1,0 +1,3 @@
+@route("/api/validate", method="POST")
+def validate_ep(data: dict, rules: dict):
+    return {"clean": validate(data, rules)}

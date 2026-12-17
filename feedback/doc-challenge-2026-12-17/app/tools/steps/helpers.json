@@ -1,0 +1,2 @@
+[{"nav":"http://127.0.0.1:9230/exp/helpers"},
+ {"eval":"const ssr=document.getElementById('out').textContent; const ta=document.querySelector('textarea'); ta.value=ta.value+' '; ta.dispatchEvent(new Event('input',{bubbles:true})); await new Promise(r=>setTimeout(r,100)); const mid=document.getElementById('out').textContent; ta.value=ta.value.slice(0,-1); ta.dispatchEvent(new Event('input',{bubbles:true})); await new Promise(r=>setTimeout(r,100)); return {ssr, mid, back:document.getElementById('out').textContent, neg:document.getElementById('neg').textContent};"}]

@@ -1,0 +1,23 @@
+def co_int(x: int):
+    return [repr(x), type(x).__name__]
+
+def co_float(x: float):
+    return [repr(x), type(x).__name__]
+
+def co_str(x: str):
+    return [repr(x)[:60], type(x).__name__, len(x) if isinstance(x, str) else None]
+
+def co_bool(x: bool):
+    return [repr(x), type(x).__name__]
+
+def co_list(x: list):
+    return [repr(x)[:60], type(x).__name__]
+
+def co_dict(x: dict):
+    return [repr(x)[:80], type(x).__name__]
+
+def Coerce():
+    out = state("")
+    def go():
+        out = str([co_int(1), co_float(1), co_str(""), co_bool(True), co_list([]), co_dict({})])
+    return <div><button onClick={go}>go</button><p>{out}</p></div>

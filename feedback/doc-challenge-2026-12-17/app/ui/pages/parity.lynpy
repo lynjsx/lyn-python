@@ -1,0 +1,275 @@
+# Same computation on the server (SSR + RPC) and in the browser (__pe.fn), compared exactly.
+
+def run_case(op: str, a, b):
+    if op == "add":
+        return a + b
+    elif op == "div":
+        return a / b
+    elif op == "floordiv":
+        return a // b
+    elif op == "mod":
+        return a % b
+    elif op == "pow":
+        return a ** b
+    elif op == "mul":
+        return a * b
+    elif op == "str":
+        return str(a)
+    elif op == "repr":
+        return repr(a)
+    elif op == "len":
+        return len(a)
+    elif op == "rev":
+        return a[::-1]
+    elif op == "slice":
+        return a[b[0]:b[1]]
+    elif op == "index":
+        return a[b]
+    elif op == "upper":
+        return a.upper()
+    elif op == "lower":
+        return a.lower()
+    elif op == "title":
+        return a.title()
+    elif op == "capitalize":
+        return a.capitalize()
+    elif op == "strip":
+        return a.strip()
+    elif op == "split":
+        return a.split() if b is None else a.split(b)
+    elif op == "splitlines":
+        return a.splitlines()
+    elif op == "isdigit":
+        return a.isdigit()
+    elif op == "isalpha":
+        return a.isalpha()
+    elif op == "isspace":
+        return a.isspace()
+    elif op == "zfill":
+        return a.zfill(b)
+    elif op == "find":
+        return a.find(b)
+    elif op == "count":
+        return a.count(b)
+    elif op == "replace":
+        return a.replace(b[0], b[1])
+    elif op == "round":
+        return round(a) if b is None else round(a, b)
+    elif op == "int":
+        return int(a)
+    elif op == "float":
+        return float(a)
+    elif op == "f2":
+        return f"{a:.2f}"
+    elif op == "fcomma":
+        return f"{a:,}"
+    elif op == "fpct":
+        return f"{a:.1%}"
+    elif op == "f02d":
+        return f"{a:02d}"
+    elif op == "fcomma2":
+        return f"{a:,.2f}"
+    elif op == "pfmt":
+        return "%s|%5.1f" % (a, b)
+    elif op == "sorted":
+        return sorted(a)
+    elif op == "sorted_key":
+        return sorted(a, key=lambda r: (r["p"], r["n"]))
+    elif op == "sorted_len":
+        return sorted(a, key=len, reverse=True)
+    elif op == "minmax":
+        return [min(a), max(a)]
+    elif op == "sum":
+        return sum(a)
+    elif op == "eq":
+        return a == b
+    elif op == "lt":
+        return a < b
+    elif op == "in":
+        return a in b
+    elif op == "bool":
+        return bool(a)
+    elif op == "join":
+        return b.join(a)
+    elif op == "abs":
+        return abs(a)
+    elif op == "keys":
+        d = dict(a)
+        d["z"] = 0
+        del d[b]
+        d[b] = 1
+        return list(d.keys())
+    elif op == "dictstr":
+        return str(a)
+    elif op == "comp":
+        return [x * 2 for x in a if x % 2 == 0]
+    elif op == "dictcomp":
+        return {str(k): v for k, v in a}
+    elif op == "enum":
+        return [f"{i}:{x}" for i, x in enumerate(a, 1)]
+    elif op == "zip":
+        return list(zip(a, b))
+    elif op == "range":
+        return list(range(a, b[0], b[1]))
+    elif op == "intkeys":
+        return [k for k in a]
+    elif op == "fmt_any":
+        return format(a, b)
+    else:
+        return f"unknown op {op}"
+
+
+CASES = [
+    ["add", 0.1, 0.2], ["add", "a", "b"], ["add", [1], [2, 3]], ["add", 9007199254740992, 1],
+    ["div", 10, 2], ["div", 1, 3], ["div", -7, 2], ["div", 7, -0.5],
+    ["floordiv", -7, 2], ["floordiv", 7, -2], ["floordiv", -7.5, 2],
+    ["mod", -7, 3], ["mod", 7, -3], ["mod", 5.5, 2], ["mod", -0.0, 5],
+    ["pow", 2, 10], ["pow", 2, 0.5], ["pow", 2, -1], ["pow", 10, 21], ["pow", -8, 3],
+    ["mul", "ab", 3], ["mul", [0], 3], ["mul", "x", -1],
+    ["str", 0.1], ["str", 1e16], ["str", 1e-5], ["str", 123456789012345680000], ["str", -0.0], ["str", 1.5e300],
+    ["str", [1, "a", None, True, 2.5]], ["str", {"a": "it's", "b": [1, {"c": None}]}], ["str", True], ["str", None],
+    ["repr", "a'b\"c"], ["repr", "tab\there"], ["repr", "line\nnew"], ["repr", "é"],
+    ["len", "héllo"], ["len", "é"], ["len", "😀"], ["len", "👨‍👩‍👧"], ["len", "🇨🇦"], ["len", [1, [2, 3]]], ["len", {"a": 1, "b": 2}],
+    ["rev", "abc"], ["rev", "😀x"], ["rev", "مرحبا"], ["rev", [1, 2, 3]],
+    ["slice", "hello world", [-5, None]], ["slice", "😀😁😂", [1, 2]], ["slice", [1, 2, 3, 4, 5], [-10, 10]],
+    ["index", "😀ab", 1], ["index", [10, 20, 30], -1], ["index", "abc", -3],
+    ["upper", "straße"], ["upper", "ǆ"], ["upper", "ﬁ"], ["lower", "İ"], ["lower", "ΣΑΣ"],
+    ["title", "hello world's end"], ["title", "o'neil mcdonald-smith"], ["title", "3rd street"],
+    ["capitalize", "hELLO World"], ["capitalize", "ǆemal"],
+    ["strip", "  \t x \n"], ["strip", " x "], ["strip", "\x1cx\x1f"], ["strip", "​x​"], ["strip", "　x"],
+    ["split", " a  b\tc\n", None], ["split", "a,b,,c", ","], ["split", "a b", None], ["split", "a\x1cb", None], ["split", "", ","],
+    ["splitlines", "a\nb\r\nc\rd\x0be f\x85g", None], ["splitlines", "x\n", None],
+    ["isdigit", "123"], ["isdigit", "²"], ["isdigit", "١٢٣"], ["isdigit", ""], ["isdigit", "-1"],
+    ["isalpha", "abc"], ["isalpha", "ßé"], ["isalpha", "日本"], ["isalpha", "a1"], ["isalpha", "é"],
+    ["isspace", " \t\n"], ["isspace", " "], ["isspace", ""], ["isspace", "\x1c"],
+    ["zfill", "42", 5], ["zfill", "-42", 6], ["zfill", "+7", 4], ["zfill", "abc", 2],
+    ["find", "😀abc", "a"], ["find", "abc", ""], ["find", "abc", "z"],
+    ["count", "aaaa", "aa"], ["count", "abc", ""],
+    ["replace", "a.b.c", [".", "-"]], ["replace", "aaa", ["", "-"]], ["replace", "$&$1", ["$", "\\$"]],
+    ["round", 2.5, None], ["round", 3.5, None], ["round", -2.5, None], ["round", 0.125, 2], ["round", 0.375, 2], ["round", 2.675, 2], ["round", 1234.5, -2], ["round", 1.0, None],
+    ["int", "42"], ["int", " 42 "], ["int", "1_000"], ["int", "+5"], ["int", 3.99], ["int", -3.99], ["int", True],
+    ["float", "1e3"], ["float", "inf"], ["float", " -1.5 "], ["float", "nan"],
+    ["f2", 2.675], ["f2", -0.0], ["f2", 1e21], ["f2", 0.005], ["fcomma", 1234567], ["fcomma", -1234.5], ["fcomma", 12345678901234567890],
+    ["fpct", 0.12345], ["fpct", 1], ["f02d", 7], ["f02d", -7], ["fcomma2", 1234567.891], ["fcomma2", -0.001],
+    ["pfmt", "x", 3.14159], ["pfmt", None, -2.25],
+    ["sorted", ["b", "B", "a", "é", "Z", "😀", "￿"]], ["sorted", [3, 1.5, -2, 10, 2]], ["sorted", [[2, "a"], [1, "z"], [1, "b"]]], ["sorted", [True, 0, 2, False]],
+    ["sorted_key", [{"p": 2, "n": "b"}, {"p": 1, "n": "z"}, {"p": 1, "n": "a"}]],
+    ["sorted_len", ["aa", "b", "ccc", "dd"]],
+    ["minmax", [3, -1, 2.5]], ["minmax", ["b", "a", "C"]],
+    ["sum", [0.1] * 10], ["sum", [1, 2.5, True]],
+    ["eq", [1, [2, {"a": 1}]], [1, [2, {"a": 1}]]], ["eq", {"a": 1, "b": 2}, {"b": 2, "a": 1}], ["eq", 1, 1.0], ["eq", 1, True], ["eq", "1", 1], ["eq", None, 0],
+    ["lt", "a", "b"], ["lt", "B", "a"], ["lt", "😀", "￿"], ["lt", [10], [9]], ["lt", 2, 10],
+    ["in", "b", "abc"], ["in", 2, [1, 2]], ["in", "a", {"a": 1}], ["in", "", "x"], ["in", [1], [[1], 2]],
+    ["bool", []], ["bool", {}], ["bool", "0"], ["bool", 0.0], ["bool", -0.0], ["bool", " "], ["bool", [0]],
+    ["join", ["a", "b", "c"], ", "], ["join", [], "-"],
+    ["abs", -5], ["abs", -0.0], ["abs", -2.5],
+    ["keys", {"b": 1, "10": 2, "2": 3, "a": 4}, "b"],
+    ["dictstr", {"x": [1, 2], "y": {"z": "q"}}],
+    ["comp", [1, 2, 3, 4, 5, 6], None],
+    ["dictcomp", [[1, "a"], [2, "b"], [1, "c"]], None],
+    ["enum", ["x", "y"], None],
+    ["zip", [1, 2, 3], ["a", "b"]],
+    ["range", 10, [0, -3]], ["range", 0, [5, 2]],
+    ["intkeys", {"3": "c", "1": "a", "b": 2}, None],
+    ["fmt_any", 3.14159, ".3f"], ["fmt_any", 255, "x"], ["fmt_any", 255, "#b"], ["fmt_any", "hi", "^7"], ["fmt_any", 42, ">6"], ["fmt_any", 1234.5, "e"], ["fmt_any", 0.000123, "g"], ["fmt_any", 1e100, "g"],
+]
+
+
+ERR_INPUTS = [["int", "12abc"], ["int", "١٢"], ["int", ""], ["int", "3.0"], ["int", "inf"], ["int", None], ["float", "1_0.5"], ["float", ""], ["float", "0x10"], ["sorted", [1, "a"]], ["min", []], ["div", 0], ["floordiv", 0], ["mod", 0], ["index", [1]], ["key", {"a": 1}], ["int", "  7  "], ["float", "1e400"]]
+
+
+def server_errors(items: list) -> list:
+    out = []
+    for c in items:
+        try:
+            k, v = c[0], c[1]
+            r = int(v) if k == "int" else float(v) if k == "float" else sorted(v) if k == "sorted" else min(v) if k == "min" else 1 / v if k == "div" else 1 // v if k == "floordiv" else 1 % v if k == "mod" else v[5] if k == "index" else v["zz"]
+            out.append("OK " + repr(r))
+        except Exception as ex:
+            out.append(type(ex).__name__)
+    return out
+
+
+ERR_CASES = [["int", "3.0", None], ["int", "12abc", None], ["int", "١٢", None], ["int", "", None], ["float", "1_0.5", None], ["float", "", None], ["float", "0x10", None], ["sorted", [1, "a"], None], ["minmax", [], None], ["div", 1, 0], ["floordiv", 1, 0], ["mod", 1, 0], ["index", [1], 5], ["keys", {"a": 1}, "zz"], ["int", "inf", None], ["int", None, None]]
+
+
+def run_all(cases: list, tick: int) -> list:
+    out = []
+    for c in cases:
+        r = run_case(c[0], c[1], c[2] if len(c) > 2 else None)
+        out.append(repr(r))
+    return out
+
+
+def server_run_all(cases: list) -> list:
+    return run_all(cases, 0)
+
+
+def Parity():
+    Page.title("Parity")
+    cases = state(CASES)
+    tick = state(0)
+    results = run_all(cases, tick)
+    server = state([])
+    errs = state([])
+    errin = state(ERR_INPUTS)
+    serr = state([])
+
+    def recheck():
+        tick = tick + 1
+
+    def ask_server():
+        server = server_run_all(cases)
+        serr = server_errors(errin)
+
+    def classify_error(kind, v):
+        try:
+            if kind == "int":
+                return "OK " + repr(int(v))
+            elif kind == "float":
+                return "OK " + repr(float(v))
+            elif kind == "sorted":
+                return "OK " + repr(sorted(v))
+            elif kind == "min":
+                return "OK " + repr(min(v))
+            elif kind == "div":
+                return "OK " + repr(1 / v)
+            elif kind == "floordiv":
+                return "OK " + repr(1 // v)
+            elif kind == "mod":
+                return "OK " + repr(1 % v)
+            elif kind == "index":
+                return "OK " + repr(v[5])
+            elif kind == "key":
+                return "OK " + repr(v["zz"])
+            else:
+                return "unknown"
+        except ValueError:
+            return "ValueError"
+        except TypeError:
+            return "TypeError"
+        except ZeroDivisionError:
+            return "ZeroDivisionError"
+        except IndexError:
+            return "IndexError"
+        except KeyError:
+            return "KeyError"
+        except Exception as ex:
+            return "Exception " + str(ex)
+
+    def run_errors():
+        errs = [classify_error(c[0], c[1]) for c in errin]
+
+    return (
+        <main>
+            <h1>Parity ({len(results)} cases)</h1>
+            <button id="recheck" onClick={recheck}>Recompute in browser</button>
+            <button id="ask" onClick={ask_server}>Ask server</button>
+            <p id="tick">{tick}</p>
+            <ol id="res">{[<li key={i} data-op={c[0]}>{r}</li> for i, (c, r) in enumerate(zip(cases, results))]}</ol>
+            <button id="errs-btn" onClick={run_errors}>Run error cases in browser</button>
+            <ol id="errs">{[<li key={i}>{e}</li> for i, e in enumerate(errs)]}</ol>
+            <ol id="serr">{[<li key={i}>{e}</li> for i, e in enumerate(serr)]}</ol>
+            <ol id="srv">{[<li key={i}>{r}</li> for i, r in enumerate(server)]}</ol>
+        </main>
+    )

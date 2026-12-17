@@ -1,0 +1,148 @@
+# Client and server parsing of the same input; RPC chain.
+def csv_rows(text: str) -> list:
+    rows = []
+    row = []
+    field = ""
+    i = 0
+    in_q = False
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if in_q:
+            if c == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    field += '"'
+                    i += 1
+                else:
+                    in_q = False
+            else:
+                field += c
+        elif c == '"':
+            in_q = True
+        elif c == ",":
+            row.append(field)
+            field = ""
+        elif c == "\n":
+            row.append(field)
+            rows.append(row)
+            row = []
+            field = ""
+        elif c != "\r":
+            field += c
+        i += 1
+    if field != "" or len(row) > 0:
+        row.append(field)
+        rows.append(row)
+    return rows
+
+
+def csv_summary(text: str) -> str:
+    rows = csv_rows(text)
+    widths = sorted(set([len(r) for r in rows]))
+    cells = sum(len(r) for r in rows)
+    chars = sum(len(c) for r in rows for c in r)
+    longest = max([c for r in rows for c in r], key=len) if cells else ""
+    return f"rows={len(rows)} widths={widths} cells={cells} chars={chars} longest={longest!r} data={rows!r}"
+
+
+def server_csv_summary(text: str) -> str:
+    return csv_summary(text)
+
+
+def server_expr(src: str) -> str:
+    from lyn import RpcError
+    allowed = set("0123456789+-*/(). ")
+    if not src or any(ch not in allowed for ch in src):
+        raise RpcError(f"bad characters in {src!r}", 422)
+    return repr(eval(src, {"__builtins__": {}}, {}))
+
+
+def server_md(src: str) -> str:
+    out = []
+    for line in src.splitlines():
+        safe = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        if safe.startswith("# "):
+            out.append(f"<h3>{safe[2:]}</h3>")
+        elif safe.strip():
+            out.append(f"<p>{safe}</p>")
+    return "".join(out)
+
+
+def server_depth(doc) -> int:
+    d = 0
+    stack = [(doc, 1)]
+    while stack:
+        x, k = stack.pop()
+        d = max(d, k)
+        if isinstance(x, list):
+            stack.extend((y, k + 1) for y in x)
+        elif isinstance(x, dict):
+            stack.extend((y, k + 1) for y in x.values())
+    return d
+
+
+def Parse():
+    Page.title("Parse")
+    text = state('id,name,note\n1,"Smith, J","He said ""hi"""\n2,"multi\nline",\n3,"😀👨‍👩‍👧",é')
+    client = csv_summary(text)
+    server = state("")
+    expr = state("(1 + 2) * 3 - 4 / 8")
+    expr_out = state("")
+    md = state("# Title\nHello <b>world</b> & you")
+    md_html = state("")
+    chain = state([])
+    depth_n = state(10)
+    depth_out = state("")
+
+    def ask():
+        server = server_csv_summary(text)
+
+    def calc():
+        try:
+            expr_out = server_expr(expr)
+        except Exception as ex:
+            expr_out = "error: " + ex.message
+
+    def render_md():
+        md_html = server_md(md)
+
+    def run_chain():
+        steps = []
+        a = server_expr("2 ** 10")
+        steps.append(a)
+        b = server_expr(f"{a} + 1")
+        steps.append(b)
+        c = server_csv_summary(f"x,y\n{a},{b}")
+        steps.append(c)
+        chain = steps
+
+    def deep():
+        doc = 1
+        for _ in range(depth_n):
+            doc = [doc]
+        try:
+            depth_out = str(server_depth(doc))
+        except Exception as ex:
+            depth_out = "error: " + ex.message
+
+    return (
+        <main>
+            <textarea id="csv" value={text} onInput={lambda e: (text := e.target.value)}></textarea>
+            <input id="csvin" value={text} onInput={lambda e: (text := e.target.value)} />
+            <pre id="client">{client}</pre>
+            <button id="ask" onClick={ask}>Server parse</button>
+            <pre id="server">{server}</pre>
+            <p id="same">{"SAME" if server == client else ("DIFFERENT" if server else "")}</p>
+            <input id="expr" value={expr} onInput={lambda e: (expr := e.target.value)} />
+            <button id="calc" onClick={calc}>Calc</button>
+            <p id="exprout">{expr_out}</p>
+            <input id="md" value={md} onInput={lambda e: (md := e.target.value)} />
+            <button id="mdbtn" onClick={render_md}>Render</button>
+            <div id="mdout" html={md_html} />
+            <button id="chain" onClick={run_chain}>Chain</button>
+            <ol id="chainout">{[<li key={i}>{s}</li> for i, s in enumerate(chain)]}</ol>
+            <input id="depth" type="number" value={depth_n} onInput={lambda e: (depth_n := int(e.target.value or "0"))} />
+            <button id="deep" onClick={deep}>Deep</button>
+            <p id="depthout">{depth_out}</p>
+        </main>
+    )
