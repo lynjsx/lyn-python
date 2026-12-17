@@ -14,8 +14,9 @@ from typing import Any
 
 from ..errors import CompileError
 from .analyzer import CALL_STATE_SLOTS, CallSpec, ComponentDef, FileAnalysis, FunctionDef, is_browser_pure_expr
+from .flow import Base, Cond, Formula, Leaf, Unset, f_or, stored_names
 from .py_emitter import IslandPlan
-from .py_to_js import PyToJs, js_local
+from .py_to_js import Place, PyToJs, js_local
 
 # Decorators that keep a function on the server (its browser copy would skip them)
 _SERVER_DECORATED = "it has a decorator, which the browser can't apply"
@@ -71,6 +72,7 @@ class JsEmitter:
         self._used_py: set[str] = set()
         self._component_js: dict[str, str] = {}
         self._used_props: set[str] = set()
+        self._uses: dict[tuple[str, Any], Formula] = {}
         self._used_fns: set[str] = set()
         self._referenced_components: set[str] = set()
         self._file = analysis.file
@@ -140,8 +142,9 @@ class JsEmitter:
                 js = self._emit_browser_helper(self._fn_by_name[name])
         except CompileError as inner:
             what = name if name in self._consts else f"{name}()"
+            fix = "" if "state()" in inner.raw_message else ". Keep its value in state(): the page then holds it"
             raise CompileError(
-                f"browser code uses {what}, which can't run in the browser: line {inner.line}: {inner.raw_message}",
+                f"browser code uses {what}, which can't run in the browser: line {inner.line}: {inner.raw_message}{fix}",
                 file=self._file,
                 line=getattr(node, "lineno", 1) if node is not None else 1,
                 col=(getattr(node, "col_offset", 0) if node is not None else 0) + 1,
@@ -232,24 +235,45 @@ class JsEmitter:
             f"{{ name: {json.dumps(comp.name)}, render: (s, p) => {{ {body} }} }};"
         )
 
-    def _component_unavailable(self, comp: ComponentDef, browser_names: set[str]) -> dict[str, str]:
-        """Why each of the component's other locals can't be read by its browser code."""
-        out = dict(self._unavailable)
-        for st in comp.ast_node.body:
-            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for n in ast.walk(st):
-                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id not in browser_names:
-                    out[n.id] = (
-                        f"{n.id} is computed when the server renders <{comp.name}> (it is assigned more than once, "
-                        "or from something the browser doesn't have), so the browser can't recompute it for markup "
-                        f"that changes. Keep it in state() ({n.id} = state(...)) or compute it in the markup"
-                    )
-        return out
+    @staticmethod
+    def _computed_on_server(comp: ComponentDef, name: str) -> str:
+        return (
+            f"{name} is computed when the server renders <{comp.name}> (it is assigned more than once, "
+            "or from something the browser doesn't have), so the browser can't recompute it for markup "
+            f"that changes. Keep it in state() ({name} = state(...)) or compute it in the markup"
+        )
+
+    def _server_only(self, comp: ComponentDef, name: str, v: Any) -> str | None:
+        """Why the browser can't compute a local that doesn't depend on state (a value of compiler/flow.py): it reads
+        something only the server has."""
+
+        def pure(x: Any) -> bool:
+            if isinstance(x, Base):
+                return x.kind in ("prop", "state")
+            if isinstance(x, Cond):
+                return pure(x.then) and pure(x.orelse)
+            if isinstance(x, Leaf):
+                known = {n for n, _, _ in comp.flow.reader.reads(x.expr) if n in x.env and pure(x.env[n])}  # type: ignore[union-attr]
+                return is_browser_pure_expr(x.expr, known | set(self._consts), self._browser_fns)
+            return isinstance(x, Unset)
+
+        return None if pure(v) else self._computed_on_server(comp, name)
+
+    def _not_rendered(self, name: str) -> str | None:
+        """Why the browser can't render a component inside markup that changes; None when it can."""
+        comp = next((c for c in self._analysis.components if c.name == name), None)
+        if comp is None:
+            return "comes from another file"
+        if comp.is_interactive:
+            return "has state or handlers of its own"
+        if comp.auth or comp.rate_limit or comp.permissions or comp.ast_node.decorator_list:
+            return "has a decorator, which only the server applies"
+        return None
 
     def _emit_island(self, plan: IslandPlan, component_names: set[str]) -> str:
         comp = plan.component
-        self._used_props: set[str] = set()
+        self._used_props = set()
+        self._uses = {}
 
         state_vars: set[str] = set()
         for sv in comp.state_vars:
@@ -263,33 +287,35 @@ class JsEmitter:
                 if slot in cs.vars:
                     state_vars.add(cs.vars[slot])
 
+        flow = comp.flow
+        assert flow is not None  # (every interactive component has one)
         prop_vars = {p.name for p in comp.params}
-        # Props and constants the browser recomputes itself, in source order so each may use the ones before.
-        static_vars: dict[str, ast.AST] = {}
-        for sl in comp.static_locals:
-            if is_browser_pure_expr(sl.expr_node, prop_vars | set(static_vars) | set(self._consts), self._browser_fns):
-                static_vars[sl.name] = sl.expr_node
-        derived_vars = {**static_vars, **{d.name: d.expr_node for d in comp.derived_vars}}
         local_handlers = {lh.name: lh.node for lh in comp.local_handlers}
         call_runners = {cs.vars["run"]: idx for idx, cs in enumerate(comp.call_specs) if "run" in cs.vars}
-        browser_names = state_vars | set(derived_vars) | set(local_handlers) | set(call_runners)
-        for cs in comp.call_specs:
-            browser_names.update(cs.vars.values())
-        unavailable = self._component_unavailable(comp, browser_names)
+        # (what isn't in scope where the code is, such as a local of a nested function)
+        unavailable = dict(self._unavailable)
+        for name, _ in stored_names(comp.ast_node.body):
+            if name not in state_vars and name not in local_handlers and name not in call_runners:
+                unavailable[name] = self._computed_on_server(comp, name)
 
-        def make_trans(async_ok: bool = False) -> PyToJs:
-            t = self._trans(
+        def make_trans(async_ok: bool = False, at: dict[str, Any] | None = None) -> PyToJs:
+            """For code at a binding `at` of the plan, or for the component as a whole."""
+            at = at or {}
+            env = at.get("env", flow.final)
+            place = Place(flow, env, at.get("handler_env", env), at.get("guard", True))
+            return self._trans(
                 async_ok=async_ok,
                 state_vars=state_vars,
-                derived_vars=derived_vars,
                 prop_vars=prop_vars,
                 local_handlers=local_handlers,
                 call_runners=call_runners,
                 server_fns=self._server_fns,
                 component_names=component_names,
                 unavailable=unavailable,
+                place=place,
+                server_only=lambda name, v: self._server_only(comp, name, v),
+                renders=self._not_rendered,
             )
-            return t
 
         def_fields: list[str] = []
 
@@ -311,14 +337,22 @@ class JsEmitter:
         # 3. Reactive call() specs
         if comp.call_specs:
             self._used_modules.add("call")
-            call_entries = [self._emit_call_spec_js(cs, make_trans) for cs in comp.call_specs]
+            declared = {id(st): flow.guard_at(st) for st in comp.ast_node.body}
+            by_line = {st.lineno: declared[id(st)] for st in comp.ast_node.body if isinstance(st, ast.Assign)}
+            call_entries = [
+                self._emit_call_spec_js(
+                    cs, lambda async_ok=False, g=by_line.get(cs.line, True): make_trans(async_ok, {"guard": g}),
+                    by_line.get(cs.line, True),
+                )
+                for cs in comp.call_specs
+            ]
             def_fields.append(f"calls: [{', '.join(call_entries)}]")
 
         # 4. Event listeners (including onMount)
         if plan.events:
             ev_entries: list[str] = []
             for ev in plan.events:
-                t = make_trans(async_ok=True)
+                t = make_trans(True, ev)
                 res = t.emit_handler_fn(
                     self._parse(ev["code"], ev.get("line", 1)), default_param="el" if ev["event"] == "mount" else "e"
                 )
@@ -330,7 +364,7 @@ class JsEmitter:
         if plan.texts:
             txt_entries: list[str] = []
             for tb in plan.texts:
-                t = make_trans()
+                t = make_trans(at=tb)
                 expr_js = t.emit_expr(self._parse(tb["code"], tb.get("line", 1)))
                 self._merge_usage(t)
                 txt_entries.append(f"{json.dumps(str(tb['slot']))}: (s, p) => ({expr_js})")
@@ -340,7 +374,7 @@ class JsEmitter:
         if plan.attrs:
             attr_entries: list[str] = []
             for ab in plan.attrs:
-                t = make_trans()
+                t = make_trans(at=ab)
                 expr_js = t.emit_expr(self._parse(ab["code"], ab.get("line", 1)))
                 self._merge_usage(t)
                 attr_entries.append(
@@ -353,8 +387,11 @@ class JsEmitter:
             self._used_modules.add("blocks")
             blk_entries: list[str] = []
             for bb in plan.blocks:
-                t = make_trans()
-                expr_js = t.emit_expr(self._parse(bb["code"], bb.get("line", 1)))
+                t = make_trans(at=bb)
+                if "tree" in bb:  # what the component returns
+                    expr_js = t.emit_root(bb["tree"])
+                else:
+                    expr_js = t.emit_expr(self._parse(bb["code"], bb.get("line", 1)))
                 self._merge_usage(t)
                 blk_entries.append(f"{json.dumps(str(bb['slot']))}: (s, p) => ({expr_js})")
             def_fields.append(f"blocks: {{ {', '.join(blk_entries)} }}")
@@ -364,7 +401,7 @@ class JsEmitter:
             page_entries: list[str] = []
             for pb in comp.page_bindings:
                 t = make_trans()
-                expr_js = t.emit_expr(pb.expr_node)
+                expr_js = t.emit_head(pb.tree) if pb.kind == "head" else t.emit_root(pb.tree)
                 self._merge_usage(t)
                 page_entries.append(f"{{ kind: {json.dumps(pb.kind)}, fn: (s, p) => ({expr_js}) }}")
             def_fields.append(f"page: [{', '.join(page_entries)}]")
@@ -380,12 +417,15 @@ class JsEmitter:
             self._used_modules.add("nav")
 
         plan.used_props = {name: True for name in sorted(self._used_props)}
+        plan.uses = self._uses
         # In lyn.guard(): an exception in this component's code is reported with its name, and the components after
         # it on the page (in this file and in the others the page's script holds) still register and hydrate
         name = json.dumps(comp.name)
         return f"__lyn.guard({name}, () => {{ __lyn.register({name}, {{ {', '.join(def_fields)} }}); }});"
 
-    def _emit_call_spec_js(self, cs: CallSpec, make_trans: Any) -> str:
+    def _emit_call_spec_js(self, cs: CallSpec, make_trans: Any, guard: Formula = True) -> str:
+        """`guard`: the server's decisions under which the component comes to the call(). Where it didn't, the call
+        must not start by itself."""
         vars_dict = {js_slot: cs.vars[slot] for slot, js_slot in CALL_STATE_SLOTS.items() if slot in cs.vars}
         fields = [f"vars: {json.dumps(vars_dict)}"]
 
@@ -432,11 +472,21 @@ class JsEmitter:
             else:
                 fields.append(f"lazy: {'true' if method_val != 'GET' else 'false'}")
 
+        if guard is not True:
+            lazy = next(i for i, f in enumerate(fields) if f.startswith("lazy: "))
+            js = fields[lazy].removeprefix("lazy: ").removeprefix("(s, p) => ")
+            tg = make_trans()
+            tg._place.guard = True
+            fields[lazy] = f"lazy: (s, p) => (!{tg.emit_formula(guard)} || {js})"
+            self._merge_usage(tg)
+
         return f"{{ {', '.join(fields)} }}"
 
     def _merge_usage(self, trans: PyToJs) -> None:
         self._used_py.update(trans.used_py)
         self._used_props.update(trans.used_props)
+        for what, guard in trans.uses.items():
+            self._uses[what] = f_or(self._uses.get(what, False), guard)
         self._used_fns.update(trans.used_fns)
         self._used_modules.update(trans.used_modules)
         self._referenced_components.update(trans.used_components)

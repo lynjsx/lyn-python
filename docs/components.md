@@ -30,10 +30,109 @@ def ProductCard(sku: str, name: str, price: float):
 
 Locals computed only from props or constants (`step = max(1, row_height)`) are computed in the browser as well, when a
 reactive part of the component uses them. This works when their expression is something the browser can compute: props,
-other such locals, literals, browser-safe builtins and pure helper functions from the same file. A local assigned more
-than once, or one that calls the server, is computed only during server rendering: markup that changes in the browser
-can't use it, and `lynpy check` says so (`total is computed when the server renders <Cart> ...`). Keep such a value
-in `state()` instead.
+other such locals, literals, browser-safe builtins and pure helper functions from the same file. A local may be assigned
+again with `=` (`text = text.strip()`), and code reads the value it has at that line.
+
+A value only the server can compute (it reads the database or a file, or is built in a loop) isn't available to markup
+that changes in the browser, and `lynpy check` says so. Keep such a value in `state()` instead.
+
+## Conditions: `if`
+
+An `if` that reads state works the way it reads. Values assigned in its branches update in the browser, and so does the
+markup the component returns from them:
+
+```python
+def Inbox(user: str):
+    messages = state(load_messages(user))
+    opened = state(None)
+
+    label = "No messages"
+    if len(messages) > 9:
+        label = "Lots of messages"
+    elif messages:
+        label = f"{len(messages)} messages"
+
+    if opened is not None:
+        return <article><button onClick={lambda: (opened := None)}>Back</button><p>{messages[opened]["body"]}</p></article>
+    return <section>
+        <h2>{label}</h2>
+        <ul>{[<li key={m["id"]} onClick={lambda: (opened := i)}>{m["subject"]}</li> for i, m in enumerate(messages)]}</ul>
+    </section>
+```
+
+The browser turns the branches into conditional expressions: `label` is recomputed from them, and when `opened` changes,
+it renders the markup of the return that now applies. These work too:
+
+- `elif`, nested `if`s, `a if c else b`, and markup assigned in a branch (`panel = <div>...</div>`)
+- `match` on plain values (`case "a" | "b":`, `case _ if n > 3:`)
+- annotated assignments (`label: str = "x"`), and returning nothing (`return`, `return None`, or no return at the end)
+- a handler that reads such a local sees its current value, also when the branches choose the handler itself
+  (`go = lambda: ...`)
+
+`Page.title()`, `Page.head()` and `Page.redirect()` follow the same paths: after `if opened is not None: return ...`, a
+title applies only while that return doesn't.
+
+When state chooses between returns, the component's element is a `<div style="display: contents">` around the markup of
+the return that applies. HTML allows no `<div>` directly inside `<tbody>` or `<tr>`, so keep the `<tr>` outside such a
+component, or return one `<tr>` and put the condition inside it.
+
+### Branches for some visitors only
+
+The server decides a condition that reads no state. The browser gets the answer, and the page carries nothing that only
+the other branch reads:
+
+```python
+def Salaries(is_admin: bool):
+    shown = state(False)
+    if not is_admin:
+        return <p onClick={lambda: (shown := not shown)}>{"Ask your manager for access." if shown else "Not for you"}</p>
+    rows = state(load_salaries())
+    if shown:
+        return <ul>{[<li key={r["name"]}>{r["name"]}: {r["salary"]}</li> for r in rows]}</ul>
+    return <button onClick={lambda: (shown := True)}>Show salaries</button>
+```
+
+A visitor who isn't an admin gets no `rows`. The same goes for values assigned in branches (`if is_admin: label =
+secret`), for `Page.title()` after such a return, and for the part of a condition that reads no state (`if shown and
+is_admin`, in any order, also behind `not` or in a local: `show = shown and is_admin`, then `if show:`). Written in the
+`if` itself, such a condition can use anything Python can, as it never runs in the browser.
+
+What it doesn't cover:
+
+- The code of every branch, with the text written in it, is in the page's JavaScript. A secret doesn't belong in it as a
+  literal: pass it as data.
+- It is about what the page holds. A server function that a handler calls can be called by anyone who can load the page:
+  check permissions in it (see [Auth & Middleware](auth-and-middleware.md)).
+- In a conditional expression inside markup (`{secret if is_admin else "-"}`) the browser decides. The server still
+  leaves out what the visitor's page can't come to read. In an event handler it doesn't: there, put the `if` around the handler.
+- A prop is sent whole: a guest's markup that the browser renders and that reads `user["name"]` puts all of `user` in the
+  page. Pass `name={user["name"]}` instead.
+- The value of a `context()` is shared between components, so it is always sent.
+
+The server decides once, when it renders the page. A condition behind an `if` on state is decided then too, even when the
+page doesn't show that branch yet.
+
+### What can't be followed
+
+A few things keep a value from being recomputed. Each is a compile error at its line when browser code reads the value:
+
+```text
+ui/pages/cart.lynpy:5:9: total depends on state, but it is changed with +=, which the browser can't follow. Assign it
+with =: total = total + ...
+```
+
+- Changing it in a loop, with `+=`, in place (`rows.append(x)`, `d["k"] = x`), with `:=`, or in a `try`, a `with` or a
+  `match` that takes its value apart (`case [a, *rest]:`). Use one expression (`sum(...)`, `[... for ... in ...]`) or
+  assign it with `=` in the branches of an `if`.
+- A `return` inside a loop, a `with`, a `try` or such a `match`, when what is returned depends on state. Where only props
+  or the server's own data decide it, it works. (An exception that the returned markup itself raises doesn't make the
+  browser switch to the `except` branch.)
+- `state()`, `context()`, `live()` and `call()` inside an `if`, or below a return that depends on state. Put them at the
+  top of the component.
+- Assigning state in the body (`n = 5`). The body runs once, on the server; change state in an event handler.
+- A component with state or handlers, one from another file, or `{children}`, in markup that an `if` on state chooses
+  (a return, or markup in a local). The browser can't render those: keep them in markup that stays, and put the
+  condition around what changes.
 
 ## Event Handlers (Two Pythonic Styles)
 
