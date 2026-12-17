@@ -528,7 +528,7 @@ class CompileErrorsInsteadOfBrokenJsTest(unittest.TestCase):
             """
             def P(start: int = 0):
                 total = start
-                total = total + 1
+                total += 1
                 n = state(0)
                 return <p>{total + n}</p>
             """,
