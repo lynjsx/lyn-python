@@ -13,6 +13,7 @@ from typing import Any
 
 from ..errors import CompileError
 from .analyzer import CALL_STATE_SLOTS, ComponentDef, FileAnalysis, FunctionDef
+from .flow import Formula, f_lits, f_ways, has_return, in_scope
 from .jsx_ast import (
     VOID_TAGS,
     ComponentNode,
@@ -63,20 +64,109 @@ def compile_module(python_code: str, filename: str) -> Any:
 
 
 def prop_line(component: str, prop: str) -> str:
-    """The line that sends a prop to the browser; `keep_used_props` drops it again when no browser code reads it."""
+    """The line that sends a prop to the browser."""
     return f"if __LynCtx.json_safe({prop}): __lyn_props[{prop!r}] = {prop}  # {component}"
 
 
-def keep_used_props(python_code: str, plans: dict[str, IslandPlan]) -> str:
-    """Leaves out of the page every prop an island's browser code never reads: `<UserCard user={user}/>` shows the
-    name, and the rest of the row (a password hash, an API token) must not be in the page's source."""
-    unused = {
-        "    " + prop_line(name, p.name)
-        for name, plan in plans.items()
-        for p in plan.component.params
-        if p.name not in plan.used_props
-    }
-    return "\n".join(line for line in python_code.split("\n") if line not in unused)
+# Lines finish_component() fills in or drops, once the browser code is compiled and says what it reads
+_SETUP_MARK = "# lyn:setup"
+_SEND_MARK = "# lyn:send"
+_REACHED_MARK = "# lyn:reached="
+_TEST_RE = re.compile(r"__LYN_TEST_(\d+)__")
+
+
+def _py_formula(f: Formula) -> str:
+    if isinstance(f, bool):
+        return repr(f)
+    ways = [" and ".join(f"__lyn_decided({k}) is {v}" for k, v in way) for way in f_ways(f)]
+    return f"({' or '.join(ways)})"
+
+
+def finish_component(code: str, plan: IslandPlan) -> str:
+    """Puts into a component's server code what its browser code needs of the page, and no more: `<UserCard
+    user={user}/>` shows the name, and the rest of the row (a password hash, an API token) must not be in the page's
+    source. What only a branch the server ruled out reads (after `if not is_admin: return ...`) is left out when it
+    did, and so is state. The server's decisions (compiler/flow.py) are made once, where the `if` is or, when state
+    kept the component from coming there, before the island is written."""
+    flow = plan.component.flow
+    assert flow is not None
+    prunable = {sv.name for sv in plan.component.state_vars} | {lv.name for lv in plan.component.live_vars}
+    prunable |= {cs.vars["data"] for cs in plan.component.call_specs if "data" in cs.vars}
+
+    setup: list[str] = []
+    send: list[str] = []
+    raw: list[str] = []
+    asked: set[int] = set()
+    for p in plan.component.params:
+        guard = plan.uses.get(("prop", p.name), False)
+        if guard is True:
+            setup.append(prop_line(plan.component.name, p.name))
+        elif guard is not False:
+            raw.append(f"{p.name!r}: {p.name}")
+            value = f"__lyn_given[{p.name!r}]"
+            send.append(f"if {_py_formula(guard)} and __LynCtx.json_safe({value}): __lyn_props[{p.name!r}] = {value}")
+            asked |= f_lits(guard)
+    for (kind, name), guard in plan.uses.items():
+        if kind == "state" and name in prunable and not isinstance(guard, bool):
+            send.append(f"if not {_py_formula(guard)}: __lyn_state.pop({name!r}, None); __lyn_live.pop({name!r}, None)")
+            asked |= f_lits(guard)
+    for (kind, k), guard in sorted(((u, g) for u, g in plan.uses.items() if u[0] == "if"), key=lambda x: x[0][1]):
+        if guard is False:
+            continue
+        test = "" if guard is True else f"{_py_formula(guard)} and "
+        send.append(f"if {test}__lyn_decided({k}) is not None: __lyn_props['$if{k}'] = __lyn_decided({k})")
+        asked |= {k} | f_lits(guard)
+
+    if asked:
+        if raw:
+            # (as given: the body may assign them)
+            setup.append(f"__lyn_given = {{{', '.join(raw)}}}")
+        setup.append("__lyn_ifs = {}")
+        outer = sorted(
+            {n.target.id for k in asked for n in in_scope(flow.decisions[k].expr or ast.Pass()) if isinstance(n, ast.NamedExpr)}
+        )
+        if outer:  # (an if's := assigns the component's local: make it one)
+            setup.append("if False: " + " = ".join(outer) + " = None")
+        setup.append("def __lyn_if(__lyn_k):")
+        if outer:
+            setup.append(f"    nonlocal {', '.join(outer)}")
+        setup.append("    if __lyn_k in __lyn_ifs: return __lyn_ifs[__lyn_k]")
+        for k in sorted(asked):
+            if flow.decisions[k].expr is not None:
+                # (one inside an expression has no if that knows its source)
+                source = plan.decisions.get(k) or ast.unparse(flow.decisions[k].expr)  # type: ignore[arg-type]
+                setup.append(f"    if __lyn_k == {k}:")
+                setup.append("        " + line_mark(flow.decisions[k].expr))
+                setup.append(f"        __lyn_ifs[{k}] = True if ({source}) else False")
+        setup.append("    return __lyn_ifs.get(__lyn_k, False)")
+        # An if the server didn't come to may read what isn't there (user["role"] of nobody): no answer is sent
+        setup.append("def __lyn_decided(__lyn_k):")
+        setup.append("    try: return __lyn_if(__lyn_k)")
+        setup.append("    except Exception: return __lyn_ifs.setdefault(__lyn_k, None)")
+        setup.append("def __lyn_send():")
+        setup.extend("    " + line for line in send)
+
+    out: list[str] = []
+    for line in code.split("\n"):
+        bare = line.lstrip()
+        indent = line[: len(line) - len(bare)]
+        if bare == _SETUP_MARK:
+            out.extend(indent + x for x in "\n".join(setup).split("\n") if setup)
+        elif bare == _SEND_MARK:
+            if asked:
+                out.append(indent + "__lyn_send()")
+        elif bare.startswith(_REACHED_MARK):
+            k = int(bare[len(_REACHED_MARK) :])
+            if k in asked:
+                out.append(f"{indent}__lyn_ifs[{k}] = True")
+        else:
+            out.append(line)
+
+    def test(m: re.Match[str]) -> str:
+        plain, decided, ids = plan.tests[int(m.group(1))]
+        return decided if ids & asked else plain
+
+    return _TEST_RE.sub(test, "\n".join(out))
 
 
 @dataclass
@@ -88,12 +178,24 @@ class IslandPlan:
     blocks: list[dict[str, Any]] = field(default_factory=list)
     used_props: dict[str, bool] = field(default_factory=dict)
     has_root_tag: bool = False
+    # What the compiled browser code needs of the page: ("prop" | "state" | "if", name) -> under which decisions
+    uses: dict[tuple[str, Any], Formula] = field(default_factory=dict)
+    # The conditions of the component's ifs, for finish_component(): (source, with the server's decisions, their ids)
+    tests: list[tuple[str, str, set[int]]] = field(default_factory=list)
+    decisions: dict[int, str] = field(default_factory=dict)
+    root_slot: int | None = None
 
 
 @dataclass
 class PyEmitResult:
     python_code: str
     island_plans: dict[str, IslandPlan]
+    # The module's parts, in order: code, or the name of an interactive component and its code
+    parts: list[tuple[str | None, str]] = field(default_factory=list)
+
+    def finish(self) -> str:
+        """The module, once the browser code is compiled (see finish_component)."""
+        return "\n".join(code if name is None else finish_component(code, self.island_plans[name]) for name, code in self.parts)
 
 
 class PyEmitter:
@@ -107,6 +209,10 @@ class PyEmitter:
         self._text_counter = 0
         self._block_counter = 0
         self._reactive_names: set[str] = set()
+        # Where in the component the markup being written is (see compiler/flow.py)
+        self._flow: Any = None
+        self._env: dict[str, Any] | None = None
+        self._binding: dict[str, Any] = {}
 
     def emit(self) -> PyEmitResult:
         lines: list[str] = [
@@ -132,17 +238,18 @@ class PyEmitter:
             chunks.append((comp.ast_node.lineno, 0, comp))
         if not self._analysis.top_level_stmts and self._analysis.top_level_code.strip():
             lines.append(self._replace_jsx_in_python(self._analysis.top_level_code.strip(), None))
+        parts: list[tuple[str | None, str]] = [(None, line) for line in lines]
         for _, _, item in sorted(chunks, key=lambda c: (c[0], c[1])):
             if isinstance(item, ast.stmt):
-                lines.append(line_mark(item))
-                lines.append(self._replace_jsx_in_python(self._slice(item), None))
+                parts.append((None, line_mark(item)))
+                parts.append((None, self._replace_jsx_in_python(self._slice(item), None)))
             elif isinstance(item, FunctionDef):
-                lines.append(self._emit_function(item))
+                parts.append((None, self._emit_function(item)))
             else:
-                lines.append(self._emit_component(item))
-            lines.append("")
+                parts.append((item.name if item.is_interactive else None, self._emit_component(item)))
+            parts.append((None, ""))
 
-        return PyEmitResult(python_code="\n".join(lines), island_plans=self._island_plans)
+        return PyEmitResult("\n".join(code for _, code in parts), self._island_plans, parts)
 
     def _slice(self, node: ast.AST | None) -> str:
         if node is None:
@@ -153,7 +260,8 @@ class PyEmitter:
             if col > 0 and "\n" in seg:
                 return textwrap.dedent((" " * col) + seg)
             return seg
-        return ast.unparse(node)
+        # (made by the compiler, so without a source of its own)
+        return re.sub(r"__lyn_jsx__\(\d+\)", lambda m: f"({m.group(0)})", ast.unparse(node))
 
     def _emit_function(self, fn: FunctionDef) -> str:
         parts: list[str] = []
@@ -189,8 +297,12 @@ class PyEmitter:
             self._text_counter = 0
             self._block_counter = 0
             self._reactive_names = self._build_reactive_set(comp)
+            self._flow = comp.flow
         else:
             self._reactive_names = set()
+            self._flow = None
+        self._env = None
+        self._binding = {}
 
         sig = self._format_params(comp.params)
         has_children = any(p.name == "children" or p.kind == "keyrest" for p in comp.params)
@@ -211,14 +323,13 @@ class PyEmitter:
             compiled.append("__lyn_state = {}")
             compiled.append("__lyn_live = {}")
             compiled.append("__lyn_props = {}")
-            for p in comp.params:
-                if p.kind in ("rest", "keyrest"):
-                    continue
-                compiled.append(prop_line(comp.name, p.name))
+            compiled.append(_SETUP_MARK)
 
         state_var_names = self._state_var_names(comp)
         for stmt in comp.ast_node.body:
             compiled.append(line_mark(stmt) + "\n" + self._emit_component_stmt(stmt, comp, plan, state_var_names))
+        if plan is not None and self._flow is not None and self._flow.root is not None and self._flow.falls_through:
+            compiled.append(self._emit_return(None, comp, plan))
 
         if not compiled:
             compiled.append("return __LynRawHtml('')")
@@ -359,43 +470,155 @@ class PyEmitter:
 
         # 4. `return <jsx>`
         if isinstance(stmt, ast.Return):
-            if stmt.value is not None:
-                rendered = self._compile_python_expr_with_jsx(stmt.value, comp, plan, is_root=True)
-                return self._wrap_island_return(rendered, comp, plan)
-            return "return __LynRawHtml('')"
+            return self._emit_return(stmt, comp, plan)
 
-        # 5. `if/elif/else` containing `return <jsx>`
-        if isinstance(stmt, ast.If) and self._contains_return(stmt):
-            return self._emit_if_with_returns(stmt, comp, plan, state_var_names)
+        # 5. if/elif/else
+        if isinstance(stmt, ast.If) and (self._flow is not None or self._contains_return(stmt)):
+            return self._emit_if(stmt, comp, plan, state_var_names)
+
+        # 5b. a loop, with, try or match that returns
+        if self._flow is not None and not isinstance(stmt, ast.FunctionDef) and has_return(stmt):
+            return self._emit_compound(stmt, comp, plan, state_var_names)
 
         # 6. Regular statement (may contain inline JSX in a variable)
+        if self._flow is not None:
+            self._enter(stmt)
+            self._binding["handler_env"] = self._flow.final
+            self._binding["guard"] = self._flow.shown_when(stmt)
+            if id(stmt) in self._flow.promoted:
+                plan = None  # the browser renders this markup itself
         return self._replace_jsx_in_python(self._slice(stmt), plan, is_root=False)
 
-    def _emit_if_with_returns(
+    def _enter(self, stmt: ast.AST) -> None:
+        """Bindings made from here on are those of markup in stmt."""
+        self._env = self._flow.env_at(stmt)
+        self._binding = {"env": self._env, "handler_env": self._env, "guard": self._flow.guard_at(stmt)}
+
+    def _emit_return(self, stmt: ast.Return | None, comp: ComponentDef, plan: IslandPlan | None) -> str:
+        """A return, or (None) the end of a component whose returns depend on state."""
+        value = stmt.value if stmt is not None else None
+        flow = self._flow
+        if plan is None or flow is None:
+            if value is None:
+                return "return __LynRawHtml('')"
+            return self._wrap_island_return(self._compile_python_expr_with_jsx(value, comp, plan, is_root=True), comp, plan)
+        plan.has_root_tag = False
+        if flow.root is not None and id(stmt) not in flow.in_place_returns:
+            # What the component returns depends on state: the browser renders it, as one block
+            if plan.root_slot is None:
+                plan.root_slot = self._next_block_id()
+                plan.component.uses_blocks = True
+                plan.blocks.append({"slot": plan.root_slot, "tree": flow.root, "guard": True})
+            slot = plan.root_slot
+            html = "''" if value is None else f"__LynRawHtml.render_value({self._compile_python_expr_with_jsx(value, comp, None)})"
+            return self._wrap_island_return(
+                f"__LynRawHtml('<!--pe:b:{slot}-->' + {html} + '<!--/pe:b:{slot}-->')", comp, plan, contents=True
+            )
+        mark = flow.marks.get(id(stmt))
+        reached = f"{_REACHED_MARK}{mark.id}\n" if mark is not None else ""
+        if value is None:
+            return f"{reached}return __LynRawHtml('')"
+        self._enter(stmt)  # type: ignore[arg-type]
+        rendered = self._compile_python_expr_with_jsx(value, comp, plan, is_root=True)
+        empty = isinstance(value, ast.Constant) and value.value is None
+        return reached + self._wrap_island_return(rendered, comp, plan, contents=empty)
+
+    def _emit_if(
         self,
         if_node: ast.If,
         comp: ComponentDef,
         plan: IslandPlan | None,
         state_var_names: set[str],
     ) -> str:
-        lines: list[str] = [f"if {self._replace_jsx_in_python(self._slice(if_node.test), None)}:"]
-        for s in if_node.body:
-            lines.append(textwrap.indent(line_mark(s) + "\n" + self._emit_component_stmt(s, comp, plan, state_var_names), "    "))
-        if if_node.orelse:
-            if len(if_node.orelse) == 1 and isinstance(if_node.orelse[0], ast.If):
-                nested = self._emit_if_with_returns(if_node.orelse[0], comp, plan, state_var_names)
-                lines.append("el" + nested)
-            else:
-                lines.append("else:")
-                for s in if_node.orelse:
-                    lines.append(textwrap.indent(line_mark(s) + "\n" + self._emit_component_stmt(s, comp, plan, state_var_names), "    "))
+        def body(stmts: list[ast.stmt]) -> str:
+            chunks = [line_mark(s) + "\n" + self._emit_component_stmt(s, comp, plan, state_var_names) for s in stmts]
+            return textwrap.indent("\n".join(chunks), "    ")
+
+        lines: list[str] = [f"if {self._emit_test(if_node, plan)}:", body(if_node.body)]
+        if len(if_node.orelse) == 1 and isinstance(if_node.orelse[0], ast.If):
+            lines.append("el" + self._emit_if(if_node.orelse[0], comp, plan, state_var_names))
+        elif if_node.orelse:
+            lines.extend(["else:", body(if_node.orelse)])
         return "\n".join(lines)
 
+    def _emit_test(self, if_node: ast.If, plan: IslandPlan | None) -> str:
+        """The condition of an if; where the server decides part of it for the browser, that part asks __lyn_if()."""
+        source = self._source(if_node.test)
+        test = self._flow.tests.get(id(if_node)) if self._flow is not None else None
+        if test is None or plan is None or not test.decisions():
+            return source
+
+        def part(t: Any) -> str:
+            if t[0] == "decided":
+                plan.decisions[t[1].id] = self._source(t[1].expr)  # type: ignore[union-attr]
+                return f"__lyn_if({t[1].id})"
+            if t[0] == "state":
+                return f"({self._source(t[1])})"
+            if t[0] == "not":
+                return f"(not {part(t[1])})"
+            return f"({f' {t[0]} '.join(part(x) for x in t[1])})"
+
+        plan.tests.append((source, part(test.parts), {d.id for d in test.decisions()}))
+        return f"__LYN_TEST_{len(plan.tests) - 1}__"
+
+    def _source(self, node: ast.AST) -> str:
+        return self._replace_jsx_in_python(self._slice(node), None)
+
+    def _emit_compound(
+        self, stmt: ast.stmt, comp: ComponentDef, plan: IslandPlan | None, state_var_names: set[str]
+    ) -> str:
+        """A loop, with, try or match with a return inside: that return renders the island too."""
+
+        def body(stmts: list[ast.stmt], indent: str = "    ") -> str:
+            chunks: list[str] = []
+            for s in stmts:
+                if has_return(s) and not isinstance(s, (ast.Return, ast.If, ast.FunctionDef)):
+                    code = self._emit_compound(s, comp, plan, state_var_names)
+                else:
+                    code = self._emit_component_stmt(s, comp, plan, state_var_names)
+                chunks.append(line_mark(s) + "\n" + code)
+            return textwrap.indent("\n".join(chunks), indent)
+
+        def header(node: ast.AST) -> str:
+            """The statement's first line: the statement without its blocks."""
+            return self._bare(ast.unparse(ast.copy_location(node, stmt))).split("\n", 1)[0]
+
+        stub: list[ast.stmt] = [ast.Pass()]
+        lines: list[str] = []
+        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+            lines = [header(type(stmt)(target=stmt.target, iter=stmt.iter, body=stub, orelse=[])), body(stmt.body)]
+        elif isinstance(stmt, ast.While):
+            lines = [header(ast.While(test=stmt.test, body=stub, orelse=[])), body(stmt.body)]
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            lines = [header(type(stmt)(items=stmt.items, body=stub)), body(stmt.body)]
+        elif isinstance(stmt, ast.Match):
+            lines = [f"match {self._source(stmt.subject)}:"]
+            for case in stmt.cases:
+                guard = f" if {self._source(case.guard)}" if case.guard is not None else ""
+                lines.append(f"    case {ast.unparse(case.pattern)}{guard}:")
+                lines.append(body(case.body, "        "))
+        else:  # try
+            lines = ["try:", body(stmt.body)]  # type: ignore[attr-defined]
+            star = "*" if type(stmt).__name__ == "TryStar" else ""
+            for h in stmt.handlers:  # type: ignore[attr-defined]
+                what = f" {self._source(h.type)}" if h.type is not None else ""
+                lines.append(f"except{star}{what}{f' as {h.name}' if h.name else ''}:")
+                lines.append(body(h.body))
+        if getattr(stmt, "orelse", None):
+            lines.extend(["else:", body(stmt.orelse)])  # type: ignore[attr-defined]
+        if getattr(stmt, "finalbody", None):
+            lines.extend(["finally:", body(stmt.finalbody)])  # type: ignore[attr-defined]
+        mark = self._flow.marks.get(id(stmt))
+        if mark is not None:
+            lines.append(f"{_REACHED_MARK}{mark.id}")
+        return "\n".join(lines)
+
+    def _bare(self, code: str) -> str:
+        """Unparsed code with its markup compiled."""
+        return self._replace_jsx_in_python(re.sub(r"__lyn_jsx__\(\d+\)", lambda m: f"({m.group(0)})", code), None)
+
     def _contains_return(self, node: ast.AST) -> bool:
-        for child in ast.walk(node):
-            if isinstance(child, ast.Return):
-                return True
-        return False
+        return has_return(node)
 
     def _find_mutated_vars(self, fn_node: ast.FunctionDef, state_vars: set[str]) -> set[str]:
         if not state_vars:
@@ -412,11 +635,14 @@ class PyEmitter:
                     mutated.add(n.id)
         return mutated
 
-    def _wrap_island_return(self, rendered_expr: str, comp: ComponentDef, plan: IslandPlan | None) -> str:
+    def _wrap_island_return(
+        self, rendered_expr: str, comp: ComponentDef, plan: IslandPlan | None, contents: bool = False
+    ) -> str:
         if comp.is_interactive and plan is not None:
             return "\n".join(
                 [
                     f"__lyn_html = ({rendered_expr})",
+                    _SEND_MARK,
                     "__LynCtx.record_island(",
                     "    id=__lyn_island_id,",
                     f"    component={comp.name!r},",
@@ -433,6 +659,7 @@ class PyEmitter:
                     "    props=__lyn_props,",
                     "    live=__lyn_live,",
                     f"    has_root_tag={plan.has_root_tag!r},",
+                    *(["    contents=True,"] if contents else []),
                     ")",
                 ]
             )
@@ -508,14 +735,14 @@ class PyEmitter:
                 if el_id is None:
                     el_id = self._next_el_id()
                 ev_name = self._normalize_event_name(em.group(1))
-                plan.events.append({"el": el_id, "event": ev_name, "code": attr.value, "line": attr.line})
+                plan.events.append({"el": el_id, "event": ev_name, "code": attr.value, "line": attr.line, **self._handler_binding()})
                 continue
 
             if attr.name == "html":
                 if plan is not None and self._expr_reactive(attr.value):
                     if el_id is None:
                         el_id = self._next_el_id()
-                    plan.attrs.append({"el": el_id, "attr": "html", "code": attr.value, "line": attr.line})
+                    plan.attrs.append({"el": el_id, "attr": "html", "code": attr.value, "line": attr.line, **self._binding})
                 attr_parts.append(json.dumps(' data-pe-html=""'))
                 raw_html_expr = (
                     json.dumps(attr.value)
@@ -546,7 +773,7 @@ class PyEmitter:
                     if plan is not None and self._expr_reactive(attr.value):
                         if el_id is None:
                             el_id = self._next_el_id()
-                        plan.attrs.append({"el": el_id, "attr": "value", "code": attr.value, "line": attr.line})
+                        plan.attrs.append({"el": el_id, "attr": "value", "code": attr.value, "line": attr.line, **self._binding})
                     textarea_value = f"({self._replace_jsx_in_python(attr.value, None)})"
                 else:
                     textarea_value = json.dumps(attr.value if attr.kind == "string" else "")
@@ -560,7 +787,7 @@ class PyEmitter:
                 if plan is not None and self._expr_reactive(attr.value):
                     if el_id is None:
                         el_id = self._next_el_id()
-                    plan.attrs.append({"el": el_id, "attr": attr.name, "code": attr.value, "line": attr.line})
+                    plan.attrs.append({"el": el_id, "attr": attr.name, "code": attr.value, "line": attr.line, **self._binding})
                 py_val = self._replace_jsx_in_python(attr.value, None)
                 attr_parts.append(f"__LynRawHtml.attr({html_name!r}, ({py_val}))")
 
@@ -595,9 +822,11 @@ class PyEmitter:
         has_jsx = "__lyn_jsx__(" in code
         reactive = plan is not None and self._expr_reactive(code)
 
+        if reactive and self._flow is not None and self._env is not None:
+            has_jsx = self._flow.has_markup(self._flow.reader.parse(code, expr_node.line), self._env)
         if reactive and has_jsx:
             slot = self._next_block_id()
-            plan.blocks.append({"slot": slot, "code": code, "line": expr_node.line})  # type: ignore[union-attr]
+            plan.blocks.append({"slot": slot, "code": code, "line": expr_node.line, **self._binding})  # type: ignore[union-attr]
             plan.component.uses_blocks = True  # type: ignore[union-attr]
             ssr_expr = self._replace_jsx_in_python(code, None)
             return (
@@ -605,7 +834,7 @@ class PyEmitter:
             )
         if reactive:
             slot = self._next_text_id()
-            plan.texts.append({"slot": slot, "code": code, "line": expr_node.line})  # type: ignore[union-attr]
+            plan.texts.append({"slot": slot, "code": code, "line": expr_node.line, **self._binding})  # type: ignore[union-attr]
             ssr_expr = self._replace_jsx_in_python(code, None)
             # The closing marker keeps static text after the value out of the value's text node.
             return f"__LynRawHtml('<!--pe:t:{slot}-->' + __LynRawHtml.render_value({ssr_expr}) + '<!--/pe:t:{slot}-->')"
@@ -621,7 +850,7 @@ class PyEmitter:
             slot = self._next_block_id()
             j_id = len(self._jsx_nodes)
             self._jsx_nodes.append(comp_node)
-            plan.blocks.append({"slot": slot, "code": f"__lyn_jsx__({j_id})", "line": comp_node.line})
+            plan.blocks.append({"slot": slot, "code": f"__lyn_jsx__({j_id})", "line": comp_node.line, **self._binding})
             plan.component.uses_blocks = True
             return f"__LynRawHtml('<!--pe:b:{slot}-->' + str({call_py}) + '<!--/pe:b:{slot}-->')"
         return call_py
@@ -653,6 +882,10 @@ class PyEmitter:
         perm_kw = f", permission={perm_arg}" if perm_arg is not None else ""
         return f"__LynCtx.call_component({comp_node.name!r}, globals(), {{{', '.join(items)}}}{perm_kw})"
 
+    def _handler_binding(self) -> dict[str, Any]:
+        """(a handler runs later, so it reads the locals as the component left them)"""
+        return {**self._binding, "env": self._binding["handler_env"]} if self._binding else {}
+
     def _build_reactive_set(self, comp: ComponentDef) -> set[str]:
         rset: set[str] = set()
         for sv in comp.state_vars:
@@ -669,6 +902,9 @@ class PyEmitter:
         return rset
 
     def _expr_reactive(self, code: str) -> bool:
+        if self._flow is not None and self._env is not None:
+            tree = self._flow.reader.parse(code, 1)
+            return tree is not None and self._flow.expr_reactive(tree, self._env)
         if not self._reactive_names and "Page.path" not in code and "__lyn_jsx__(" not in code:
             return False
         if "Page.path" in code:

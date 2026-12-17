@@ -95,12 +95,16 @@ class ComponentContext:
         props: dict[str, Any],
         live: dict[str, Any],
         has_root_tag: bool,
+        contents: bool = False,
     ) -> RawHtml:
+        """`contents`: the wrapper of an island without one root element takes no part in the page's layout (its
+        markup is one element or another, as state says)."""
         body = str(html)
         if not has_root_tag:
+            style = ' style="display:contents"' if contents else ""
             body = (
                 f'<div data-pe-id="{RawHtml.escape(id)}" '
-                f'data-pe-comp="{RawHtml.escape(component)}">{body}</div>'
+                f'data-pe-comp="{RawHtml.escape(component)}"{style}>{body}</div>'
             )
         payload: dict[str, Any] = {"state": state, "props": props}
         if live:

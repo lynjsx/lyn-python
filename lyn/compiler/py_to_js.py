@@ -18,13 +18,17 @@ Key guarantees:
 from __future__ import annotations
 
 import ast
+import contextlib
+import html as _html
 import json
 import math
 import re
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..errors import CompileError
-from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode, TextNode
+from .flow import Base, Cond, Flow, Formula, Halt, Leaf, Opaque, Unset, f_and, f_lit, f_or, f_ways, may_be, jsx_id
+from .jsx_ast import VOID_TAGS, ComponentNode, ElementNode, ExprNode, FragmentNode, TextNode
 
 EVENT_ATTR_RE = re.compile(r"^on[A-Z]")
 # A key a JS object files among its integer keys, ahead of the others, in ascending order
@@ -322,7 +326,28 @@ def scope_locals(stmts: list[ast.stmt]) -> list[str]:
     return [n for n in names if n not in outer]
 
 
+# A value in the text of a tag, escaped
+_HEAD_TEXT_JS = (
+    "v == null || v === true || v === false ? '' : "
+    "__pe.py.str(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\"/g, '&quot;')"
+)
+
+
+@dataclass
+class Place:
+    """Where in a component the code being compiled is (see compiler/flow.py): the locals it reads, those its event
+    handlers read (they run later), and the server's decisions under which it is on the page."""
+
+    flow: Flow
+    env: dict[str, Any]
+    handler_env: dict[str, Any]
+    guard: Formula = True
+
+
 class PyToJs:
+    # Locals are computed where they are read: a chain of them, each read twice, doubles with every step
+    MAX_VALUES = 5000
+
     def __init__(
         self,
         jsx_nodes: list[Any] | None = None,
@@ -343,7 +368,21 @@ class PyToJs:
         unavailable: dict[str, str] | None = None,
         require: Callable[[str, ast.AST], None] | None = None,
         async_ok: bool = True,
+        place: Place | None = None,
+        server_only: Callable[[str, Any], str | None] | None = None,
+        renders: Callable[[str], str | None] | None = None,
     ) -> None:
+        self._place = place
+        # Why the browser can't compute a local that doesn't depend on state, and why it can't render a component
+        self._server_only = server_only
+        self._renders = renders
+        # Set in code the browser renders because of an `if`: what it can't render there would vanish
+        self._strict = False
+        # What the code needs from the page: (kind, name) -> the decisions under which it does. Kinds: prop, state, if
+        self.uses: dict[tuple[str, Any], Formula] = {}
+        self._values = 0
+        self._in_handler = False
+        self._head = False
         self._jsx_nodes = jsx_nodes or []
         self._state_vars = set(state_vars or ())
         self._derived_vars = dict(derived_vars or {})
@@ -460,6 +499,215 @@ class PyToJs:
 
         return _Scope()
 
+    # --- the component's locals, followed through its ifs (compiler/flow.py) ---
+
+    def _use(self, kind: str, name: Any) -> None:
+        if self._place is not None:
+            self.uses[(kind, name)] = f_or(self.uses.get((kind, name), False), self._place.guard)
+
+    def _when(self, guard: Formula):
+        """Narrows the decisions under which the code compiled inside is on the page."""
+        place = self._place
+        assert place is not None
+
+        class _When:
+            def __enter__(self) -> None:
+                self.saved = place.guard
+                place.guard = f_and(place.guard, guard)
+
+            def __exit__(self, *exc: Any) -> None:
+                place.guard = self.saved
+
+        return _When()
+
+    def _outcome(self, test: ast.expr, outcome: bool) -> Formula:
+        """The server's decisions under which a condition inside an expression can come out as `outcome`."""
+        if self._place is None or self._in_handler:
+            return True  # (a handler asks when it runs)
+        hidden = self.locals | set(self._local_aliases)
+        return may_be(self._place.flow.inline_parts(test, self._place.env, hidden), outcome)
+
+    def _after(self, test: ast.expr, outcome: bool):
+        return self._when(self._outcome(test, outcome)) if self._place is not None else contextlib.nullcontext()
+
+    def _with_env(self, env: dict[str, Any]):
+        """Reads the component's locals as they are in env, whatever the function being compiled has of its own."""
+        outer = self
+        place = self._place
+        assert place is not None
+
+        class _Env:
+            def __enter__(self) -> None:
+                self.saved = (place.env, outer.locals, outer._local_aliases, outer._dom_vars)
+                place.env, outer.locals, outer._local_aliases, outer._dom_vars = env, set(), {}, set()
+
+            def __exit__(self, *exc: Any) -> None:
+                place.env, outer.locals, outer._local_aliases, outer._dom_vars = self.saved
+
+        return _Env()
+
+    def _flow_value(self, name: str) -> Any:
+        """The component's local `name` here, when it is one the browser computes or the page holds."""
+        if self._place is None or name in self.locals or name in self._local_aliases:
+            return None
+        v = self._place.env.get(name)
+        return None if isinstance(v, Base) and v.kind in ("handler", "runner") else v
+
+    def emit_tree(self, v: Any, leaf: Callable[[Any], str]) -> str:
+        """A value of compiler/flow.py as `cond ? a : b`, with `leaf` compiling its ends."""
+        if not isinstance(v, Cond):
+            return leaf(v)
+        test = self.emit_test(v.test)
+        with self._when(v.guard(True)):
+            then = self.emit_tree(v.then, leaf)
+        with self._when(v.guard(False)):
+            orelse = self.emit_tree(v.orelse, leaf)
+        return f"({test} ? ({then}) : ({orelse}))"
+
+    def emit_test(self, test: Any) -> str:
+        """A condition as a JS boolean: what reads no state is the server's answer."""
+
+        def part(t: Any) -> str:
+            if t[0] == "decided":
+                return self.emit_decision(t[1])
+            if t[0] == "state":
+                self._use_py("bool")
+                return f"__pe.py.bool({self.emit_expr(t[1])})"
+            if t[0] == "not":
+                return f"(!{part(t[1])})"
+            # `a and b`: b is only asked when a is true, so it is only needed on the page then
+            out: list[str] = []
+            saved = self._place.guard if self._place is not None else True
+            for x in t[1]:
+                out.append(part(x))
+                if self._place is not None:
+                    self._place.guard = f_and(self._place.guard, may_be(x, t[0] == "and"))
+            if self._place is not None:
+                self._place.guard = saved
+            return f"({(' && ' if t[0] == 'and' else ' || ').join(out)})"
+
+        with self._with_env(test.env):
+            return part(test.parts)
+
+    def emit_decision(self, d: Any) -> str:
+        if d.problem is not None:
+            raise d.problem
+        self._use("if", d.id)
+        if not d.forced:
+            return f"p.$if{d.id}"
+        line = getattr(d.expr, "lineno", 1)
+        why = json.dumps(f"line {line}: the server failed to decide this condition")
+        return f"(p.$if{d.id} ?? __pe.php.raise(new Error({why})))"
+
+    def emit_formula(self, f: Formula) -> str:
+        if isinstance(f, bool):
+            return "true" if f else "false"
+        assert self._place is not None
+        ways: list[str] = []
+        for way in f_ways(f):
+            asked: Formula = True
+            parts: list[str] = []
+            for k, wanted in way:
+                with self._when(asked):
+                    js = self.emit_decision(self._place.flow.decisions[k])
+                parts.append(js if wanted else f"!{js}")
+                asked = f_and(asked, f_lit(k, wanted))
+            ways.append(" && ".join(parts))
+        return f"({' || '.join(ways)})"
+
+    def emit_root(self, v: Any) -> str:
+        """What a component returns, or a Page call shows, as the tree of its ifs."""
+        self._strict = True
+
+        def leaf(x: Any) -> str:
+            if x is None or isinstance(x, Unset):
+                return "null"
+            if isinstance(x, Halt):
+                return '__pe.php.raise(new Error("the component raises an exception here"))'
+            if isinstance(x, Opaque):
+                raise self._fail(x.message, x.node)
+            assert self._place is not None
+            saved, self._place.handler_env = self._place.handler_env, x.env
+            try:
+                with self._with_env(x.env):
+                    return self.emit_expr(x.expr)
+            finally:
+                self._place.handler_env = saved
+
+        return self.emit_tree(v, leaf)
+
+    def _emit_value(self, name: str, v: Any, node: ast.AST | None) -> str:
+        """The local `name` of the component, computed where it is read."""
+        assert self._place is not None
+        if isinstance(v, Base):
+            if v.kind == "state":
+                self._use("state", name)
+                return f"s.{name}"
+            if name == "children" and self._strict:
+                raise self._fail(
+                    "children is markup the server rendered: the browser can't render it again, and this markup is "
+                    "rendered by the browser when state changes. Return it from one place, and put the if in the "
+                    "markup around it",
+                    node,
+                )
+            self.used_props.add(name)
+            self._use("prop", name)
+            return f"p.{name}"
+        flow = self._place.flow
+        if not flow.value_reactive(v):
+            reason = self._server_only(name, v) if self._server_only is not None else None
+            if reason is not None:
+                raise self._fail(reason, node)
+        strict, self._strict = self._strict, self._strict or isinstance(v, Cond)
+
+        def leaf(x: Any) -> str:
+            self._values += 1
+            if self._values > self.MAX_VALUES:
+                raise self._fail(
+                    f"{name} is built from too many conditions: the browser would have to compute it in too many ways. "
+                    "Split it into locals that don't read each other",
+                    node,
+                )
+            if isinstance(x, Opaque):
+                raise self._fail(x.message, x.node)
+            if isinstance(x, Unset):
+                return f"__pe.php.raise(new Error({json.dumps(f'{name} has no value here: no branch of its if assigned it')}))"
+            if isinstance(x, Leaf):
+                with self._with_env(x.env):
+                    return self.emit_expr(x.expr)
+            with self._with_env({name: x}):
+                return self._emit_value(name, x, node)
+
+        try:
+            return f"({self.emit_tree(v, leaf)})"
+        except CompileError as e:
+            if flow.value_reactive(v) or "state()" in e.raw_message:
+                raise
+            raise CompileError(
+                f"{e.raw_message}. Keep the value in state() ({name} = state(...)): the page then holds it, and the "
+                "browser doesn't compute it",
+                file=e.file,
+                line=e.line,
+                col=e.col,
+            ) from e
+        finally:
+            self._strict = strict
+
+    def _emit_chosen_handler(self, v: Any, default_param: str, node: ast.AST | None) -> str:
+        """A handler an if chose (`save = lambda: ...` in its branches): the one that applies when it is called."""
+
+        def leaf(x: Any) -> str:
+            if isinstance(x, Opaque):
+                raise self._fail(x.message, x.node)
+            if x is None or isinstance(x, Unset) or (isinstance(x, Leaf) and isinstance(x.expr, ast.Constant)):
+                return "() => {}"
+            if isinstance(x, Base):
+                return f"() => {{ {self.emit_expr(node)}; }}"
+            with self._with_env(x.env):
+                return self.emit_handler_fn(x.expr, default_param)["code"]
+
+        return f"(s, p, {default_param}) => ({self.emit_tree(v, leaf)})(s, p, {default_param})"
+
     # --- expressions ---
 
     def emit_expr(self, node: ast.AST | None) -> str:
@@ -542,8 +790,10 @@ class PyToJs:
         if isinstance(node, ast.IfExp):
             self._use_py("bool")
             test = self.emit_expr(node.test)
-            body = self.emit_expr(node.body)
-            orelse = self.emit_expr(node.orelse)
+            with self._after(node.test, True):
+                body = self.emit_expr(node.body)
+            with self._after(node.test, False):
+                orelse = self.emit_expr(node.orelse)
             return f"(__pe.py.bool({test}) ? ({body}) : ({orelse}))"
 
         if isinstance(node, ast.Subscript):
@@ -726,8 +976,21 @@ class PyToJs:
         prev_async = self.needs_async
         self.needs_async = False
 
+        if self._place is not None and self._place.env is not self._place.handler_env:
+            # It runs later, with the locals as the component left them
+            saved_env, self._place.env = self._place.env, self._place.handler_env
+            try:
+                return self.emit_handler_fn(node, default_param)
+            finally:
+                self._place.env = saved_env
+                self.needs_async = prev_async
+
         if isinstance(node, ast.Name):
             bname = node.id
+            chosen = self._flow_value(bname)
+            if isinstance(chosen, (Leaf, Cond, Opaque)):
+                self.needs_async = prev_async
+                return {"code": self._emit_chosen_handler(chosen, default_param, node), "async": False}
             if bname in self._call_runners:
                 self.used_modules.add("call")
                 self.needs_async = prev_async
@@ -752,6 +1015,7 @@ class PyToJs:
                 finally:
                     self._inlining.pop()
 
+        in_handler, self._in_handler = self._in_handler, True
         with self._scoped():
             self._async_ok = True
             if isinstance(node, (ast.FunctionDef, ast.Lambda)):
@@ -773,6 +1037,7 @@ class PyToJs:
             else:
                 js_params = [default_param]
                 body_js = self._emit_lambda_handler_body(node, as_return=(default_param == "el"))
+        self._in_handler = in_handler
         prefix = "async " if self.needs_async else ""
         code = f"{prefix}(s, p, {', '.join(js_params)}) => {{ {body_js} }}"
 
@@ -794,7 +1059,51 @@ class PyToJs:
 
     # --- JSX ---
 
+    def emit_head(self, tree: Any) -> str:
+        """What a Page.head() call gives the browser: text, so markup in it is compiled to the text of its tags."""
+        self._head = True
+        self._use_py("str")
+        return f"((__h) => {self.emit_root(tree)})((v) => {_HEAD_TEXT_JS})"
+
+    def _emit_head_markup(self, jnode: Any) -> str:
+        """Markup as a JS string; `__h` escapes a value."""
+        if isinstance(jnode, TextNode):
+            return json.dumps(_html.escape(jnode.text))
+        if isinstance(jnode, FragmentNode):
+            texts = ['""', *(self._emit_head_markup(c) for c in jnode.children)]
+            return f"({' + '.join(texts)})"
+        if isinstance(jnode, ExprNode):
+            expr = self._parse(jnode.code, jnode.line)
+            js = self.emit_expr(expr)
+            if any(jsx_id(n) is not None for n in ast.walk(expr)):  # (text already)
+                return f"[{js}].flat(9).filter((v) => typeof v === 'string').join('')"
+            return f"__h({js})"
+        if not isinstance(jnode, ElementNode):
+            raise CompileError(
+                f"<{jnode.name}> can't be in a Page.head() that changes in the browser: write the tags themselves",
+                file=self._file,
+                line=jnode.line,
+                col=jnode.col,
+            )
+        parts = [json.dumps(f"<{jnode.tag}")]
+        for a in jnode.attrs:
+            if a.kind == "bool":
+                parts.append(json.dumps(f" {a.name}"))
+            elif a.kind == "string":
+                parts.append(json.dumps(f' {a.name}="{_html.escape(str(a.value))}"'))
+            elif not EVENT_ATTR_RE.match(a.name):
+                value = self.emit_expr(self._parse(a.value, a.line))
+                name = json.dumps(f" {a.name}")
+                parts.append(f"((v) => v == null || v === false ? '' : {name} + (v === true ? '' : '=\"' + __h(v) + '\"'))({value})")
+        parts.append('">"')
+        if jnode.tag.lower() not in VOID_TAGS:
+            parts.extend(self._emit_head_markup(c) for c in jnode.children)
+            parts.append(json.dumps(f"</{jnode.tag}>"))
+        return f"({' + '.join(parts)})"
+
     def emit_jsx_vnode(self, jnode: Any) -> str:
+        if self._head:
+            return self._emit_head_markup(jnode)
         self.used_modules.add("blocks")
 
         if isinstance(jnode, TextNode):
@@ -842,6 +1151,16 @@ class PyToJs:
             return h_js
 
         if isinstance(jnode, ComponentNode):
+            reason = self._renders(jnode.name) if self._strict and self._renders is not None else None
+            if reason is not None:
+                raise CompileError(
+                    f"<{jnode.name}> {reason}, so the browser can't render it, and this markup is rendered by the "
+                    "browser when state changes (an if that reads state chooses it). Keep it in markup that stays, and "
+                    "put the if around what changes: {<p>...</p> if ... else None}",
+                    file=self._file,
+                    line=jnode.line,
+                    col=jnode.col,
+                )
             self.used_modules.add("components")
             self.used_components.add(jnode.name)
             props_pairs: list[str] = []
@@ -886,7 +1205,9 @@ class PyToJs:
         return "null"
 
     def _emit_inline_vnode_handler(self, node: ast.AST, default_param: str) -> str:
+        prev_async = self.needs_async
         res = self.emit_handler_fn(node, default_param=default_param)
+        self.needs_async = prev_async  # (it waits for the server itself; the markup it is in doesn't)
         return res["code"]
 
     # --- names ---
@@ -896,8 +1217,10 @@ class PyToJs:
         if name in self._local_aliases or name in self.locals:
             return self._local_js(name)
         if name in self._state_vars:
+            self._use("state", name)
             return f"s.{name}"
         if name in self._prop_vars:
+            self._use("prop", name)
             self.used_props.add(name)
             return f"p.{name}"
         raise self._fail(f"{name} isn't a local of this function or a state variable", node)
@@ -905,7 +1228,11 @@ class PyToJs:
     def _emit_var_read(self, name: str, node: ast.AST | None = None) -> str:
         if name in self._local_aliases or name in self.locals:
             return self._local_js(name)
+        value = self._flow_value(name)
+        if value is not None:
+            return self._emit_value(name, value, node)
         if name in self._state_vars:
+            self._use("state", name)
             return f"s.{name}"
         if name in self._derived_vars:
             return f"({self.emit_expr(self._derived_vars[name])})"
@@ -982,7 +1309,14 @@ class PyToJs:
         if name in self._local_aliases or name in self.locals:
             return f"({self._local_js(name)} = {val})"
         if name in self._state_vars:
+            self._use("state", name)
             return f"(s.{name} = {val})"
+        if self._place is not None and not self._in_handler:
+            raise self._fail(
+                f"{name} := ... is inside an expression that the browser computes again when state changes, which it "
+                f"can't follow. Assign it in a statement of its own: {name} = ...",
+                node,
+            )
         raise self._fail(f"{name} := ... needs a local or a state variable called {name} here", node)
 
     # --- assignment ---
@@ -993,6 +1327,7 @@ class PyToJs:
             if name in self._local_aliases or name in self.locals:
                 return f"{self._local_js(name)} = {val_js};"
             if name in self._state_vars:
+                self._use("state", name)
                 return f"s.{name} = {val_js};"
             self.locals.add(name)
             return f"let {js_local(name)} = {val_js};"
@@ -1125,9 +1460,17 @@ class PyToJs:
         return f"(({params}) => {body})({args})"
 
     def _emit_bool_op(self, node: ast.BoolOp) -> str:
+        if self._place is None:
+            return self._emit_operands(node)
+        with self._when(True):
+            return self._emit_operands(node)
+
+    def _emit_operands(self, node: ast.BoolOp) -> str:
         self._use_py("bool")
         acc = self.emit_expr(node.values[0])
-        for value in node.values[1:]:
+        for before, value in zip(node.values, node.values[1:]):
+            if self._place is not None:  # (_emit_bool_op puts it back)
+                self._place.guard = f_and(self._place.guard, self._outcome(before, isinstance(node.op, ast.And)))
             prev_async = self.needs_async
             self.needs_async = False
             nxt = self.emit_expr(value)
@@ -1672,7 +2015,7 @@ class PyToJs:
         if fname in BROWSER_GLOBALS:
             return f"{fname}({', '.join(self._plain_args(node, what))})"
 
-        if fname in self._module_consts or fname in self._derived_vars or fname in self._prop_vars or fname in self._state_vars:
+        if self._flow_value(fname) is not None or fname in self._module_consts or fname in self._derived_vars or fname in self._prop_vars or fname in self._state_vars:
             callee = self.emit_expr(node.func)
             return f"({callee})({', '.join(self._plain_args(node, what))})"
 

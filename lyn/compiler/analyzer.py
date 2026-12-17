@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import CompileError
+from .flow import Base, Flow, Leaf, Reader, branches_as_ifs, in_scope, plain_assignments, stored_names
 from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode
 from .jsx_parser import JsxParser
 from .py_to_js import EXCEPTIONS
@@ -216,8 +217,7 @@ class LocalHandler:
 @dataclass
 class PageBinding:
     kind: str  # "title" | "head" | "redirect"
-    expr_node: ast.AST
-    expr_code: str
+    tree: Any  # what it shows: a value of compiler/flow.py (a Leaf, or a Cond per `if`)
     line: int
 
 
@@ -285,6 +285,8 @@ class ComponentDef:
     rate_limit: RateLimitAnnotation | None = None
     service: ServiceAnnotation | None = None
     permissions: list[PermissionAnnotation] = field(default_factory=list)
+    # What the body computes, through its ifs (interactive components only)
+    flow: Flow | None = None
 
 
 @dataclass
@@ -326,6 +328,7 @@ class Analyzer:
         self._jsx_nodes: list[Any] = []
         self._components: list[ComponentDef] = []
         self._functions: list[FunctionDef] = []
+        self._module_names: set[str] = set()
 
     def analyze(self) -> FileAnalysis:
         parsed_jsx = JsxParser(self._raw, file=self._file).parse()
@@ -342,6 +345,7 @@ class Analyzer:
                 col=exc.offset or 1,
             ) from exc
 
+        self._module_names = {name for name, _ in stored_names(tree.body)}
         top_level_stmts: list[ast.stmt] = []
         pending_route: RouteAnnotation | None = None
         pending_auth: AuthAnnotation | None = None
@@ -715,19 +719,12 @@ class Analyzer:
         context_vars: list[ContextVar] = []
         live_vars: list[LiveVar] = []
         call_specs: list[CallSpec] = []
-        derived_vars: list[DerivedVar] = []
-        static_locals: list[DerivedVar] = []
         local_handlers: list[LocalHandler] = []
-        page_bindings: list[PageBinding] = []
-        reactive_names: set[str] = set()
-        param_names = {p.name for p in params}
+        plain_assignments(def_node.body)
         store_counts: dict[str, int] = {}
-        for top in def_node.body:
-            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for n in ast.walk(top):
-                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
-                    store_counts[n.id] = store_counts.get(n.id, 0) + 1
+        for stored, _ in stored_names(def_node.body):
+            store_counts[stored] = store_counts.get(stored, 0) + 1
+        bases: dict[int, list[tuple[str, Base]]] = {}  # id(statement) -> the names it declares
 
         for stmt in def_node.body:
             # 1. `data, status, error, loading, run, progress, error_data, code = call(...)`
@@ -739,13 +736,13 @@ class Analyzer:
             ):
                 spec = self._extract_call_spec(stmt)
                 call_specs.append(spec)
-                for v in spec.vars.values():
-                    reactive_names.add(v)
+                bases[id(stmt)] = [(v, Base("runner" if slot == "run" else "state")) for slot, v in spec.vars.items()]
                 continue
 
             # 2. Nested `def handler(...): ...`
             if isinstance(stmt, ast.FunctionDef):
                 local_handlers.append(LocalHandler(name=stmt.name, node=stmt, line=stmt.lineno))
+                bases[id(stmt)] = [(stmt.name, Base("handler", stmt))]
                 continue
 
             # 3. Single assignment: `x = state(...)`, `x = context(...)`, `x = live(...)`, `h = lambda ...`, `d = expr`
@@ -758,7 +755,7 @@ class Analyzer:
                         init_node = val.args[0] if val.args else None
                         init_code = self._slice(init_node) if init_node is not None else "None"
                         state_vars.append(StateVar(name=vname, init_node=init_node, init_code=init_code, line=stmt.lineno))
-                        reactive_names.add(vname)
+                        bases[id(stmt)] = [(vname, Base("state"))]
                         continue
                     if fname == "context":
                         if not val.args:
@@ -775,7 +772,7 @@ class Analyzer:
                                 line=stmt.lineno,
                             )
                         )
-                        reactive_names.add(vname)
+                        bases[id(stmt)] = [(vname, Base("state"))]
                         continue
                     if fname == "live":
                         if not val.args:
@@ -800,37 +797,35 @@ class Analyzer:
                                     line=stmt.lineno,
                                 )
                             )
-                        reactive_names.add(vname)
+                        bases[id(stmt)] = [(vname, Base("state"))]
                         continue
 
-                if isinstance(val, ast.Lambda):
+                if isinstance(val, ast.Lambda) and store_counts.get(vname) == 1:
                     local_handlers.append(LocalHandler(name=vname, node=val, line=stmt.lineno))
-                    continue
+                    bases[id(stmt)] = [(vname, Base("handler", val))]
 
-                if self._reads_any_var(val, reactive_names) or self._contains_page_path(val):
-                    derived_vars.append(DerivedVar(name=vname, expr_node=val, expr_code=self._slice(val), line=stmt.lineno))
-                    reactive_names.add(vname)
-                    continue
-
-                if vname not in param_names and store_counts.get(vname, 0) == 1:
-                    static_locals.append(DerivedVar(name=vname, expr_node=val, expr_code=self._slice(val), line=stmt.lineno))
-
-            # 4. Top-level reactive `Page.title(...)`, `Page.head(...)`, `Page.redirect(...)`
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) and self._is_page_call(stmt.value):
-                kind = stmt.value.func.attr  # type: ignore[union-attr]
-                if kind in ("title", "head", "redirect") and stmt.value.args:
-                    arg = stmt.value.args[0]
-                    if self._reads_any_var(arg, reactive_names) or self._contains_page_path(arg):
-                        page_bindings.append(
-                            PageBinding(kind=kind, expr_node=arg, expr_code=self._slice(arg), line=stmt.lineno)
-                        )
-
+        self._refuse_nested_state(def_node, bases, store_counts, params)
         uses_page_path = self._contains_page_path(def_node)
         has_events = self._component_has_events(def_node)
         uses_nav = uses_page_path or self._contains_navigate(def_node)
-        is_interactive = bool(
-            state_vars or context_vars or live_vars or call_specs or page_bindings or has_events or uses_page_path
-        )
+        is_interactive = bool(state_vars or context_vars or live_vars or call_specs or has_events or uses_page_path)
+
+        flow: Flow | None = None
+        derived_vars: list[DerivedVar] = []
+        static_locals: list[DerivedVar] = []
+        page_bindings: list[PageBinding] = []
+        if is_interactive:
+            reader = Reader(self._jsx_nodes)
+            branches_as_ifs(def_node.body, reader, [0])
+            flow = Flow(def_node, [p.name for p in params], bases, reader, self._file)
+            page_bindings = [PageBinding(kind=p.kind, tree=p.tree, line=p.line) for p in flow.pages]
+            for lname, val in flow.final.items():
+                if isinstance(val, Leaf) and lname[0] != "$" and isinstance(val.expr, ast.expr):
+                    local = DerivedVar(name=lname, expr_node=val.expr, expr_code=self._slice(val.expr), line=val.expr.lineno)
+                    if flow.value_reactive(val):
+                        derived_vars.append(local)
+                    elif lname not in {p.name for p in params}:
+                        static_locals.append(local)
 
         return ComponentDef(
             name=name,
@@ -856,7 +851,35 @@ class Analyzer:
             rate_limit=rate_limit,
             service=service,
             permissions=list(permissions or []),
+            flow=flow,
         )
+
+    def _refuse_nested_state(
+        self,
+        def_node: ast.FunctionDef,
+        bases: dict[int, list[tuple[str, Base]]],
+        stored: dict[str, int],
+        params: list[ParamDef],
+    ) -> None:
+        """state(), context(), live() and call() anywhere but in a statement of their own at the top level."""
+        forms = {
+            "state": "name = state(...)",
+            "context": 'name = context("key", ...)',
+            "live": "name = live(...)",
+            "call": "data, status, error, loading, run = call(...)",
+        }
+        taken = self._module_names | set(stored) | {p.name for p in params}
+        for stmt in def_node.body:
+            if id(stmt) in bases or isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for n in in_scope(stmt):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in forms and n.func.id not in taken:
+                    raise self._fail(
+                        f"{n.func.id}() works only as `{forms[n.func.id]}`, a statement of its own at the top level of a "
+                        "component, not in an if, a loop or an expression: the browser must have it whatever the server "
+                        "rendered",
+                        n,
+                    )
 
     def _is_bare_call(self, node: ast.AST, name: str) -> bool:
         return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
@@ -953,14 +976,6 @@ class Analyzer:
                 pass
         return False
 
-    def _reads_any_var(self, root: ast.AST, var_set: set[str]) -> bool:
-        if not var_set:
-            return False
-        for n in ast.walk(root):
-            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in var_set:
-                return True
-        return False
-
     def _component_has_events(self, def_node: ast.FunctionDef) -> bool:
         return any(self._jsx_has_events(self._jsx_nodes[jid]) for jid in self._collect_jsx_ids(def_node))
 
@@ -1027,6 +1042,11 @@ class Analyzer:
         # 1. Local handlers
         for lh in comp.local_handlers:
             self._scan_calls_for_server(lh.node, fn_by_name, comp)
+
+        # 1b. Handlers chosen in an if (`save = lambda: ...` in its branches)
+        if comp.flow is not None:
+            for lam in comp.flow.lambdas:
+                self._scan_calls_for_server(lam, fn_by_name, comp)
 
         # 2. call() callback targets
         for cs in comp.call_specs:
