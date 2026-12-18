@@ -78,6 +78,14 @@ def is_cross_site(req: Request) -> bool:
     return netloc not in hosts
 
 
+def is_foreign_call(req: Request, origins: Iterable[str] = ()) -> bool:
+    """True when a browser says another origin's page makes this RPC call, unless `origins` lists that one."""
+    if req.header("origin").strip().lower().rstrip("/") in {str(o).lower().rstrip("/") for o in origins}:
+        return False
+    sfs = req.header("sec-fetch-site").strip().lower()
+    return sfs not in ("same-origin", "none") if sfs else is_cross_site(req)
+
+
 def _finite(raw: Any, default: float, lo: float, hi: float) -> float:
     try:
         val = float(raw)
@@ -556,6 +564,8 @@ class App:
     def _handle_rpc(self, req: Request) -> Response:
         if not req.is_json:
             return Response.json({"ok": False, "error": "RPC requires application/json"}, status=415)
+        if is_foreign_call(req, self.project.config.rpc_origins):
+            return Response.json({"ok": False, "error": "Cross-site calls are refused"}, status=403)
 
         if self.project.config.csrf_verifier is not None:
             if not self.project.config.csrf_verifier(req):
@@ -568,9 +578,12 @@ class App:
             payload = Service.verify_request(
                 req.body, req.header(SIG_HEADER), method=req.method, path=self.project.config.rpc_path
             )
-            result = self.project.server_registry.dispatch(
-                payload, request=req, user=payload.get("user"), trusted=True
-            )
+            req.user = payload.get("user")
+            tok = Auth.push_request_user(req.user)
+            try:
+                result = self.project.server_registry.dispatch(payload, request=req, user=req.user, trusted=True)
+            finally:
+                Auth.pop_request_user(tok)
             return Response.json(result, status=200)
 
         try:

@@ -549,6 +549,8 @@ class Project:
             for fn in cf.functions:
                 if fn.called_from_handlers:
                     self.server_registry.register(fn.name, mod, fn)
+                if fn.service is not None:
+                    self.server_registry.register_service(fn.name, mod, fn)
                 if fn.route is not None:
                     regex, pnames = self._compile_route_pattern(fn.route.path)
                     self.endpoint_routes.append(
@@ -668,7 +670,7 @@ class Project:
                 if not self._answers_requests(file, comp):
                     add(f"<{comp.name}>", "component", comp, file)
             for fn in cf.functions:
-                if fn.called_from_handlers:
+                if fn.called_from_handlers or fn.service is not None:
                     add(f"{fn.name}()", "server function", fn, file)
         return errors
 

@@ -451,6 +451,13 @@ class Analyzer:
 
         for comp in self._components:
             self._mark_handler_server_calls(comp, fn_by_name)
+        for fn in self._functions:
+            if fn.called_from_handlers and fn.name.startswith("_"):
+                raise self._fail(
+                    f"{fn.name}() is private (its name starts with _), but browser code calls it, which lets anyone call "
+                    "it: give it another name, or call it from a server function that isn't private",
+                    fn.ast_node,
+                )
 
         top_code = "\n".join(self._slice(s) for s in top_level_stmts if self._slice(s))
 

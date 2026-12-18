@@ -56,6 +56,8 @@ class Config:
         self.trusted_proxies: list[str] = [
             p.strip() for p in (os.environ.get("LYN_TRUSTED_PROXIES") or "").split(",") if p.strip()
         ]
+        # Other origins (https://app.example) whose pages may call server functions; CORS headers are up to the app.
+        self.rpc_origins: list[str] = []
         self.csrf_verifier: Callable[[Any], bool] | None = None
         self.auth_resolver: Callable[[Any], Any] | None = None
         self.rpc_guard: Callable[..., bool] | None = None
@@ -117,6 +119,8 @@ class Config:
                 cfg.hsts = data["hsts"]
             if isinstance(data.get("trusted_proxies"), list):
                 cfg.trusted_proxies = [str(p) for p in data["trusted_proxies"]]
+            if isinstance(data.get("rpc_origins"), list):
+                cfg.rpc_origins = [str(o) for o in data["rpc_origins"]]
         return cfg
 
     @property
