@@ -142,7 +142,7 @@ def is_browser_pure_expr(node: ast.AST, known: set[str], browser_fns: set[str]) 
 
 
 # Decorators that keep somebody out. One the compiler can't read or place is an error: ignored, its target is public.
-GUARD_NAMES = frozenset({"auth", "permission", "rate_limit"})
+GUARD_NAMES = frozenset({"auth", "permission", "rate_limit", "middleware"})
 
 
 @dataclass
@@ -363,7 +363,8 @@ class Analyzer:
                 ann = self._extract_annotation(stmt.value)
                 if self._guard_name(stmt.value) is not None:
                     loose_guard = loose_guard or stmt
-                    if self._guard_name(stmt.value) == "permission":
+                    if self._guard_name(stmt.value) in ("permission", "middleware"):
+                        self._extract_annotation(stmt.value)
                         # As a decorator of the def below: that is what checks it, wherever the def is used.
                         pending_perms.append(stmt.value)
                         continue
@@ -486,9 +487,13 @@ class Analyzer:
 
     @staticmethod
     def _guard_name(expr: ast.AST) -> str | None:
-        """`auth`, `permission` or `rate_limit` when `expr` is that guard, with or without arguments."""
+        """`auth`, `permission`, `rate_limit` or `middleware` when `expr` is that guard, with or without arguments."""
         func = expr.func if isinstance(expr, ast.Call) else expr
         return func.id if isinstance(func, ast.Name) and func.id in GUARD_NAMES else None
+
+    @classmethod
+    def has_middleware(cls, node: ast.FunctionDef) -> bool:
+        return any(cls._guard_name(d) == "middleware" for d in node.decorator_list)
 
     @staticmethod
     def _is_cache_decorator(dec: ast.expr) -> bool:
@@ -554,7 +559,7 @@ class Analyzer:
             return AuthAnnotation(ability=None)
         if isinstance(expr, ast.Name) and expr.id == "admin":
             return AdminAnnotation(hidden=False)
-        if isinstance(expr, ast.Name) and expr.id in ("rate_limit", "permission"):
+        if isinstance(expr, ast.Name) and expr.id in ("rate_limit", "permission", "middleware"):
             raise self._fail(f"@{expr.id} needs arguments: without them it does nothing", expr)
 
         if not isinstance(expr, ast.Call):
@@ -786,6 +791,8 @@ class Analyzer:
                     if fname == "live":
                         if not val.args:
                             raise CompileError("live() requires at least 1 argument", file=self._file, line=stmt.lineno, col=stmt.col_offset + 1)
+                        if val.keywords:
+                            raise self._fail('live() takes no keyword arguments: live("channel", list_rows()) or live(list_rows())', stmt)
                         if len(val.args) >= 2:
                             live_vars.append(
                                 LiveVar(

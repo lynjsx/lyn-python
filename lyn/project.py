@@ -15,7 +15,7 @@ import types
 from dataclasses import dataclass
 from typing import Any
 
-from .compiler.analyzer import AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
+from .compiler.analyzer import Analyzer, AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
 from .compiler.file_compiler import CompiledFile, FileCompiler
 from .compiler.py_emitter import compile_module
 from .config import Config
@@ -631,10 +631,12 @@ class Project:
         """Guards that nothing would ever run: their targets are public, whatever the source says."""
         errors = []
         for comp in cf.components:
+            if Analyzer.has_middleware(comp.ast_node) and not self._answers_requests(cf.file, comp):
+                errors.append((comp, f"@middleware does nothing on <{comp.name}>, which isn't a page or a Layout: put it on the page"))
             if comp.rate_limit is not None and not self._answers_requests(cf.file, comp):
                 errors.append((comp, f"@rate_limit does nothing on <{comp.name}>, which isn't a page or a Layout: put it on the page"))
         for fn in cf.functions:
-            guarded = fn.auth or fn.rate_limit or any(p.enforce for p in fn.permissions)
+            guarded = fn.auth or fn.rate_limit or any(p.enforce for p in fn.permissions) or Analyzer.has_middleware(fn.ast_node)
             requested = fn.route or fn.admin or fn.service or fn.called_from_handlers
             if guarded and not requested:
                 errors.append((

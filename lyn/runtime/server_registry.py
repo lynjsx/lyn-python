@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from .._net import rate_limit_address
 from ..errors import AuthError, RateLimitError, RpcError
+from ..middleware import Middleware, middleware_of, user_after
 from ..service import Service
 
 log = logging.getLogger("lyn")
@@ -241,6 +242,20 @@ class ServerRegistry:
         if current_user is None and not trusted and self.auth_resolver is not None:
             current_user = self.auth_resolver(request)
 
+        # `@middleware(...)` around the checks and the call (a signed mesh call went through it on the node it came to)
+        around = () if trusted else middleware_of(getattr(entry.mod, entry.fn_def.name, None))
+        if around:
+            return Middleware.run_call(
+                around,
+                request,
+                lambda req: self._invoke(entry, args, request=req, user=user_after(req, current_user), trusted=trusted),
+            )
+        return self._invoke(entry, args, request=request, user=current_user, trusted=trusted)
+
+    def _invoke(
+        self, entry: RpcEntry, args: list[Any] | dict[str, Any], *, request: Any, user: Any, trusted: bool
+    ) -> Any:
+        fn_name, current_user = entry.name, user
         # Global RPC guard
         if self.guard is not None and not self.guard(fn_name, args, request, current_user):
             raise AuthError("Forbidden", 403)
@@ -257,7 +272,7 @@ class ServerRegistry:
         # `@service("name")` remote offload in `--split` mode when this process isn't the service worker
         svc = getattr(entry.fn_def, "service", None)
         if svc is not None and svc.name in Service.registry() and os.environ.get("LYN_SPLIT_ROLE", "") != svc.name:
-            return Service.call(svc.name, fn_name, args if isinstance(args, list) else list(args.values()), user=current_user)
+            return Service.forward(svc.name, fn_name, args, user=current_user)
 
         return self._call_with_params(entry.mod, entry.fn_def, args, request)
 

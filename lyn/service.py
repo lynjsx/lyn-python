@@ -12,23 +12,43 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
+import itertools
 import json
+import logging
 import os
+import re
 import secrets
 import threading
 import time
-import urllib.error
-import urllib.request
 from typing import Any
+from urllib.parse import urlsplit
 
 from .auth import MIN_SECRET_BYTES
 from .env import Env
 
+log = logging.getLogger("lyn")
+
 SIG_HEADER = "x-lyn-service-sig"
 
 
+# What a node answers when it refuses the call itself: a mistake in the setup, not the visitor's
+_REFUSALS = ("Invalid service", "Service call ", "This node has no LYN_SERVICE_SECRET")
+_SECRET_KEY_RE = re.compile(r"password|passwd|secret|token|api_?key", re.IGNORECASE)
+
+
 class ServiceError(Exception):
-    """Raised when an inter-service RPC call fails."""
+    """Raised when an inter-service RPC call fails. `status` and `data` are what the node answered; `status` is None
+    when no node could be reached."""
+
+    def __init__(self, message: str, *, status: int | None = None, data: Any = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.data = data
+
+
+class _Unreachable(ServiceError):
+    """The call never got to the node, so another one may have it."""
 
 
 class Service:
@@ -47,13 +67,26 @@ class Service:
     def register(
         cls,
         name: str,
-        base_url: str,
+        base_url: str | list[str] | tuple[str, ...],
         *,
         secret: str | None = None,
         rpc_path: str = "/_lyn/rpc",
+        timeout: float = 30.0,
     ) -> None:
+        """Says where a service runs. Of several URLs (a list, or separated by commas) calls take turns, and a node that
+        can't be reached is passed over. `timeout=` is how long a visitor's call may take."""
+        given = base_url if isinstance(base_url, (list, tuple)) else str(base_url).split(",")
+        urls = [u for u in (str(u).strip().rstrip("/") for u in given) if u]
+        for url in urls:
+            if urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname:
+                raise ValueError(f"Service {name!r}: {url!r} isn't an http(s) URL")
+        if not urls:
+            raise ValueError(f"Service {name!r} needs a URL")
         cls._registry[str(name)] = {
-            "url": str(base_url).rstrip("/"),
+            "url": urls[0],
+            "urls": urls,
+            "turn": itertools.count(),
+            "timeout": float(timeout),
             "secret": secret if secret is not None else os.environ.get("LYN_SERVICE_SECRET"),
             "rpc_path": str(rpc_path),
         }
@@ -100,12 +133,14 @@ class Service:
 
     @classmethod
     def identity(cls, user: Any) -> Any:
-        """The JSON form of `user` forwarded to a service node: a dict as is, else `to_dict()`, else `{"id": ...}`."""
-        if user is None or isinstance(user, dict):
-            return user
+        """The JSON form of `user` forwarded to a service node: a dict, else `to_dict()`, else `{"id": ...}`; without its
+        passwords, secrets and tokens, which a service has no use for."""
+        if user is None:
+            return None
         to_dict = getattr(user, "to_dict", None)
-        if callable(to_dict):
-            return to_dict()
+        data = user if isinstance(user, dict) else to_dict() if callable(to_dict) else None
+        if isinstance(data, dict):
+            return {str(k): v for k, v in data.items() if not _SECRET_KEY_RE.search(str(k))}
         uid = getattr(user, "id", None)
         return {"id": uid} if uid is not None else None
 
@@ -171,11 +206,12 @@ class Service:
         cls,
         service_name: str,
         fn_name: str,
-        args: list[Any] | None = None,
+        args: list[Any] | dict[str, Any] | None = None,
         *,
         user: Any = None,
         timeout: float = 10.0,
     ) -> Any:
+        """Runs a function on another node and returns what it returns. `args` is a list, or a dict of named ones."""
         cfg = cls._registry.get(str(service_name))
         if cfg is None:
             raise ServiceError(f"Unknown Lyn service '{service_name}'")
@@ -185,11 +221,10 @@ class Service:
             )
         cls._check_secret(cfg["secret"])
 
-        url = f"{cfg['url']}{cfg['rpc_path']}"
         body = json.dumps(
             {
                 "fn": str(fn_name),
-                "args": list(args or []),
+                "args": dict(args) if isinstance(args, dict) else list(args or []),
                 "user": cls.identity(user),
                 "ts": int(time.time()),
                 "nonce": secrets.token_hex(16),
@@ -203,21 +238,66 @@ class Service:
             "X-Lyn-Service-Sig": cls.sign(body, cfg["secret"], method="POST", path=cfg["rpc_path"]),
         }
 
-        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=float(timeout)) as res:
-                parsed = json.loads(res.read().decode("utf-8"))
-                if parsed.get("ok") is False:
-                    raise ServiceError(parsed.get("error") or f"Service RPC failed (HTTP {res.status})")
-                return parsed.get("result")
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+        urls = cfg["urls"]
+        first = next(cfg["turn"]) % len(urls)
+        error: ServiceError = ServiceError(f"Lyn service '{service_name}' has no URL")
+        for base in (*urls[first:], *urls[:first]):
             try:
-                parsed = json.loads(err_body)
-                msg = parsed.get("error") or f"Service RPC failed (HTTP {exc.code})"
-            except Exception:
-                msg = f"Service RPC failed (HTTP {exc.code})"
-            raise ServiceError(msg) from exc
+                status, text = cls._post(f"{base}{cfg['rpc_path']}", body, headers, float(timeout))
+                break
+            except _Unreachable as exc:
+                log.warning("Lyn service %s: %s", service_name, exc)
+                error = exc
+        else:
+            raise error
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            raise ServiceError(f"Service RPC failed (HTTP {status})", status=status)
+        if not 200 <= status < 300 or parsed.get("ok") is False:
+            message = parsed.get("error") or f"Service RPC failed (HTTP {status})"
+            raise ServiceError(str(message), status=status, data=parsed.get("data"))
+        return parsed.get("result")
+
+    @classmethod
+    def forward(cls, service_name: str, fn_name: str, args: list[Any] | dict[str, Any], *, user: Any = None) -> Any:
+        """A visitor's call, sent on to the service the function belongs to. An error the function raises for the visitor
+        (RpcError, validate()) reaches them as it would without the service; a service that isn't there is a 503."""
+        from .errors import RpcError
+
+        timeout = cls._registry.get(str(service_name), {}).get("timeout", 30.0)
+        try:
+            return cls.call(service_name, fn_name, args, user=user, timeout=timeout)
+        except ServiceError as exc:
+            if isinstance(exc, _Unreachable) or (exc.status is not None and exc.status in (502, 503, 504)):
+                log.error("Lyn service %s isn't available: %s", service_name, exc)
+                raise RpcError(f"The {service_name} service is not available", 503) from exc
+            if exc.status is None or not 400 <= exc.status < 500 or str(exc).startswith(_REFUSALS):
+                raise
+            raise RpcError(str(exc), exc.status, data=exc.data) from exc
+
+    @staticmethod
+    def _post(url: str, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, str]:
+        """(status, text). _Unreachable means the node never got the request; after that it may have run it."""
+        parts = urlsplit(url)
+        kind = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        conn = kind(parts.hostname or "", parts.port, timeout=min(timeout, 5.0))
+        try:
+            try:
+                conn.connect()
+            except OSError as exc:
+                raise _Unreachable(f"{parts.netloc} can't be reached: {exc}") from exc
+            conn.sock.settimeout(timeout)
+            try:
+                conn.request("POST", parts.path, body=body, headers=headers)
+                res = conn.getresponse()
+                return res.status, res.read().decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException) as exc:
+                raise ServiceError(f"{parts.netloc} gave no answer: {exc!r}", status=504) from exc
+        finally:
+            conn.close()
 
     @classmethod
     def reset(cls) -> None:

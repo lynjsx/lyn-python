@@ -14,6 +14,7 @@ from ..env import Env
 from ..errors import LynError, RpcError, ValidationError
 from ..events import Events
 from ..mail import Mail
+from ..middleware import Middleware, middleware
 from ..permissions import Permission, Permissions, is_allowed, isAllowed, permission
 from ..queue import Queue
 from ..schedule import Schedule
@@ -229,6 +230,7 @@ __all__ = [
     "Schedule",
     "Storage",
     "Mail",
+    "Middleware",
     "Auth",
     "Events",
     "Service",
@@ -244,6 +246,7 @@ __all__ = [
     "auth",
     "rate_limit",
     "service",
+    "middleware",
     "env",
     "raw_html",
     "z_index",

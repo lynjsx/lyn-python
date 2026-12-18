@@ -58,6 +58,8 @@ class Config:
         ]
         # Other origins (https://app.example) whose pages may call server functions; CORS headers are up to the app.
         self.rpc_origins: list[str] = []
+        # Names of middleware (Middleware.define) that run around every request, the first one outermost
+        self.middleware: list[str] = []
         self.csrf_verifier: Callable[[Any], bool] | None = None
         self.auth_resolver: Callable[[Any], Any] | None = None
         self.rpc_guard: Callable[..., bool] | None = None
@@ -121,6 +123,8 @@ class Config:
                 cfg.trusted_proxies = [str(p) for p in data["trusted_proxies"]]
             if isinstance(data.get("rpc_origins"), list):
                 cfg.rpc_origins = [str(o) for o in data["rpc_origins"]]
+            if isinstance(data.get("middleware"), list):
+                cfg.middleware = [str(m) for m in data["middleware"]]
         return cfg
 
     @property

@@ -51,7 +51,7 @@ def shared(x):
     return x
 
 def Index():
-    rows = live(lambda: listed(), channel="rows")
+    rows = live("rows", listed())
     data, status, error, loading, run = call(lambda: called(1))
     return <div>
         <button onClick={lambda: clicked(2)}>a</button>
@@ -118,28 +118,13 @@ class RpcRuleTest(unittest.TestCase):
     def test_two_equal_calls_in_one_second_work_and_a_replay_does_not(self) -> None:
         sent: list[tuple[bytes, dict[str, str]]] = []
 
-        class Answer:
-            status = 200
-
-            def __init__(self, data: bytes) -> None:
-                self.data = data
-
-            def read(self) -> bytes:
-                return self.data
-
-            def __enter__(self) -> Answer:
-                return self
-
-            def __exit__(self, *exc: Any) -> None:
-                pass
-
-        def deliver(req: Any, timeout: float = 0) -> Answer:
-            headers = {k.lower(): v for k, v in req.header_items()}
-            sent.append((req.data, headers))
-            return Answer(json.dumps(self.send(req.data, headers)[1]).encode())
+        def deliver(_url: str, body: bytes, headers: dict[str, str], _timeout: float) -> tuple[int, str]:
+            sent.append((body, {k.lower(): v for k, v in headers.items()}))
+            status, data = self.send(*sent[-1])
+            return status, json.dumps(data)
 
         Service.register("billing", "http://node.test", secret=SECRET)
-        with patch("time.time", return_value=time.time()), patch("urllib.request.urlopen", deliver), \
+        with patch("time.time", return_value=time.time()), patch.object(Service, "_post", deliver), \
                 patch.dict(os.environ, {"LYN_SPLIT_ROLE": "billing"}):
             self.assertEqual(Service.call("billing", "charge", [5])["cents"], 5)
             self.assertEqual(Service.call("billing", "charge", [5])["cents"], 5)
