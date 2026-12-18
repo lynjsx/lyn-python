@@ -1,0 +1,24 @@
+def check_task_size(points: int) -> str:
+    return "Split this task" if points >= 8 else "Fits in one sprint"
+
+
+# Asks the server with check_task_size() and shows the answer: the if follows the state in the browser.
+def SizeCheck():
+    points = state(1)
+    answer = state("")
+
+    if answer != "":
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={lambda: (answer := "")}>Change</button>
+            </div>
+        )
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Task size:</strong> {points} points
+            {" "}<button type="button" class="btn btn-sm" disabled={points <= 1} onClick={lambda: (points := points - 1)}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={lambda: (points := points + 1)}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={lambda: (answer := check_task_size(points))}>Check the size</button>
+        </div>
+    )

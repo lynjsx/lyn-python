@@ -1,0 +1,24 @@
+def quote_delivery(items: int) -> str:
+    return "Free delivery in 2 days" if items >= 5 else "Delivery in 2 days for $4"
+
+
+# Asks the server with quote_delivery() and shows the answer: the if follows the state in the browser.
+def DeliveryQuote():
+    items = state(1)
+    answer = state("")
+
+    if answer != "":
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={lambda: (answer := "")}>Change</button>
+            </div>
+        )
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Delivery:</strong> {items} items
+            {" "}<button type="button" class="btn btn-sm" disabled={items <= 1} onClick={lambda: (items := items - 1)}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={lambda: (items := items + 1)}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={lambda: (answer := quote_delivery(items))}>Ask the shop</button>
+        </div>
+    )

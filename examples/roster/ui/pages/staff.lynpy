@@ -180,5 +180,6 @@ def Staff():
                     for st in visible
                 ]}
             </section>
+            <ShiftCheck />
         </div>
     )

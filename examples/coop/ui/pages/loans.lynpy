@@ -231,5 +231,6 @@ def Loans():
                     </form>
                 </section>
             </div>
+            <CoMakerCheck />
         </div>
     )
