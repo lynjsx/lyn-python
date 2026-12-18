@@ -25,6 +25,7 @@ NOW: Any = object()  # the default "the time the row is written" (Column.default
 _TYPES: dict[str, dict[str, str]] = {
     "string": {"": "VARCHAR({})"},
     "text": {"": "TEXT"},
+    "long_text": {"mysql": "LONGTEXT", "": "TEXT"},
     "integer": {"mysql": "INT", "": "INTEGER"},
     "big_integer": {"sqlite": "INTEGER", "": "BIGINT"},
     "foreign_id": {"sqlite": "INTEGER", "mysql": "BIGINT UNSIGNED", "": "BIGINT"},
@@ -129,7 +130,7 @@ class Column:
             text = text.replace("\\", "\\\\")
         quoted = "'" + text.replace("'", "''") + "'"
         # (MySQL takes a default for TEXT and JSON only as an expression)
-        return f"({quoted})" if dialect == "mysql" and self._kind in ("text", "json") else quoted
+        return f"({quoted})" if dialect == "mysql" and self._kind in ("text", "long_text", "json") else quoted
 
 
 class Blueprint:
@@ -157,6 +158,10 @@ class Blueprint:
 
     def text(self, name: str) -> Column:
         return self._add("text", name)
+
+    def long_text(self, name: str) -> Column:
+        """Text of any length (MySQL's TEXT ends at 64 KB)."""
+        return self._add("long_text", name)
 
     def integer(self, name: str) -> Column:
         return self._add("integer", name)
@@ -234,6 +239,16 @@ class Schema:
         self.db.execute(f"CREATE TABLE {q(table)} (\n  " + ",\n  ".join(parts) + "\n)")
         for sql in t.index_statements():
             self.db.execute(sql)
+
+    def create_missing(self, table: str, define: Callable[[Blueprint], Any]) -> None:
+        """create(), unless the table is there already: also when another process makes it at the same moment."""
+        if self.has_table(table):
+            return
+        try:
+            self.create(table, define)
+        except Exception:
+            if not self.has_table(table):
+                raise
 
     def table(self, table: str, define: Callable[[Blueprint], Any]) -> None:
         """Adds and drops columns and indexes of a table that exists."""

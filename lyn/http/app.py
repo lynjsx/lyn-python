@@ -621,7 +621,6 @@ class App:
             if not allowed:
                 # Nothing will ever arrive: don't hold a connection (and a thread) for it.
                 return Response.stream([b"retry: 30000\n: no channel\n\n"], headers=stream_headers)
-            initial = LiveHub.events_since(since, channels=allowed, user=user)
             client = rate_limit_address(req.client_ip)
             refused = self._live_slots.take(
                 client, cfg.max_live_streams, None if self._behind_unknown_proxy(req) else cfg.max_live_streams_per_client
@@ -636,11 +635,14 @@ class App:
             timeout_sec = _finite(req.query.get("timeout"), 25.0, 0.05, 30.0)
 
             def sse_stream() -> Iterator[bytes]:
-                for ev in initial["events"]:
-                    yield f"id: {ev['id']}\ndata: {json_dumps(ev)}\n\n".encode("utf-8")
                 q: queue.Queue[LiveEvent] = queue.Queue(maxsize=LiveHub.MAX_EVENTS)
                 LiveHub.register_sse_queue(q)
                 try:
+                    # Read after the queue is there, so an event that comes in between is in one of the two (or both)
+                    last = 0
+                    for ev in LiveHub.events_since(since, channels=allowed, user=user)["events"]:
+                        last = ev["id"]
+                        yield f"id: {ev['id']}\ndata: {json_dumps(ev)}\n\n".encode("utf-8")
                     deadline = time.monotonic() + timeout_sec
                     last_ping = time.monotonic()
                     while True:
@@ -649,7 +651,7 @@ class App:
                             break
                         try:
                             ev_obj = q.get(timeout=min(0.25, rem))
-                            if ev_obj.channel in allowed_set:
+                            if ev_obj.channel in allowed_set and ev_obj.id > last:
                                 payload = ev_obj.to_dict()
                                 yield f"id: {ev_obj.id}\ndata: {json_dumps(payload)}\n\n".encode("utf-8")
                         except queue.Empty:

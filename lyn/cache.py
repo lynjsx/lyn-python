@@ -224,6 +224,10 @@ class RedisStore:
         self._prefix = prefix
         self._timeout = float(timeout)
 
+    @property
+    def prefix(self) -> str:
+        return self._prefix
+
     def get(self, key: str) -> Any:
         raw = self.command("GET", f"{self._prefix}{key}")
         if raw is None:

@@ -221,8 +221,8 @@ class Connection:
         """Tells the live() subscribers of the channel named after a table that its rows changed: once the open
         transaction has committed, once for each table, and only when the app registered that channel. (The query
         builder calls it after every write.)"""
-        if not LiveHub.has_channel(table):
-            return
+        if table.startswith("_lyn_") or not LiveHub.has_channel(table):
+            return  # (the framework's own tables never: live events are kept in one)
         with self._lock:
             if self._tx_depth > 0:
                 pending = self._changed_tables[-1]

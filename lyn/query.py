@@ -156,7 +156,7 @@ class Query:
     # --- reading ---
 
     def get(self) -> list[dict[str, Any]]:
-        LiveHub.record_read(self._table)
+        self._record_read()
         rows = self._conn.query(self._build_select_sql(), self._all_params())
         if self._model is not None:
             rows = [self._model._cast_row(r) for r in rows]
@@ -186,7 +186,7 @@ class Query:
 
     def count(self) -> int:
         """How many rows match (limit and offset don't count); with group_by, how many groups."""
-        LiveHub.record_read(self._table)
+        self._record_read()
         if self._groups or self._distinct:
             distinct = "DISTINCT " if self._distinct else ""
             cols = self._select_list() if self._distinct or self._havings else "1 AS x"
@@ -291,6 +291,10 @@ class Query:
         return self._build_select_sql(), self._all_params()
 
     # --- internals ---
+
+    def _record_read(self) -> None:
+        if not self._table.startswith("_lyn_"):  # the framework's own tables aren't what a page shows
+            LiveHub.record_read(self._table)
 
     def _changed(self, rows: int = 1) -> int:
         if rows and self._notify:
@@ -446,7 +450,7 @@ class Query:
             raise DbError(f"{function.lower()}() needs a column name")
         if IDENT_RE.sub("", col.split(".")[-1]).lower() in self._hidden:
             raise DbError(f"{col} is a hidden column of {self._table}")
-        LiveHub.record_read(self._table)
+        self._record_read()
         row = self._conn.query_one(f"SELECT {self._expression(f'{function}({col})')} AS lyn_agg{self._from_sql()}", self._all_params())
         return row["lyn_agg"] if row else None
 
