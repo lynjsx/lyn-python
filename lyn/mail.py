@@ -14,6 +14,8 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from typing import Any, TextIO
 
+from .env import Env
+
 
 def _is_loopback(host: str) -> bool:
     if str(host).lower() in ("localhost", "localhost.localdomain"):
@@ -155,7 +157,11 @@ class Mail:
 
     @classmethod
     def driver(cls) -> Any:
+        """The driver set with Mail.use(). Without one, development keeps the messages in memory (Mail.driver().sent),
+        and production raises: mail that goes nowhere must not look sent."""
         if cls._driver is None:
+            if Env.is_production():
+                raise RuntimeError("No mail driver: call Mail.use(Mail.SmtpDriver(...)) in the bootstrap file")
             cls._driver = ArrayDriver()
         return cls._driver
 
@@ -207,5 +213,5 @@ class Mail:
 
     @classmethod
     def reset(cls) -> None:
-        cls._driver = ArrayDriver()
+        cls._driver = None
         cls.default_from = None

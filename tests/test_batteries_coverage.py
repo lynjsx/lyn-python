@@ -430,13 +430,13 @@ class StorageQueueServiceMiscCoverageTest(unittest.TestCase):
         # S3Disk against local loopback HTTP server
         class S3Handler(_MockHttpHandler):
             routes = {
-                ("PUT", "/ok.txt"): (200, b"", "text/plain"),
-                ("GET", "/ok.txt"): (200, b"s3-content", "application/octet-stream"),
-                ("GET", "/missing.txt"): (404, b"nope", "text/plain"),
-                ("GET", "/err.txt"): (500, b"boom", "text/plain"),
-                ("DELETE", "/ok.txt"): (204, b"", "text/plain"),
-                ("DELETE", "/missing.txt"): (404, b"", "text/plain"),
-                ("DELETE", "/err.txt"): (500, b"", "text/plain"),
+                ("PUT", "/bkt/ok.txt"): (200, b"", "text/plain"),
+                ("GET", "/bkt/ok.txt"): (200, b"s3-content", "application/octet-stream"),
+                ("GET", "/bkt/missing.txt"): (404, b"nope", "text/plain"),
+                ("GET", "/bkt/err.txt"): (500, b"boom", "text/plain"),
+                ("DELETE", "/bkt/ok.txt"): (204, b"", "text/plain"),
+                ("DELETE", "/bkt/missing.txt"): (404, b"", "text/plain"),
+                ("DELETE", "/bkt/err.txt"): (500, b"", "text/plain"),
             }
 
         srv = http.server.HTTPServer(("127.0.0.1", 0), S3Handler)

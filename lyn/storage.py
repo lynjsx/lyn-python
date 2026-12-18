@@ -131,12 +131,26 @@ class S3Disk:
         secret_key: str,
         region: str = "auto",
         endpoint: str | None = None,
+        path_style: bool | None = None,
     ) -> None:
         self.bucket = str(bucket)
         self._access_key = str(access_key)
         self._secret_key = str(secret_key)
         self.region = str(region)
-        self.endpoint = (endpoint or f"https://{self.bucket}.s3.{self.region}.amazonaws.com").rstrip("/")
+        # The bucket is the first part of the path (`endpoint/bucket/key`) on a custom endpoint, as R2 and MinIO have
+        # it, and part of the host name on AWS. path_style= chooses; an endpoint that names the bucket keeps its URL.
+        if path_style is None:
+            path_style = bool(endpoint) and not self._names_bucket(str(endpoint))
+        self.path_style = bool(path_style)
+        host = f"s3.{self.region}.amazonaws.com" if self.path_style else f"{self.bucket}.s3.{self.region}.amazonaws.com"
+        self.endpoint = (endpoint or f"https://{host}").rstrip("/")
+        self._base = f"{self.endpoint}/{self._uri_encode(self.bucket)}" if self.path_style else self.endpoint
+
+    def _names_bucket(self, endpoint: str) -> bool:
+        parsed = urllib.parse.urlsplit(endpoint)
+        return parsed.path.rstrip("/").endswith(f"/{self.bucket}") or (parsed.hostname or "").startswith(
+            f"{self.bucket.lower()}."
+        )
 
     def signed_url(
         self,
@@ -150,7 +164,7 @@ class S3Disk:
         amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = dt.strftime("%Y%m%d")
         scope = f"{date_stamp}/{self.region}/s3/aws4_request"
-        full_url = f"{self.endpoint}/{self._encode_key(key)}"
+        full_url = f"{self._base}/{self._encode_key(key)}"
         parsed = urllib.parse.urlparse(full_url)
         host = parsed.netloc
 
