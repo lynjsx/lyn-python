@@ -13,7 +13,7 @@ import threading
 import time
 import weakref
 from typing import Any, Callable, Iterable, Iterator
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from .._json import dumps as json_dumps
 from .._net import parse_ip, rate_limit_address
@@ -27,6 +27,7 @@ from ..runtime.live_hub import LiveEvent, LiveHub
 from ..runtime.raw_html import RawHtml
 from ..runtime.server_registry import check_auth, check_permissions, coerce_argument, parse_annotation, public_error
 from ..service import SIG_HEADER, Service
+from ..storage import Storage
 from ..studio import RequestProfiler, Studio
 from .request import JsonBodyError, PayloadTooLarge, Request
 from .response import Response
@@ -43,6 +44,9 @@ MIME_TYPES: dict[str, str] = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".pdf": "application/pdf",
+    ".mp4": "video/mp4",
     ".ico": "image/x-icon",
     ".txt": "text/plain; charset=utf-8",
     ".xml": "application/xml; charset=utf-8",
@@ -505,6 +509,10 @@ class App:
             if path == cfg.live_path and req.method == "GET":
                 return self._handle_live(req)
 
+            # 3b. Stored files behind a signed, expiring URL (`Storage.temporary_url()`)
+            if path.startswith(Storage.FILES_PATH + "/") and req.method in ("GET", "HEAD"):
+                return self._handle_file(req)
+
             # 4. Static files in `public/`
             if req.method in ("GET", "HEAD"):
                 static_res = self._try_static(path)
@@ -680,6 +688,27 @@ class App:
         if req.header("if-none-match") == etag_hdr and not data["events"]:
             return Response(b"", status=304, headers={"etag": etag_hdr})
         return Response.json(data, status=200, headers={"etag": etag_hdr, "cache-control": "private, no-cache"})
+
+    def _handle_file(self, req: Request) -> Response:
+        self.project.boot()  # the bootstrap registers the disks
+        found = Storage.signed_file(req.path, req.query)
+        if found is None:
+            return Response.text("Not Found", status=404, headers={"cache-control": "no-store"})
+        key, data = found
+        name = key.rpartition("/")[2]
+        mime = MIME_TYPES.get(os.path.splitext(name)[1].lower(), "application/octet-stream")
+        # An upload must not run as a page of this site: only images and PDF, video and plain text open in the browser.
+        inline = mime.startswith(("image/", "video/", "application/pdf", "text/plain")) and mime != "image/svg+xml"
+        left = int(req.query["expires"]) - int(time.time())
+        headers = {
+            "content-type": mime,
+            "content-disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name, safe='')}",
+            "x-content-type-options": "nosniff",
+            "cache-control": f"private, max-age={max(left, 0)}",
+        }
+        if mime != "application/pdf":  # (a browser's PDF viewer doesn't open in a sandbox)
+            headers["content-security-policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        return Response(data, headers=headers)
 
     @staticmethod
     def _behind_unknown_proxy(req: Request) -> bool:

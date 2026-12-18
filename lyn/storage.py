@@ -5,14 +5,24 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
+import secrets
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any
+from xml.etree import ElementTree
 
 from ._fs import DIR_MODE, FILE_MODE, make_private_dir, write_private
+
+
+def _content_bytes(content: Any) -> bytes:
+    """The bytes to store: of an UploadedFile, bytes, or text."""
+    if hasattr(content, "content") and isinstance(content.content, (bytes, bytearray)):
+        return bytes(content.content)
+    return bytes(content) if isinstance(content, (bytes, bytearray)) else str(content).encode("utf-8")
 
 
 class LocalDisk:
@@ -46,13 +56,7 @@ class LocalDisk:
     def put(self, key: str, content: bytes | str | Any) -> str:
         path = self._safe_path(key)
         make_private_dir(os.path.dirname(path), self.dir_mode)
-        if hasattr(content, "content") and isinstance(content.content, (bytes, bytearray)):
-            data = bytes(content.content)
-        elif isinstance(content, (bytes, bytearray)):
-            data = bytes(content)
-        else:
-            data = str(content).encode("utf-8")
-        write_private(path, data, self.file_mode)
+        write_private(path, _content_bytes(content), self.file_mode)
         return str(key)
 
     def get(self, key: str) -> bytes | None:
@@ -64,6 +68,11 @@ class LocalDisk:
 
     def exists(self, key: str) -> bool:
         return os.path.isfile(self._safe_path(key))
+
+    def size(self, key: str) -> int | None:
+        """The file's size in bytes, or None when there is none."""
+        path = self._safe_path(key)
+        return os.path.getsize(path) if os.path.isfile(path) else None
 
     def delete(self, key: str) -> bool:
         path = self._safe_path(key)
@@ -160,15 +169,20 @@ class S3Disk:
         expires: int = 3600,
         now: datetime | None = None,
     ) -> str:
+        return self._presign(method, f"{self._base}/{self._encode_key(key)}", expires=expires, now=now)
+
+    def _presign(
+        self, method: str, full_url: str, *, query: dict[str, str] | None = None, expires: int = 300, now: datetime | None = None
+    ) -> str:
         dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = dt.strftime("%Y%m%d")
         scope = f"{date_stamp}/{self.region}/s3/aws4_request"
-        full_url = f"{self._base}/{self._encode_key(key)}"
         parsed = urllib.parse.urlparse(full_url)
         host = parsed.netloc
 
         query = {
+            **(query or {}),
             "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
             "X-Amz-Credential": f"{self._access_key}/{scope}",
             "X-Amz-Date": amz_date,
@@ -190,14 +204,50 @@ class S3Disk:
         sig = hmac.new(self._signing_key(date_stamp), string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
         return f"{full_url}?{canonical_qs}&X-Amz-Signature={sig}"
 
-    def put(self, key: str, content: bytes | str, *, content_type: str = "application/octet-stream") -> str:
-        data = bytes(content) if isinstance(content, (bytes, bytearray)) else str(content).encode("utf-8")
+    def put(self, key: str, content: bytes | str | Any, *, content_type: str | None = None) -> str:
+        """Stores bytes, text or an UploadedFile, which is sent with the type its content shows unless one is given."""
+        ctype = content_type or getattr(content, "detected_type", None) or "application/octet-stream"
         url = self.signed_url(key, method="PUT", expires=300)
-        req = urllib.request.Request(url, data=data, method="PUT", headers={"Content-Type": content_type})
+        req = urllib.request.Request(url, data=_content_bytes(content), method="PUT", headers={"Content-Type": ctype})
         with urllib.request.urlopen(req, timeout=15) as res:
             if res.status < 200 or res.status >= 300:
                 raise RuntimeError(f"S3 PUT failed (HTTP {res.status})")
         return str(key)
+
+    def exists(self, key: str) -> bool:
+        return self.size(key) is not None
+
+    def size(self, key: str) -> int | None:
+        """The object's size in bytes, or None when there is none."""
+        req = urllib.request.Request(self.signed_url(key, method="HEAD", expires=300), method="HEAD")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as res:
+                return int(res.headers.get("Content-Length") or 0)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise RuntimeError(f"S3 HEAD failed (HTTP {exc.code})") from exc
+
+    def list(self, prefix: str = "") -> list[str]:
+        """The keys in a folder (`docs` is `docs/...`, never `docs2/...`) and those below it, sorted; "" is all of them."""
+        folder = str(prefix).strip("/")
+        self._encode_key(folder)  # refuses `..`
+        found: list[str] = []
+        query = {"list-type": "2", "encoding-type": "url", "prefix": f"{folder}/" if folder else ""}
+        bucket_url = self._base if self.path_style else f"{self._base}/"
+        while True:
+            url = self._presign("GET", bucket_url, query=query)
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=15) as res:
+                    root = ElementTree.fromstring(res.read())
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(f"S3 LIST failed (HTTP {exc.code})") from exc
+            names = {el.tag.rpartition("}")[2]: el.text for el in root}
+            found += [urllib.parse.unquote_plus(el.text or "") for el in root.iterfind("{*}Contents/{*}Key")]
+            token = names.get("NextContinuationToken")
+            if names.get("IsTruncated") != "true" or not token:
+                return sorted(found)
+            query["continuation-token"] = token
 
     def get(self, key: str) -> bytes | None:
         url = self.signed_url(key, method="GET", expires=300)
@@ -243,7 +293,52 @@ class Storage:
     LocalDisk = LocalDisk
     S3Disk = S3Disk
 
+    # Where App serves the files that temporary_url() links to
+    FILES_PATH = "/_lyn/files"
+
     _disks: dict[str, Any] = {}
+
+    @classmethod
+    def store(cls, file: Any, dir: str = "uploads", *, disk: str = "local") -> str:
+        """Stores an UploadedFile (or bytes) in a folder under a random name and returns the key. The extension comes
+        from the content, never from the name the visitor sent."""
+        name = file.safe_name() if hasattr(file, "safe_name") else f"{secrets.token_hex(16)}.bin"
+        folder = str(dir).strip("/")
+        return str(cls.disk(disk).put(f"{folder}/{name}" if folder else name, file))
+
+    @classmethod
+    def temporary_url(cls, key: str, *, disk: str = "local", expires: int = 3600) -> str:
+        """A link to a stored file that stops working after `expires` seconds: a presigned URL for S3, and one that the
+        app answers itself (`/_lyn/files/...`) for a local disk."""
+        target = cls.disk(disk)
+        if not isinstance(target, LocalDisk):
+            return str(target.signed_url(key, expires=expires))
+        clean = str(key).lstrip("/")
+        target._safe_path(clean)
+        until = int(time.time()) + int(expires)
+        path = urllib.parse.quote(f"{disk}/{clean}", safe="/-_.~")
+        return f"{cls.FILES_PATH}/{path}?expires={until}&sig={cls._file_signature(target, disk, clean, until)}"
+
+    @classmethod
+    def signed_file(cls, path: str, query: dict[str, str]) -> tuple[str, bytes] | None:
+        """(key, content) of the file a temporary_url() path names, or None: a wrong signature, too late, no such file."""
+        name, _, key = path[len(cls.FILES_PATH) + 1 :].partition("/")
+        disk, until = cls._disks.get(name), query.get("expires", "")
+        if not isinstance(disk, LocalDisk) or not key or not re.fullmatch(r"[0-9]{1,12}", until) or time.time() > int(until):
+            return None
+        expected = cls._file_signature(disk, name, key, int(until))
+        if not hmac.compare_digest(expected.encode("ascii"), query.get("sig", "").encode("utf-8")):
+            return None
+        try:
+            data = disk.get(key)
+        except ValueError:
+            return None
+        return None if data is None else (key, data)
+
+    @staticmethod
+    def _file_signature(disk: LocalDisk, name: str, key: str, until: int) -> str:
+        message = f"lyn-file\0{name}\0{key}\0{until}".encode("utf-8")
+        return hmac.new(disk._signing_key(), message, hashlib.sha256).hexdigest()
 
     @classmethod
     def register(cls, name: str, disk: Any) -> Any:

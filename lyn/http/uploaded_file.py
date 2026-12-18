@@ -134,6 +134,12 @@ class UploadedFile:
                 raise RpcError(f"Unsupported file extension '.{self.extension}'", 415)
         return self
 
+    def store(self, dir: str = "uploads", *, disk: str = "local") -> str:
+        """Stores the file on a Storage disk as `<dir>/<safe_name()>` and returns its key."""
+        from ..storage import Storage
+
+        return Storage.store(self, dir, disk=disk)
+
     def save_to(self, path: str) -> str:
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
