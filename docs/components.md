@@ -227,6 +227,9 @@ Calling any lowercase function in the same `.lynpy` file from an event handler r
 with that status, and in the handler it is raised as an `RpcError` (`except RpcError as ex:`, `str(ex)`,
 `ex.status`).
 
+The browser knows a server function by its name alone, so two files can't each have a `save()` that a handler calls: a compile
+error names both places. Pages and layouts are known by their folder, so each folder may have its own `Index`.
+
 Each call's result is applied when its response arrives. Calls the user starts quickly one after another (`last =
 bump_counter()` on every click) run at the same time and can finish in any order, so the last response to arrive
 wins, not the last click. Where only the latest call should count, use `call()` below: it drops a response that a

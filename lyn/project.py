@@ -284,6 +284,8 @@ class Project:
                     self._adopt_guards(getattr(new_modules[f], guarded.name, None), guarded)
                 for exc in self._misplaced_guards(cf):
                     raise exc
+            for exc in self._same_names(new_compiled):
+                raise exc
 
             self.compiled_files = new_compiled
             self._modules = new_modules
@@ -293,12 +295,14 @@ class Project:
 
     def check(self) -> list[CompileError]:
         errors: list[CompileError] = []
+        compiled: dict[str, CompiledFile] = {}
         for f in self._discover_files():
             try:
-                errors.extend(self._misplaced_guards(FileCompiler.compile_file(f)))
+                compiled[f] = FileCompiler.compile_file(f)
+                errors.extend(self._misplaced_guards(compiled[f]))
             except CompileError as exc:
                 errors.append(exc)
-        return errors
+        return errors + self._same_names(compiled)
 
     def write_cache(self) -> int:
         compiled_dir = os.path.join(self.config.cache_path, "compiled")
@@ -637,6 +641,40 @@ class Project:
                     "call this function. Put it on the page, component or server function that does",
                 ))
         return [CompileError(msg, file=cf.file, line=node.line, col=node.col) for node, msg in errors]
+
+    def _same_names(self, files: dict[str, CompiledFile]) -> list[CompileError]:
+        """The browser calls a server function by its name alone: of two with one name, the one loaded last would replace
+        the other, with its guards (a @permission on one, none on the other). The same for components that other files
+        embed, when their guards differ. Pages and layouts are known by their folder, so each folder may have an Index."""
+        errors = []
+        seen: dict[str, tuple[str, Any]] = {}
+
+        def add(what: str, kind: str, node: Any, file: str) -> None:
+            if what not in seen:
+                seen[what] = (file, node)
+                return
+            first_file, first = seen[what]
+            if kind == "component" and self._guards_of(first) == self._guards_of(node):
+                return
+            place = f"{os.path.relpath(first_file, self.config.root)}:{first.line}"
+            errors.append(CompileError(
+                f"{what} is also defined at {place}. A {kind} is known by its name in the whole app, so one would replace "
+                "the other (and its guards). Give one of them another name",
+                file=file, line=node.line, col=node.col,
+            ))
+
+        for file, cf in sorted(files.items()):
+            for comp in cf.components:
+                if not self._answers_requests(file, comp):
+                    add(f"<{comp.name}>", "component", comp, file)
+            for fn in cf.functions:
+                if fn.called_from_handlers:
+                    add(f"{fn.name}()", "server function", fn, file)
+        return errors
+
+    @staticmethod
+    def _guards_of(node: Any) -> tuple[Any, ...]:
+        return (node.auth, node.rate_limit, tuple(node.permissions))
 
     def _answers_requests(self, file_path: str, comp: ComponentDef) -> bool:
         pages_dir = self.config.pages_path
