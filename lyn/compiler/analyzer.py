@@ -16,7 +16,7 @@ from typing import Any
 
 from ..errors import CompileError
 from .flow import Base, Flow, Leaf, Reader, branches_as_ifs, in_scope, plain_assignments, stored_names
-from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode
+from .jsx_ast import AttrNode, ComponentNode, ElementNode, ExprNode, FragmentNode
 from .jsx_parser import JsxParser
 from .py_to_js import EXCEPTIONS
 
@@ -833,6 +833,7 @@ class Analyzer:
         if is_interactive:
             reader = Reader(self._jsx_nodes)
             branches_as_ifs(def_node.body, reader, [0])
+            self._meta_as_head(def_node)
             flow = Flow(def_node, [p.name for p in params], bases, reader, self._file, self._helpers)
             page_bindings = [PageBinding(kind=p.kind, tree=p.tree, line=p.line) for p in flow.pages]
             for lname, val in flow.final.items():
@@ -899,6 +900,26 @@ class Analyzer:
 
     def _is_bare_call(self, node: ast.AST, name: str) -> bool:
         return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+
+    def _meta_as_head(self, def_node: ast.FunctionDef) -> None:
+        """Page.meta(name, content) as Page.head(<meta name={name} content={content} />), which follows state."""
+        for node in ast.walk(def_node):
+            if not (isinstance(node, ast.Call) and self._is_page_call(node) and node.func.attr == "meta"):  # type: ignore[attr-defined]
+                continue
+            given = {**dict(zip(("name", "content", "property_attr"), node.args)), **{k.arg: k.value for k in node.keywords}}
+            as_property = given.pop("property_attr", ast.Constant(False))
+            if set(given) != {"name", "content"} or not isinstance(as_property, ast.Constant):
+                continue
+            names = {"name": "property" if as_property.value else "name", "content": "content"}
+            attrs = [
+                AttrNode(name=names[k], kind="expr", value=ast.unparse(v), line=node.lineno, col=node.col_offset + 1)
+                for k, v in sorted(given.items(), reverse=True)
+            ]
+            self._jsx_nodes.append(ElementNode(tag="meta", attrs=attrs, line=node.lineno, col=node.col_offset + 1))
+            markup = ast.Call(ast.Name("__lyn_jsx__", ast.Load()), [ast.Constant(len(self._jsx_nodes) - 1)], [])
+            node.func.attr, node.args, node.keywords = "head", [markup], []  # type: ignore[attr-defined]
+            ast.copy_location(markup, node)
+            ast.fix_missing_locations(node)
 
     def _is_page_call(self, node: ast.AST) -> bool:
         return (

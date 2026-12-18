@@ -258,6 +258,21 @@ class ConditionsFollowedTest(_Case):
         self.assertIn('<meta name="k" content="&quot;&lt;1">', heads[1])
         self.assertEqual(['name="odd"' in h for h in heads], [False, True, False])
 
+    def test_page_meta_follows_state(self) -> None:
+        app = self.app(component("""
+            n = state(start)
+            Page.meta("description", f'"{n}" & <items')
+            if n == 1:
+                Page.meta(name="og:title", content="one", property_attr=True)
+            return <p>INC</p>
+        """))
+        heads = [s["head"] for s in self.drive(app, "n=0", ["b"] * 2)]
+        self.assertEqual(
+            [re.findall(r'<meta name="description".*?>', h) for h in heads],
+            [[f'<meta name="description" content="&quot;{n}&quot; &amp; &lt;items">'] for n in range(3)],
+        )
+        self.assertEqual(['<meta property="og:title" content="one">' in h for h in heads], [False, True, False])
+
     def test_page_calls_after_a_return_apply_while_it_does_not(self) -> None:
         app = self.app(component("""
             n = state(start)
