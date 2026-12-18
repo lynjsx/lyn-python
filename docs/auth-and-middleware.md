@@ -80,7 +80,7 @@ OAuth.provider("okta", issuer="https://id.example.com", client_id="...", client_
 ```
 
 ```python
-from lyn import Auth, Db, OAuth
+from lyn import Auth, Db, OAuth, Response
 
 @route("/auth/{name}")
 def start(name: str):
