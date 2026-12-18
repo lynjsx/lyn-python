@@ -106,6 +106,11 @@ class AppTester:
             hdrs.update(headers)
         return self._dispatch("POST", path, headers=hdrs, body=json.dumps(data if data is not None else {}))
 
+    def post(self, path: str, form: dict[str, Any] | None = None, *, headers: dict[str, str] | None = None) -> TestResponse:
+        """Sends a form, as a browser does for `<form method="post">`."""
+        hdrs = {"Content-Type": "application/x-www-form-urlencoded", **(headers or {})}
+        return self._dispatch("POST", path, headers=hdrs, body=urlencode(form or {}, doseq=True))
+
     def put_json(self, path: str, data: Any = None, *, headers: dict[str, str] | None = None) -> TestResponse:
         hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
         if headers:
