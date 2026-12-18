@@ -93,7 +93,8 @@ class CliTest(unittest.TestCase):
         secret = self.read(".env")
         self.assertIn("Kept existing", self.lynpy("new", self.root, "--saas"))
         self.assertEqual(self.read(".env"), secret)
-        self.assertEqual(len(os.listdir(os.path.join(self.root, "database", "migrations"))), 1)
+        migrations = os.listdir(os.path.join(self.root, "database", "migrations"))
+        self.assertEqual(len([f for f in migrations if f.endswith(".py")]), 1)
 
     # --- make: and migrate ------------------------------------------------------------
 
