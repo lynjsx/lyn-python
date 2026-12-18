@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from lyn import Auth, Db, Live, Permissions
+from lyn import Auth, Db, Live, Permissions, Queue
 from lyn._dialects import placeholders
 from lyn.migrations import statements
 
@@ -464,6 +464,25 @@ class ServerCases(DatabaseCases):
         self.assertTrue(Db.in_transaction())
         self.conn.execute("ROLLBACK")
         self.assertEqual((Db.table("users").count(), Live.cursor()), (0, 0))
+
+    def test_queue_and_live_events_in_tables(self) -> None:
+        for name in ("_lyn_jobs", "_lyn_live_events"):
+            self.conn.execute(f"DROP TABLE IF EXISTS {self.conn.quote_ident(name)}")
+        self.addCleanup(Queue.reset)
+        Queue.use_database()
+        Live.use_database()
+        Live.channel("jobs")
+        Queue.define("echo", lambda payload, job: payload)
+        with Db.transaction():
+            first = Queue.dispatch("echo", {"text": "é" * 40_000}, unique_key="k" * 500)
+            self.assertEqual(Queue.dispatch("echo", unique_key="k" * 500), first)
+            Queue.manager()._with_key = lambda key, real=Queue.manager()._with_key, n=[]: (n.append(1), len(n) > 1 and real(key) or None)[1]
+            self.assertEqual(Queue.dispatch("echo", unique_key="k" * 500), first)
+            self.assertEqual(Live.cursor(), 0)
+        self.assertEqual(Queue.work_next()["result"], {"text": "é" * 40_000})
+        self.assertIsNone(Queue.work_next())
+        events = Live.events_since(0, ["jobs"])["events"]
+        self.assertEqual([e["payload"]["status"] for e in events], ["queued", "running", "completed"])
 
     def test_two_at_once_both_count(self) -> None:
         self.seed()

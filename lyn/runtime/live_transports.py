@@ -8,7 +8,6 @@ channels when None) and `recent(limit)`; ids only ever grow.
 from __future__ import annotations
 
 import json
-import threading
 import time
 from typing import Any
 
@@ -34,15 +33,14 @@ class DatabaseTransport:
         self._retention = int(retention)
         self._ready: Any = None
         self._last_prune = 0.0
-        self._lock = threading.Lock()
 
     def _conn(self) -> Any:
         from ..db import Db
 
         conn = Db.connection(self._name)
         if self._ready is not conn:
-            with self._lock:
-                Db.Schema(conn).create_missing(self.TABLE, self._columns)
+            Db.Schema(conn).create_missing(self.TABLE, self._columns)
+            if not conn.in_transaction():  # (a rollback would take the new table away again)
                 self._ready = conn
         return conn
 
