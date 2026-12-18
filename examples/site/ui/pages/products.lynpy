@@ -190,5 +190,6 @@ def Products():
                     ]}
                 </div>
             )}
+            <DeliveryQuote />
         </div>
     )

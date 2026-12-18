@@ -159,5 +159,6 @@ def Index():
                     for col in ["todo", "doing", "done"]
                 ]}
             </section>
+            <SizeCheck />
         </div>
     )

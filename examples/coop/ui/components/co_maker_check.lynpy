@@ -1,0 +1,24 @@
+def check_co_maker(amount: int) -> str:
+    return "This loan needs a co-maker" if amount >= 5000 else "No co-maker needed"
+
+
+# Asks the server with check_co_maker() and shows the answer: the if follows the state in the browser.
+def CoMakerCheck():
+    amount = state(1000)
+    answer = state("")
+
+    if answer != "":
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={lambda: (answer := "")}>Change</button>
+            </div>
+        )
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Co-maker check:</strong> {amount} to borrow
+            {" "}<button type="button" class="btn btn-sm" disabled={amount <= 1000} onClick={lambda: (amount := amount - 1000)}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={lambda: (amount := amount + 1000)}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={lambda: (answer := check_co_maker(amount))}>Ask the co-op</button>
+        </div>
+    )
