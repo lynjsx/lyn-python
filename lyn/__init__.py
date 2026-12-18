@@ -26,6 +26,7 @@ from .runtime.browser_runtime import BrowserRuntime
 from .runtime.component_context import ComponentContext
 from .runtime.context_store import ContextStore
 from .runtime.helpers import (
+    Query,
     auth,
     dispatch_job,
     emit_event,
@@ -74,6 +75,7 @@ __all__ = [
     "Storage",
     "Mail",
     "Middleware",
+    "Query",
     "middleware",
     "Auth",
     "OAuth",

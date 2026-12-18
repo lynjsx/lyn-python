@@ -44,3 +44,47 @@ jobs:
           python -m pip install tzdata
       - name: Tests
         run: python -m unittest discover -s tests
+
+  # The database and Redis tests that the job above skips, on real servers
+  servers:
+    name: PostgreSQL, MySQL, Redis
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: lyn
+          POSTGRES_DB: lyn_test
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: lyn
+          MYSQL_DATABASE: lyn_test
+        ports: ['3306:3306']
+        options: --health-cmd "mysqladmin ping -h 127.0.0.1 -plyn" --health-interval 5s --health-timeout 5s --health-retries 30
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      LYN_TEST_POSTGRES: host=127.0.0.1 port=5432 user=postgres password=lyn dbname=lyn_test
+      LYN_TEST_MYSQL: host=127.0.0.1 port=3306 user=root password=lyn database=lyn_test
+      LYN_TEST_REDIS: 127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install tzdata 'psycopg[binary]' psycopg2-binary pymysql cryptography
+      - name: Tests
+        run: |
+          for module in database live queue cli; do
+            python -m unittest discover -s tests -p "test_align_$module.py" || exit 1
+          done

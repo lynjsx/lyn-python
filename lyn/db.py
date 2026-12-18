@@ -262,6 +262,22 @@ class Connection:
             except Exception:
                 return False
 
+    def tables(self) -> list[str]:
+        """The names of the tables, SQLite's own left out (none for a driver that can't tell)."""
+        sql = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name"
+        if self._is_server:
+            schema = "current_schema()" if self.dialect == "postgres" else "database()"
+            sql = (
+                "SELECT table_name AS name FROM information_schema.tables "
+                f"WHERE table_schema = {schema} AND table_type = 'BASE TABLE' ORDER BY table_name"
+            )
+        try:
+            return [str(r["name"]) for r in self.query(sql)]
+        except Exception:
+            if self._is_server or self.native is None:
+                raise
+            return []
+
     def columns(self, name: str) -> list[dict[str, Any]]:
         clean = _IDENT_RE.sub("", str(name))
         if not clean:
@@ -495,6 +511,10 @@ class Db:
             cls._connections[key] = conn
             return conn
         raise DbError(f"No Lyn Db connection registered for '{key}'")
+
+    @classmethod
+    def connection_names(cls) -> list[str]:
+        return list(dict.fromkeys([*cls._connections, *cls._factories]))
 
     @classmethod
     def has_connection(cls, name: str = "default") -> bool:

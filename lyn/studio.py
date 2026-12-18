@@ -22,6 +22,7 @@ from .http.request import Request
 from .http.response import Response
 from .queue import Queue
 from .runtime.live_hub import LiveHub
+from .studio_database import DATABASE_JS, database_payload, migrate_response, table_response
 from .ui.studio import UI_CSS, UI_JS, UiStudioApi, demo_response
 from .version import VERSION
 
@@ -160,6 +161,15 @@ class Studio:
         if req.method == "POST" and sub == "/api/profiler/clear":
             self._profiler.clear()
             return Response.json({"ok": True})
+        if req.method == "GET" and sub == "/api/database":
+            return Response.json(database_payload(self._project.config.root))
+        if req.method == "GET" and sub == "/api/database/table":
+            page = req.query.get("page", "1")
+            return table_response(
+                req.query.get("connection", ""), req.query.get("table", ""), int(page) if page.isascii() and page.isdigit() else 1
+            )
+        if req.method == "POST" and sub == "/api/database/migrate":
+            return migrate_response(self._project.config.root)
         if req.method == "GET" and sub == "/api/queue":
             return Response.json(Queue.stats())
         return Response.json({"ok": False, "error": "Studio endpoint not found"}, status=404)
@@ -357,6 +367,7 @@ class Studio:
     <button class="top-nav" data-tab="routes">Routes &amp; RPC</button>
     <button class="top-nav" data-tab="live">Live Hub</button>
     <button class="top-nav" data-tab="queue">Jobs &amp; Queue</button>
+    <button class="top-nav" data-tab="database">Database</button>
     <button class="top-nav" data-tab="profiler">Profiler</button>
     <button class="top-nav" data-tab="diagnostics">Diagnostics</button>
     <button class="top-nav" data-tab="ui">UI Kit</button>
@@ -414,6 +425,7 @@ async function loadTab(tab, sub = null) {{
   if (tab === 'routes') return renderRoutes(sub || 'pages');
   if (tab === 'live') return renderLive(sub || 'channels');
   if (tab === 'queue') return renderQueue(sub || 'all');
+  if (tab === 'database') return renderDatabase(sub);
   if (tab === 'profiler') return renderProfiler(sub || 'all');
   if (tab === 'diagnostics') return renderDiagnostics(sub || 'check');
   if (tab === 'ui') return renderUi(sub || 'catalog');
@@ -516,6 +528,7 @@ async function renderDiagnostics(sub) {{
   setMain(`<h1>Compiler Diagnostics <span class="badge ${{d.ok?'b-get':'b-err'}}">${{d.ok?'0 PROBLEMS':d.errors.length+' ERROR(S)'}}</span></h1><div class="card"><div class="card-head"><span>Compiled .lynpy Files &amp; Tree-Shaken JS</span><span>${{d.files.length}} files</span></div><table><thead><tr><th>File</th><th>Components</th><th>Emitted JS</th><th>Modules</th><th>py Helpers</th></tr></thead><tbody>${{d.files.map(f=>`<tr><td><code>${{esc(f.file)}}</code></td><td>${{f.components.map(c=>`<span class="badge ${{c.interactive?'b-post':'b-get'}}">${{esc(c.name)}}</span>`).join(' ')||'<span class="muted">endpoints/helpers</span>'}}</td><td><code>${{f.jsBytes}} B</code></td><td>${{f.modules.map(m=>`<span class="badge b-attr">${{esc(m)}}</span>`).join('')||'—'}}</td><td>${{f.pyHelpers.map(h=>`<code>${{esc(h)}}</code>`).join(' ')||'—'}}</td></tr>`).join('')}}</tbody></table></div>`);
 }}
 {UI_JS}
+{DATABASE_JS}
 loadTab('overview', 'summary');
 </script>
 </body>

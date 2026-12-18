@@ -46,6 +46,8 @@ Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme supp
 - **Routes & Interactive RPC Playground**: Inspect pages, JSON endpoints, and invoke any registered Python Server Function with JSON arguments directly from the browser.
 - **Realtime Live Hub Monitor**: View authorized channel patterns, cursor position, recent events, and broadcast test notifications.
 - **Jobs & Queue Monitor**: Live counts of queued, running, completed, and failed jobs with percent progress.
+- **Database**: every connection's tables and their rows (columns that look like a password, token or secret are masked), and the
+  migrations, with a button that runs the pending ones.
 - **Live Request Profiler**: Recent HTTP/RPC requests with status codes and millisecond durations.
 - **Compiler Diagnostics (`lynpy check`)**: Per-file emitted JS byte sizes, runtime modules, and tree-shaken `__pe.py` helpers.
 - **UI Kit**: the built-in components (DataTable, Pagination, VirtualList, CrudPanel) with source and live demos,
