@@ -57,17 +57,24 @@ class LiveHub:
 
     @classmethod
     def authorized(cls, channel_name: str, user: Any = None) -> bool:
-        ch = str(channel_name)
+        guard = cls._guard_for(str(channel_name))
+        return guard is not None and cls._invoke_guard(guard, user, str(channel_name))
+
+    @classmethod
+    def has_channel(cls, channel_name: str) -> bool:
+        """Whether the app registered this channel, by its name or a pattern."""
+        return cls._guard_for(str(channel_name)) is not None
+
+    @classmethod
+    def _guard_for(cls, ch: str) -> Callable[..., Any] | None:
         with cls._lock:
             guards = dict(cls._guards)
         if ch in guards:
-            return cls._invoke_guard(guards[ch], user, ch)
+            return guards[ch]
         for pattern, guard in guards.items():
-            if "*" not in pattern:
-                continue
-            if re.fullmatch(re.escape(pattern).replace(r"\*", "[^:]+"), ch):
-                return cls._invoke_guard(guard, user, ch)
-        return False
+            if "*" in pattern and re.fullmatch(re.escape(pattern).replace(r"\*", "[^:]+"), ch):
+                return guard
+        return None
 
     @classmethod
     def notify(cls, channel_name: str, payload: Any = None) -> LiveEvent:

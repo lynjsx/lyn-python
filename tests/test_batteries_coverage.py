@@ -150,13 +150,15 @@ class DbCoverageTest(unittest.TestCase):
                 conn.table("items")
                 .select(["id", "name"], "score")
                 .where("score", ">", 10)
-                .where("name", "INVALID_OP", "b")
+                .where("name", "=", "b")
                 .limit(10)
                 .offset(0)
                 .get()
             )
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["name"], "b")
+            with self.assertRaises(DbError):  # an unknown operator is a mistake, not "="
+                conn.table("items").where("name", "INVALID_OP", "b")
             self.assertEqual(conn.table("items").where_in("id", []).get(), [])
             self.assertEqual(conn.table("items").where("id", 1).delete(), 1)
 

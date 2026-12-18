@@ -1,6 +1,6 @@
-"""Zero-dependency native SQLite3 database layer + pluggable DB-API 2.0 adapter,
-fluent Query Builder, lightweight Model base class with automatic LiveHub tracking/broadcasts,
-and forward-only SQL schema Migrator.
+"""`Db`: connections to SQLite (the standard library's sqlite3) and, through a DB-API 2.0 driver's own connection
+(`native=`), to PostgreSQL and MySQL/MariaDB. The query builder is in query.py, models in model.py, the schema builder
+in schema.py and migrations in migrations.py.
 """
 
 from __future__ import annotations
@@ -10,25 +10,28 @@ import os
 import re
 import sqlite3
 import threading
+from collections.abc import Mapping
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
+from . import _dialects
+from ._dialects import IDENT_RE as _IDENT_RE
+from ._dialects import DbError
+from .migrations import Migrator
+from .model import Model, belongs_to, has_many, has_one
+from .query import Query
 from .runtime.live_hub import LiveHub
+from .schema import Schema
 
-_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
-_ALLOWED_OPS = frozenset({"=", "!=", "<>", "<", "<=", ">", ">=", "LIKE", "IN"})
-_MISSING = object()
+__all__ = ["Connection", "Db", "DbError", "Migrator", "Model", "Query", "Schema"]
+
 # A statement that opens a transaction itself (`BEGIN`, `BEGIN IMMEDIATE`, `SAVEPOINT x`, `START TRANSACTION`)
 _OPENS_TX_RE = re.compile(r"^\s*(BEGIN|SAVEPOINT|START\s+TRANSACTION)\b", re.IGNORECASE)
 # A statement that ends a transaction by throwing its work away (`ROLLBACK`, not `ROLLBACK TO SAVEPOINT x`)
-_ROLLBACK_RE = re.compile(r"^\s*ROLLBACK\b(?!\s+(TRANSACTION\s+)?TO\b)", re.IGNORECASE)
+_ROLLBACK_RE = re.compile(r"^\s*ROLLBACK\b(?!\s+((TRANSACTION|WORK)\s+)?TO\b)", re.IGNORECASE)
+_COMMIT_RE = re.compile(r"^\s*(COMMIT|END)\b", re.IGNORECASE)
 
 log = logging.getLogger("lyn.db")
-
-
-class DbError(Exception):
-    """Raised on database configuration or execution errors."""
 
 
 class Connection:
@@ -38,22 +41,44 @@ class Connection:
         path: str = ":memory:",
         wal: bool = False,
         native: Any = None,
+        dialect: str | None = None,
+        paramstyle: str | None = None,
+        foreign_keys: bool = False,
     ) -> None:
+        """`native`: an open connection of a DB-API driver (psycopg, pymysql...). Its dialect ("postgres", "mysql",
+        "sqlite") and placeholder style are told from the driver; pass them for a wrapper. `foreign_keys`: SQLite
+        checks REFERENCES, and runs ON DELETE CASCADE, only on a connection that asks for it."""
         self.path = str(path)
         self.wal = bool(wal)
+        self.foreign_keys = bool(foreign_keys)
         self.native = native
+        found, style = _dialects.detect(native) if native is not None else ("sqlite", "qmark")
+        self.dialect = _dialects.dialect_name(dialect) if dialect else found
+        if paramstyle is None and dialect and self.dialect != found:
+            style = "qmark" if self.dialect == "sqlite" else "format"
+        self.paramstyle = str(paramstyle or style)
         self._conn: sqlite3.Connection | None = None
-        # Open transaction() blocks: 1 for the outermost, +1 for each nested one (a SAVEPOINT on SQLite)
+        # Open transaction() blocks: 1 for the outermost, +1 for each nested one (a SAVEPOINT)
         self._tx_depth: int = 0
         # after_commit() callbacks, one list per open transaction() level
         self._after_commit: list[list[Callable[[], Any]]] = []
         # after_commit() callbacks registered in a transaction begun with a raw `BEGIN` on this connection
         self._raw_tx_callbacks: list[Callable[[], Any]] = []
+        # On Postgres and MySQL: a raw `BEGIN` ran here and no COMMIT or ROLLBACK since (their drivers have no
+        # `in_transaction`)
+        self._raw_tx_open = False
+        # Tables written in the open transaction, whose live channels hear of it once it commits
+        self._changed_tables: list[set[str]] = []
         self._lock = threading.RLock()
         if native is None and self.path != ":memory:":
             parent = os.path.dirname(os.path.abspath(self.path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
+
+    @property
+    def _is_server(self) -> bool:
+        """PostgreSQL or MySQL, through a driver this class knows how to run transactions on."""
+        return self.native is not None and self.dialect != "sqlite"
 
     def _ensure_sqlite(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -61,29 +86,47 @@ class Connection:
             self._conn.row_factory = sqlite3.Row
             if self.wal and self.path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode = WAL;")
+            if self.foreign_keys:
+                self._conn.execute("PRAGMA foreign_keys = ON;")
         return self._conn
 
     def execute(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
-        return int(self._run(sql, params, "lastrowid"))
+        return int(self._run(sql, params, lambda cur: getattr(cur, "lastrowid", 0)) or 0)
 
     def execute_rowcount(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
-        return int(self._run(sql, params, "rowcount"))
+        return int(self._run(sql, params, lambda cur: getattr(cur, "rowcount", 0)) or 0)
 
-    def _run(self, sql: str, params: list[Any] | tuple[Any, ...], result: str) -> int:
+    def insert(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> Any:
+        """Runs an INSERT of one row and returns the id the database gave it (0 when the table has none)."""
+        if not (self._is_server and self.dialect == "postgres"):
+            return self.execute(sql, params)
+
+        def new_id(cur: Any) -> Any:
+            rows = self._rows(cur)
+            return (rows[0].get("id") if rows else None) or 0
+
+        return self._run(f"{sql} RETURNING *", params, new_id)
+
+    def _run(self, sql: str, params: list[Any] | tuple[Any, ...], result: Callable[[Any], Any]) -> Any:
         with self._lock:
             was_open = self._driver_in_transaction()
             if self.native is not None:
-                cur = self.native.cursor()
-                cur.execute(sql, tuple(params))
+                cur = self._native_execute(sql, params, was_open)
+                value = result(cur)
                 # Inside transaction() the commit waits for the end of the block, so the block stays atomic.
                 if self._should_commit(sql, was_open) and hasattr(self.native, "commit"):
                     self.native.commit()
             else:
                 conn = self._ensure_sqlite()
                 cur = conn.execute(sql, tuple(params))
+                value = result(cur)
                 if self._should_commit(sql, was_open):
                     conn.commit()
-            value = int(getattr(cur, result, 0) or 0)
+            if self._is_server and self._tx_depth == 0:
+                if _OPENS_TX_RE.match(sql):
+                    self._raw_tx_open = True
+                elif _COMMIT_RE.match(sql) or _ROLLBACK_RE.match(sql):
+                    self._raw_tx_open = False
             if was_open and self._tx_depth == 0 and not self._driver_in_transaction():
                 # This statement ended a transaction begun with a raw `BEGIN`: its after_commit() callbacks run now,
                 # unless it was a ROLLBACK
@@ -92,12 +135,37 @@ class Connection:
                     self._run_callbacks(callbacks)
             return value
 
+    def _native_execute(self, sql: str, params: list[Any] | tuple[Any, ...], was_open: bool) -> Any:
+        cur = self.native.cursor()
+        if not self._is_server:
+            # (an unknown driver is called as SQLite's: `?`, and always with parameters)
+            cur.execute(_dialects.placeholders(sql, self.dialect, self.paramstyle) if params else sql, tuple(params))
+            return cur
+        try:
+            if params:
+                cur.execute(_dialects.placeholders(sql, self.dialect, self.paramstyle), tuple(params))
+            else:
+                cur.execute(_dialects.placeholders(sql, self.dialect, "none"))
+        except Exception:
+            if self._tx_depth == 0 and not was_open:
+                # Postgres refuses every further statement until the failed one's transaction is over
+                self.native.rollback()
+            raise
+        return cur
+
+    @staticmethod
+    def _rows(cur: Any) -> list[dict[str, Any]]:
+        if not cur.description:
+            return []
+        cols = [d[0] for d in cur.description]
+        return [dict(row) if isinstance(row, Mapping) else dict(zip(cols, row)) for row in cur.fetchall()]
+
     def _should_commit(self, sql: str, was_open: bool) -> bool:
         """Whether a statement run outside transaction() is committed at once (autocommit).
 
         Not inside transaction(), and not in a transaction begun with a raw `BEGIN` on this connection (nor the
-        `BEGIN` itself), which the caller ends with its own COMMIT or ROLLBACK. A driver that doesn't say whether a
-        transaction is open (`in_transaction`) keeps committing after every statement.
+        `BEGIN` itself), which the caller ends with its own COMMIT or ROLLBACK. An unknown driver that doesn't say
+        whether a transaction is open (`in_transaction`) keeps committing after every statement.
         """
         if self._tx_depth > 0 or was_open:
             return False
@@ -105,13 +173,20 @@ class Connection:
 
     def _driver_reports_transactions(self) -> bool:
         target = self.native if self.native is not None else self._conn
-        return target is not None and isinstance(getattr(target, "in_transaction", None), bool)
+        return self._is_server or (target is not None and isinstance(getattr(target, "in_transaction", None), bool))
 
     def _driver_in_transaction(self) -> bool:
         """The driver's own flag: True in a transaction begun on the connection directly, too (`in_transaction`,
-        as sqlite3 has it). False for a driver without one."""
+        as sqlite3 has it). On Postgres and MySQL, whether a raw `BEGIN` ran here."""
+        if self._is_server:
+            return self._raw_tx_open
         target = self.native if self.native is not None else self._conn
         return target is not None and getattr(target, "in_transaction", False) is True
+
+    def _driver_autocommit(self) -> bool:
+        get = getattr(self.native, "get_autocommit", None)
+        value = get() if callable(get) else getattr(self.native, "autocommit", False)
+        return value is True or value == 1 and isinstance(value, int)
 
     def in_transaction(self) -> bool:
         """Whether a transaction is open: a transaction() block (at any nesting level), or one begun on the
@@ -142,6 +217,20 @@ class Connection:
                 return
         self._run_callbacks([callback])
 
+    def table_changed(self, table: str) -> None:
+        """Tells the live() subscribers of the channel named after a table that its rows changed: once the open
+        transaction has committed, once for each table, and only when the app registered that channel. (The query
+        builder calls it after every write.)"""
+        if not LiveHub.has_channel(table):
+            return
+        with self._lock:
+            if self._tx_depth > 0:
+                pending = self._changed_tables[-1]
+                if table in pending:
+                    return
+                pending.add(table)
+        self.after_commit(lambda: LiveHub.notify(table))
+
     @staticmethod
     def _run_callbacks(callbacks: list[Callable[[], Any]]) -> None:
         for cb in callbacks:
@@ -161,6 +250,10 @@ class Connection:
                     (clean,),
                 )
                 return row is not None
+            if self._is_server:
+                schema = "current_schema()" if self.dialect == "postgres" else "database()"
+                sql = f"SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = {schema} AND table_name = ?"
+                return bool(self.query(sql, (clean,)))
             try:
                 cur = self.native.cursor()
                 cur.execute(f"SELECT 1 FROM {self.quote_ident(clean)} LIMIT 0")
@@ -177,6 +270,14 @@ class Connection:
             if self.native is None:
                 rows = self.query(f"PRAGMA table_info({self.quote_ident(clean)})")
                 return [{"name": str(r.get("name", "")), "type": str(r.get("type", ""))} for r in rows]
+            if self._is_server:
+                schema = "current_schema()" if self.dialect == "postgres" else "database()"
+                rows = self.query(
+                    "SELECT column_name AS name, data_type AS type FROM information_schema.columns "
+                    f"WHERE table_schema = {schema} AND table_name = ? ORDER BY ordinal_position",
+                    (clean,),
+                )
+                return [{"name": str(r["name"]), "type": str(r["type"])} for r in rows]
             try:
                 cur = self.native.cursor()
                 cur.execute(f"SELECT * FROM {self.quote_ident(clean)} LIMIT 0")
@@ -186,11 +287,12 @@ class Connection:
 
     def query(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         with self._lock:
+            if self._is_server:
+                # Outside a transaction, its own end too: a driver that opens one for a SELECT would keep it open, and
+                # MySQL would go on reading the rows as they were then
+                return self._run(sql, params, self._rows)
             if self.native is not None:
-                cur = self.native.cursor()
-                cur.execute(sql, tuple(params))
-                cols = [d[0] for d in (cur.description or [])]
-                return [dict(zip(cols, row)) for row in cur.fetchall()]
+                return self._rows(self._native_execute(sql, params, False))
 
             conn = self._ensure_sqlite()
             cur = conn.execute(sql, tuple(params))
@@ -204,11 +306,14 @@ class Connection:
     def transaction(self, *, immediate: bool = False) -> Iterator[Connection]:
         """Runs the block in a transaction: COMMIT at the end, ROLLBACK if it raises.
 
-        A nested block is a SAVEPOINT on SQLite, so its own failure rolls back only its writes. On a DB-API
-        (`native`) connection a nested block is part of the outer transaction, which commits or rolls back as a
-        whole. after_commit() callbacks run once the outermost block has committed.
+        A nested block is a SAVEPOINT, so its own failure rolls back only its writes (on a `native` connection of
+        an unknown driver it is part of the outer transaction instead). after_commit() callbacks run once the
+        outermost block has committed. `immediate` takes SQLite's write lock at once.
         """
         with self._lock:
+            if self._is_server:
+                yield from self._server_transaction()
+                return
             if self.native is not None:
                 if self._tx_depth > 0:
                     # Nested block: part of the outer transaction, which commits or rolls back as a whole, so its
@@ -238,7 +343,7 @@ class Connection:
 
             conn = self._ensure_sqlite()
             if self._tx_depth > 0 or self._driver_in_transaction():
-                yield from self._savepoint(conn)
+                yield from self._savepoint(conn.execute)
                 return
             prev_iso = conn.isolation_level
             conn.isolation_level = None
@@ -261,24 +366,52 @@ class Connection:
             if committed:
                 self._run_callbacks(callbacks)
 
-    def _savepoint(self, conn: sqlite3.Connection) -> Iterator[Connection]:
-        """A nested transaction() on SQLite: inside another block, or in a transaction begun with a raw `BEGIN`."""
+    def _server_transaction(self) -> Iterator[Connection]:
+        def run(sql: str) -> None:
+            self.native.cursor().execute(sql)
+
+        if self._tx_depth > 0 or self._raw_tx_open:
+            yield from self._savepoint(run)
+            return
+        # A driver in autocommit mode takes BEGIN and COMMIT as statements; another one began with the first statement
+        explicit = self._driver_autocommit()
+        self._enter_level()
+        committed = False
+        try:
+            if explicit:
+                run("BEGIN")
+            yield self
+            run("COMMIT") if explicit else self.native.commit()
+            committed = True
+        except BaseException:
+            try:
+                run("ROLLBACK") if explicit else self.native.rollback()
+            except Exception:
+                pass  # (the connection is gone: the first error says it)
+            raise
+        finally:
+            callbacks = self._leave_level(keep=False)
+        if committed:
+            self._run_callbacks(callbacks)
+
+    def _savepoint(self, run: Callable[[str], Any]) -> Iterator[Connection]:
+        """A nested transaction(): inside another block, or in a transaction begun with a raw `BEGIN`."""
         # isolation_level is left alone: setting it commits an open transaction on older Pythons, and sqlite3 runs
         # SAVEPOINT / RELEASE as written either way
         name = f"lyn_sp_{self._tx_depth + 1}"
-        conn.execute(f"SAVEPOINT {name}")
+        run(f"SAVEPOINT {name}")
         self._enter_level()
         try:
             yield self
         except BaseException:
             self._leave_level(keep=False)  # its writes are undone, so its callbacks never run
             try:
-                conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
-                conn.execute(f"RELEASE SAVEPOINT {name}")
+                run(f"ROLLBACK TO SAVEPOINT {name}")
+                run(f"RELEASE SAVEPOINT {name}")
             except Exception:
                 pass
             raise
-        conn.execute(f"RELEASE SAVEPOINT {name}")
+        run(f"RELEASE SAVEPOINT {name}")
         callbacks = self._leave_level(keep=False)
         # Released: its callbacks now wait for the transaction around it
         if self._tx_depth > 0:
@@ -291,11 +424,14 @@ class Connection:
     def _enter_level(self) -> None:
         self._tx_depth += 1
         self._after_commit.append([])
+        self._changed_tables.append(set())
 
     def _leave_level(self, *, keep: bool) -> list[Callable[[], Any]]:
         """Closes the innermost level and returns its callbacks; `keep` hands them to the level around it."""
         self._tx_depth -= 1
         callbacks = self._after_commit.pop() if self._after_commit else []
+        if self._changed_tables:
+            self._changed_tables.pop()
         if keep and self._after_commit:
             self._after_commit[-1].extend(callbacks)
             return []
@@ -305,7 +441,7 @@ class Connection:
         return Query(self, str(name))
 
     def quote_ident(self, name: str) -> str:
-        return f'"{_IDENT_RE.sub("", str(name))}"'
+        return _dialects.quote(name, self.dialect)
 
     def close(self) -> None:
         with self._lock:
@@ -315,250 +451,16 @@ class Connection:
                 self._conn = None
 
 
-class Query:
-    def __init__(self, conn: Connection, table: str) -> None:
-        self._conn = conn
-        self._table = table
-        self._cols: list[str] = ["*"]
-        self._wheres: list[str] = []
-        self._params: list[Any] = []
-        self._orders: list[str] = []
-        self._limit_val: int | None = None
-        self._offset_val: int | None = None
-
-    def select(self, *cols: str) -> Query:
-        flat: list[str] = []
-        for c in cols:
-            if isinstance(c, (list, tuple)):
-                flat.extend(str(x) for x in c)
-            else:
-                flat.append(str(c))
-        if flat:
-            self._cols = flat
-        return self
-
-    def where(self, col: str, op_or_val: Any, val: Any = _MISSING) -> Query:
-        qcol = self._conn.quote_ident(col)
-        if val is _MISSING:
-            self._wheres.append(f"{qcol} = ?")
-            self._params.append(op_or_val)
-        else:
-            op = str(op_or_val).upper()
-            if op not in _ALLOWED_OPS:
-                op = "="
-            if op == "IN" and isinstance(val, (list, tuple)):
-                if not val:
-                    self._wheres.append("1 = 0")
-                else:
-                    qs = ", ".join("?" for _ in val)
-                    self._wheres.append(f"{qcol} IN ({qs})")
-                    self._params.extend(val)
-            else:
-                self._wheres.append(f"{qcol} {op} ?")
-                self._params.append(val)
-        return self
-
-    def where_in(self, col: str, values: list[Any] | tuple[Any, ...]) -> Query:
-        return self.where(col, "IN", list(values))
-
-    def order_by(self, col: str, direction: str = "asc") -> Query:
-        d = "DESC" if str(direction).upper() == "DESC" else "ASC"
-        self._orders.append(f"{self._conn.quote_ident(col)} {d}")
-        return self
-
-    def limit(self, n: int) -> Query:
-        self._limit_val = int(n)
-        return self
-
-    def offset(self, n: int) -> Query:
-        self._offset_val = int(n)
-        return self
-
-    def get(self) -> list[dict[str, Any]]:
-        LiveHub.record_read(self._table)
-        return self._conn.query(self._build_select_sql(), self._params)
-
-    def first(self) -> dict[str, Any] | None:
-        rows = self.limit(1).get()
-        return rows[0] if rows else None
-
-    def count(self) -> int:
-        LiveHub.record_read(self._table)
-        sql = f"SELECT COUNT(*) AS cnt FROM {self._conn.quote_ident(self._table)}"
-        if self._wheres:
-            sql += " WHERE " + " AND ".join(self._wheres)
-        row = self._conn.query_one(sql, self._params)
-        return int(row["cnt"]) if row else 0
-
-    def exists(self) -> bool:
-        return self.count() > 0
-
-    def insert(self, attrs: dict[str, Any]) -> int:
-        cols = ", ".join(self._conn.quote_ident(k) for k in attrs.keys())
-        vals = list(attrs.values())
-        qs = ", ".join("?" for _ in vals)
-        sql = f"INSERT INTO {self._conn.quote_ident(self._table)} ({cols}) VALUES ({qs})"
-        return self._conn.execute(sql, vals)
-
-    def update(self, attrs: dict[str, Any]) -> None:
-        sets = ", ".join(f"{self._conn.quote_ident(k)} = ?" for k in attrs.keys())
-        sql = f"UPDATE {self._conn.quote_ident(self._table)} SET {sets}"
-        if self._wheres:
-            sql += " WHERE " + " AND ".join(self._wheres)
-        self._conn.execute(sql, list(attrs.values()) + self._params)
-
-    def delete(self) -> int:
-        sql = f"DELETE FROM {self._conn.quote_ident(self._table)}"
-        if self._wheres:
-            sql += " WHERE " + " AND ".join(self._wheres)
-        return self._conn.execute_rowcount(sql, self._params)
-
-    def _build_select_sql(self) -> str:
-        select_list = ", ".join("*" if c == "*" else self._conn.quote_ident(c) for c in self._cols)
-        sql = f"SELECT {select_list} FROM {self._conn.quote_ident(self._table)}"
-        if self._wheres:
-            sql += " WHERE " + " AND ".join(self._wheres)
-        if self._orders:
-            sql += " ORDER BY " + ", ".join(self._orders)
-        if self._limit_val is not None:
-            sql += f" LIMIT {self._limit_val}"
-        if self._offset_val is not None:
-            sql += f" OFFSET {self._offset_val}"
-        return sql
-
-
-class Model:
-    """Lightweight ActiveRecord-style Model with automatic LiveHub read-tracking & mutation broadcasts."""
-
-    table_name: str = ""
-    live_channel: str | None = None
-    connection_name: str = "default"
-    # Columns create()/update_by_id() may write from a dict. Set this (or `guarded`) on every model.
-    fillable: tuple[str, ...] | list[str] | None = None
-    # Columns create()/update_by_id() never write from a dict. "*" (the default) refuses every column, so a
-    # model that sets neither list can't be written from a request by mistake; `guarded = ()` opens it fully.
-    guarded: tuple[str, ...] | list[str] = ("*",)
-
-    @classmethod
-    def _assignable(cls, attrs: dict[str, Any]) -> dict[str, Any]:
-        """`attrs` checked against `fillable` / `guarded`, by the column name each key really writes.
-
-        Keys are compared after the same clean-up `quote_ident` applies, so `" is_admin"` or `"is-admin"` count as
-        `is_admin`. A refused key raises DbError rather than being dropped without a word.
-        """
-        if not isinstance(attrs, dict):
-            raise DbError("Model attributes must be a dict")
-        guarded = {_IDENT_RE.sub("", str(c)).lower() if c != "*" else "*" for c in (cls.guarded or ())}
-        fillable = None if cls.fillable is None else {_IDENT_RE.sub("", str(c)).lower() for c in cls.fillable}
-        if fillable is None and "*" in guarded:
-            raise DbError(
-                f"{cls.__name__} sets neither `fillable` nor `guarded`: list the columns create()/update_by_id() "
-                "may write in `fillable` (or set `guarded = ()` to allow every column)"
-            )
-        out: dict[str, Any] = {}
-        seen: set[str] = set()
-        for key, val in attrs.items():
-            col = _IDENT_RE.sub("", str(key))
-            low = col.lower()
-            if not col:
-                raise DbError(f"Invalid column name {key!r}")
-            if low in seen:
-                raise DbError(f"Column '{col}' given twice")
-            if low in guarded or (fillable is not None and low not in fillable):
-                raise DbError(f"Column '{col}' is not mass-assignable on {cls.__name__}")
-            seen.add(low)
-            out[col] = val
-        return out
-
-    @classmethod
-    def _table(cls) -> str:
-        return cls.table_name or f"{cls.__name__.lower()}s"
-
-    @classmethod
-    def query(cls) -> Query:
-        return Db.table(cls._table(), connection=cls.connection_name)
-
-    @classmethod
-    def all(cls) -> list[dict[str, Any]]:
-        if cls.live_channel:
-            LiveHub.record_read(cls.live_channel)
-        return cls.query().get()
-
-    @classmethod
-    def find(cls, row_id: Any) -> dict[str, Any] | None:
-        if cls.live_channel:
-            LiveHub.record_read(cls.live_channel)
-        return cls.query().where("id", row_id).first()
-
-    @classmethod
-    def where(cls, col: str, op_or_val: Any, val: Any = _MISSING) -> Query:
-        if cls.live_channel:
-            LiveHub.record_read(cls.live_channel)
-        return cls.query().where(col, op_or_val, val)
-
-    @classmethod
-    def create(cls, attrs: dict[str, Any]) -> dict[str, Any]:
-        attrs = cls._assignable(attrs)
-        row_id = cls.query().insert(attrs)
-        cls._broadcast("create", row_id)
-        found = cls.find(row_id) if row_id else None
-        return found if found is not None else dict(attrs)
-
-    @classmethod
-    def update_by_id(cls, row_id: Any, attrs: dict[str, Any]) -> dict[str, Any] | None:
-        attrs = cls._assignable(attrs)
-        cls.query().where("id", row_id).update(attrs)
-        cls._broadcast("update", row_id)
-        return cls.find(row_id)
-
-    @classmethod
-    def destroy(cls, row_id: Any) -> bool:
-        cls.query().where("id", row_id).delete()
-        cls._broadcast("delete", row_id)
-        return True
-
-    @classmethod
-    def _broadcast(cls, action: str, row_id: Any) -> None:
-        if not cls.live_channel:
-            return
-        channel, payload = cls.live_channel, {"action": action, "id": row_id}
-        # Inside a transaction the write isn't visible yet (and may roll back): notify once it has committed
-        Db.connection(cls.connection_name).after_commit(lambda: LiveHub.notify(channel, payload))
-
-
-class Migrator:
-    """Forward-only SQL schema migrator tracked in `_lyn_migrations`."""
-
-    def __init__(self, conn: Connection | None = None) -> None:
-        self._conn = conn or Db.connection()
-
-    def run(self, migrations: dict[str, str] | list[tuple[str, str]]) -> list[str]:
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS _lyn_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
-        )
-        applied = {r["name"] for r in self._conn.query("SELECT name FROM _lyn_migrations")}
-        items = migrations.items() if isinstance(migrations, dict) else migrations
-        ran: list[str] = []
-        for name, sql in items:
-            mname = str(name)
-            if mname in applied:
-                continue
-            self._conn.execute(sql)
-            now_iso = datetime.now(timezone.utc).isoformat()
-            self._conn.execute(
-                "INSERT INTO _lyn_migrations (name, applied_at) VALUES (?, ?)",
-                (mname, now_iso),
-            )
-            ran.append(mname)
-        return ran
-
-
 class Db:
     Error = DbError
     Connection = Connection
     Query = Query
     Model = Model
     Migrator = Migrator
+    Schema = Schema
+    belongs_to = staticmethod(belongs_to)
+    has_one = staticmethod(has_one)
+    has_many = staticmethod(has_many)
 
     _factories: dict[str, Callable[[], Connection]] = {}
     _connections: dict[str, Connection] = {}
@@ -576,8 +478,10 @@ class Db:
         name: str = "default",
         wal: bool = False,
         native: Any = None,
+        dialect: str | None = None,
+        foreign_keys: bool = False,
     ) -> Connection:
-        conn = Connection(path=path, wal=wal, native=native)
+        conn = Connection(path=path, wal=wal, native=native, dialect=dialect, foreign_keys=foreign_keys)
         cls._connections[str(name)] = conn
         return conn
 
@@ -621,6 +525,15 @@ class Db:
         key = str(name)
         conn = cls._connections.get(key)
         return conn is not None and conn.in_transaction()
+
+    @classmethod
+    def transaction(cls, *, immediate: bool = False, connection: str = "default") -> Any:
+        """`with Db.transaction(): ...`: all of the block's writes, or none (see Connection.transaction)."""
+        return cls.connection(connection).transaction(immediate=immediate)
+
+    @classmethod
+    def schema(cls, connection: str = "default") -> Schema:
+        return Schema(cls.connection(connection))
 
     @classmethod
     def table(cls, table_name: str, *, connection: str = "default") -> Query:
