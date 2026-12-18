@@ -10,8 +10,9 @@ import re
 import signal
 import sys
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from .compiler.file_compiler import FileCompiler
 from .config import Config
@@ -412,24 +413,28 @@ class Cli:
             print(f"Processed {len(Queue.work_all())} job(s).")
             return 0
         print("Lyn Python queue worker started (Ctrl+C to stop)...", flush=True)
-        stopping = self._stop_flag()
-        Queue.work(stop=stopping.is_set)
+        with self._stopping() as stopping:
+            Queue.work(stop=stopping.is_set)
         print("Worker stopped.")
         return 0
 
     @staticmethod
-    def _stop_flag() -> threading.Event:
-        """Set at the first SIGTERM or Ctrl+C, so that the job that runs is finished; a second one stops at once."""
+    @contextmanager
+    def _stopping() -> Iterator[threading.Event]:
+        """An event set at the first SIGTERM or Ctrl+C, so that the job that runs is finished; a second one stops at once."""
         stopping = threading.Event()
 
         def stop(signum: int, _frame: Any) -> None:
             stopping.set()
             signal.signal(signum, signal.SIG_DFL)
 
-        if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGTERM, signal.SIGINT):
-                signal.signal(signum, stop)
-        return stopping
+        main = threading.current_thread() is threading.main_thread()
+        before = {signum: signal.signal(signum, stop) for signum in (signal.SIGTERM, signal.SIGINT)} if main else {}
+        try:
+            yield stopping
+        finally:
+            for signum, handler in before.items():
+                signal.signal(signum, handler)
 
     def _cmd_queue_status(self) -> int:
         target, _, opts = self._target()
@@ -472,8 +477,8 @@ class Cli:
         target, _, _opts = self._target()
         Project.from_config(target)
         print(f"Lyn Python scheduler started: {len(Schedule.tasks())} task(s), checked every minute (Ctrl+C to stop)...", flush=True)
-        stopping = self._stop_flag()
-        Schedule.work(stop=stopping.is_set, sleep=stopping.wait)
+        with self._stopping() as stopping:
+            Schedule.work(stop=stopping.is_set, sleep=stopping.wait)
         print("Scheduler stopped.")
         return 0
 

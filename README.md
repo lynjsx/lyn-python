@@ -60,16 +60,16 @@ lynpy serve
 | **UI & Islands** | `Compiler` + `BrowserRuntime` | Built-in `ast` parser, 0 B JS when static, zero `async`/`await`, tree-shaken `__pe.py`, comprehensions, f-strings, HTML5 DnD, reactive `Page.*`, `z_index` |
 | **UI Components** | `lyn.ui.UiKit` | Built-in `DataTable`, `Pagination`, `VirtualList`, `CrudPanel` (`lynpy ui:add`), shareable `.lyn-ui.json` bundles (`ui:export`, `ui:install`) |
 | **Config & `.env`** | `lyn.Env` | Zero-dep `.env` loader (`Env.load`, `Env.get`, `Env.int`, `Env.float`, `Env.bool`, `Env.require`) |
-| **Database & ORM** | `lyn.Db` | Native stdlib `sqlite3` + pluggable DB-API 2.0 (PostgreSQL/MySQL), lazy `Db.register`, opt-in WAL, `Query`, `Model` with `live_channel`, `Migrator` |
+| **Database & ORM** | `lyn.Db` | Native stdlib `sqlite3` + PostgreSQL and MySQL through `psycopg` / `pymysql`, joins, upsert, `Model` with relations, casts and `live_channel`, schema builder, migration files with rollback (`lynpy migrate`), `lynpy make:crud` |
 | **Cache & Redis** | `lyn.Cache` | `MemoryStore`, `FileStore`, and pure-Python TCP RESP2 `RedisStore` (`remember`, `increment`, TTL) |
-| **Durable Queue** | `lyn.Queue` | Retries + exponential backoff, `unique_key` dedup, dead-letter recovery, live `job.progress(pct, msg)` → `live(f"job:{id}", job_progress(id))` |
-| **Cron Scheduler** | `lyn.Schedule` | 5-field cron matcher (`every_minute`, `hourly`, `daily_at`, `weekly`, `lynpy schedule:run`) |
-| **Storage & S3/R2** | `lyn.Storage` | `LocalDisk` (HMAC temp URLs) + pure-Python AWS SigV4 `S3Disk` (`put`, `get`, `delete`, `signed_url`) |
-| **Mailer** | `lyn.Mail` | `.lynpy` component HTML emails (`deliver_component`), `ArrayDriver`, `LogDriver`, stdlib `smtplib` `SmtpDriver` |
-| **Auth & Security** | `lyn.Auth`, `lyn.Permissions` | `hashlib.pbkdf2_hmac` passwords, HMAC-SHA256 signed sessions, CSRF, OAuth 2.0 PKCE S256, session/CORS/security middlewares, granular RBAC (`Auth.can` delegation) |
+| **Durable Queue** | `lyn.Queue` | Retries + exponential backoff, `unique_key` dedup, priorities, leases, `Queue.use_database()`, dead-letter recovery, live `job.progress(pct, msg)` → `live(f"job:{id}", job_progress(id))` |
+| **Cron Scheduler** | `lyn.Schedule` | 5-field cron matcher (`every_minute`, `hourly`, `daily_at`, `weekly`), timezones, overlap locks, `lynpy schedule:run` and `schedule:work` |
+| **Storage & S3/R2** | `lyn.Storage` | `LocalDisk` (HMAC temp URLs) + pure-Python AWS SigV4 `S3Disk` (`put`, `get`, `list`, `delete`, `signed_url`), `file.store()` |
+| **Mailer** | `lyn.Mail` | `.lynpy` component HTML emails (`deliver_component`), `ArrayDriver`, `LogDriver`, stdlib `smtplib` `SmtpDriver`, `HttpApiDriver` (Resend, Postmark, Mailgun), `Mail.queue()` |
+| **Auth & Security** | `lyn.Auth`, `lyn.Permissions` | `hashlib.pbkdf2_hmac` passwords, HMAC-SHA256 signed sessions, `Auth.attempt()`, Bearer tokens, CSRF, sign-in with GitHub, Google, Discord, Microsoft and OpenID Connect (`OAuth`), named middleware, session/CORS/security middlewares, granular RBAC (`Auth.can` delegation) |
 | **Admin Console & RBAC** | `lyn.Admin`, `lyn.Permissions` | Built-in `/_lyn/admin` (9 typed renderers, CSV Import/Export, Login + Localhost Admin Picker, SVG-only icons, fixed 9-guide Docs dock, Access Control tab) & Permission Objects (`<div permission="key">`, `isAllowed`/`is_allowed`, Roles & User Groups) |
-| **Realtime & Mesh** | `LiveHub`, `Events`, `Service` | Multiplexed ETag 304 + SSE `live()`, Domain Events, HMAC-signed microservice RPCs & `--split` |
-| **DX & Frameworks** | `Studio`, `HMR`, `LspServer`, `AppTester` | State-preserving HMR (`/_lyn/hmr` SSE push + JSON poll fallback, CSS hot-swap, compile error overlay, off in prod), Lyn Studio (`/_lyn/studio`), LSP 3.17 (`lynpy lsp`), `AppTester`, native **WSGI**, **ASGI**, **FastAPI**, **Flask**, and **Django** |
+| **Realtime & Mesh** | `LiveHub`, `Events`, `Service` | Multiplexed ETag 304 + SSE `live()` across processes (`Live.use_database()`, `use_redis()`), Domain Events, HMAC-signed microservice RPCs & `--split` |
+| **DX & Frameworks** | `Studio`, `HMR`, `LspServer`, `AppTester` | State-preserving HMR (`/_lyn/hmr` SSE push + JSON poll fallback, CSS hot-swap, compile error overlay, off in prod), Lyn Studio (`/_lyn/studio`), LSP 3.17 (`lynpy lsp`), `AppTester` with a headless browser, native **WSGI**, **ASGI**, **FastAPI**, **Flask**, and **Django** |
 
 ## Application Admin Console (`/_lyn/admin`) & Granular RBAC
 

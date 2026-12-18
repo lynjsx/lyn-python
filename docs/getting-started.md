@@ -22,6 +22,12 @@ cd my-app
 lynpy serve
 ```
 
+```bash
+lynpy new my-saas --preset=saas     # with a database, sign-up and sign-in (or --preset=api)
+lynpy migrate my-saas
+lynpy serve my-saas
+```
+
 Open:
 - App: `http://127.0.0.1:8080/` (with state-preserving HMR over SSE push, CSS hot-swap, and compile-error overlay — pass `--no-hot` to disable)
 - Lyn Studio: `http://127.0.0.1:8080/_lyn/studio`
@@ -35,6 +41,7 @@ Open:
 my-app/
 ├── lyn.json
 ├── bootstrap.py          # Optional startup hook (DB, Live channels, Queue handlers)
+├── database/migrations/  # Optional: lynpy make:migration, lynpy migrate
 ├── public/
 │   └── style.css
 └── ui/
@@ -76,6 +83,8 @@ my-app/
 | `max_live_streams_per_client` | `20` | The same for one client address (an IPv6 /64 network); more get HTTP 429 |
 | `security_headers` | see below | Headers added to every response that doesn't set its own: `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`. Set one to `null` to leave it out (for example COOP, for an OAuth popup) |
 | `hsts` | production only | `Strict-Transport-Security` on HTTPS responses: `null` sends `max-age=31536000` in production, `false` never, `true` or a value always |
+| `middleware` | `[]` | Names of [middleware](endpoints.md#named-middleware-for-pages-endpoints-and-server-functions) that run around every request |
+| `rpc_origins` | `[]` | Other origins (`https://app.example`) whose pages may call server functions |
 | `trusted_proxies` | `LYN_TRUSTED_PROXIES` | Reverse proxies (addresses or CIDR ranges) whose `X-Forwarded-For` names the client (`Request.client_ip`, rate limits). With none, the socket peer is the client and the header is ignored |
 
 ## Environment Variables (`lyn.Env`)

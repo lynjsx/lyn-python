@@ -2,6 +2,14 @@
 
 `lyn-python` runs standalone with `lynpy serve` or embeds cleanly into any Python web server or framework with **zero extra dependencies**.
 
+```bash
+lynpy build                                                  # checks the app, writes wsgi.py and asgi.py
+LYN_ENV=production gunicorn wsgi:application -w 4 -b 0.0.0.0:8000
+```
+
+With more than one process, share what they keep: `Queue.use_database()`, `Live.use_database()` (or `use_redis()`) and a
+`Cache` store in `bootstrap.py`.
+
 ## 1. Standalone WSGI (Gunicorn / uWSGI / Waitress)
 
 ```python

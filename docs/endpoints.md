@@ -112,6 +112,51 @@ app.use(Auth.cors_middleware(origin="*"))
 
 Write custom middleware as `def mw(req, next_fn): ... return next_fn(req)`.
 
+### Named middleware for pages, endpoints and server functions
+
+```python
+# bootstrap.py
+from lyn import Middleware, Response
+
+@Middleware.define("members")
+def members(req, next_fn):
+    if not (req.user and req.user.get("member")):
+        return Response.redirect("/join")
+    return next_fn(req)
+```
+
+```python
+@middleware("members")
+def Club():
+    return <h1>Members only</h1>
+
+@middleware("members")
+def book_table(day: str):
+    return {"booked": day}
+
+def Booking():
+    def book():
+        book_table("friday")
+    return <button onClick={book}>Book</button>
+```
+
+```json
+{ "middleware": ["members"] }
+```
+
+On a `Layout` it holds for every page inside, and in `lyn.json` for every request. A response that a middleware answers
+with refuses a server function call with that status, or 403 for a redirect.
+
+```python
+# ui/pages/club/layout.lynpy
+middleware("members")
+def Layout(children=None):
+    return <main>{children}</main>
+```
+
+`@auth`, `@permission` and `@rate_limit` are checked after the middleware. A name nobody defined is an error (500), never
+skipped.
+
 `App` is a WSGI application (`app(environ, start_response)`) and has an ASGI one (`app.asgi`), so any server can run
 it; see docs/wsgi-asgi-frameworks.md. Under `lynpy serve` there is no entry file of yours: add middleware in
 `bootstrap.py`, where `app` is the App that serves the project (see docs/auth-and-middleware.md):

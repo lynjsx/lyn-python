@@ -6,21 +6,52 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 
 | Command | Purpose |
 | --- | --- |
-| `lynpy new <dir>` | Scaffold a new `.lynpy` project with layout, interactive home page, static page, and CSS. Files already there are kept |
-| `lynpy serve [dir] [--port 8080] [--host 127.0.0.1] [--no-hot] [--split=ROLE]` | Start the multi-threaded dev server with state-preserving HMR and Lyn Studio |
+| `lynpy new <dir> [--preset=minimal\|api\|saas]` | Make a new project. Files already there are kept |
+| `lynpy serve [dir] [--port 8080] [--host 127.0.0.1] [--no-hot]` | Start the multi-threaded dev server with state-preserving HMR and Lyn Studio |
+| `lynpy serve [dir] --split [--replicas=N] [--split-port=N]` | The same, with a process for each `@service` of the app ([Microservices](microservices.md)) |
+| `lynpy serve [dir] --split=NAME` | Be the node of one service |
+| `lynpy split:plan [dir] [--json]` | List the services and their functions |
 | `lynpy check [dir] [--format=text\|json\|github]` | Compile & validate all `.lynpy` files without starting a server (ideal for CI) |
+| `lynpy build [dir]` | Check every file, fill the cache, and write `wsgi.py` and `asgi.py` when there are none |
 | `lynpy list [dir] [--json]` | Print discovered pages, endpoints, components, and server RPC functions |
 | `lynpy compile <file.lynpy>` | Print compiled Python SSR code, emitted JS, used runtime modules, and tree-shaken `py` helpers |
 | `lynpy cache [dir]` | Precompile `.lynpy` files into `.lyn-cache/compiled/` |
 | `lynpy clear [dir]` | Remove `.lyn-cache/` |
+| `lynpy make:page <name> [dir]` | Write a page: `admin/report_list` is `ui/pages/admin/report_list.lynpy` |
+| `lynpy make:component <Name> [dir]`, `make:model <Name> [dir]` | Write `ui/components/<Name>.lynpy`, or `app/models/<name>.py` |
+| `lynpy make:migration <name> [dir] [--sql]` | Write `database/migrations/<time>_<name>.py` (or `.sql`) |
+| `lynpy make:crud <Model> [dir] [--fields=...] [--ability=NAME \| --public] [--force]` | Write a page that edits a table, behind sign-in ([Database](database.md#a-page-for-a-table)) |
+| `lynpy migrate [dir]`, `migrate:rollback [dir] [--steps=N]`, `migrate:status [dir]` | Apply the migrations, undo the last batches, list them |
 | `lynpy queue:work [dir] [--once]` | Run the durable background job queue worker |
+| `lynpy queue:status [dir]`, `queue:failed [dir]` `[--json]` | Count the jobs, or list the failed ones |
+| `lynpy queue:retry <job_id> [dir]`, `queue:retry --all [dir]` | Queue failed jobs again |
 | `lynpy schedule:run [dir]` | Execute all cron tasks due for the current minute |
+| `lynpy schedule:work [dir]`, `schedule:list [dir]` | Keep running and execute them every minute, or list them |
 | `lynpy lsp` | Start the stdio Language Server Protocol (LSP 3.17) server |
 | `lynpy ui:list [--json]` | List the built-in UI components: `DataTable`, `Pagination`, `VirtualList`, `CrudPanel` |
 | `lynpy ui:add <Component> [dir] [--force]` | Copy a built-in component into `ui/components/` ([Built-in UI Components](ui-components.md)) |
 | `lynpy ui:export <file.lynpy> [--out=...] [--name=...] [--version=...] [--author=...] [--description=...] [--tags=a,b]` | Package a component as a shareable `.lyn-ui.json` bundle (default `dist/ui/<Name>.lyn-ui.json`) |
 | `lynpy ui:install <bundle.lyn-ui.json> [dir] [--force]` | Install a shared bundle into `ui/components/` after checking that it compiles |
 | `lynpy version` | Print `lyn-python` and Python versions |
+
+An option that a command doesn't have is an error. A value follows `=` or a space: `--port=80`, `--port 80`.
+
+## Presets
+
+```bash
+lynpy new my-app                    # two pages and a layout
+lynpy new my-api --preset=api       # and JSON endpoints
+lynpy new my-saas --preset=saas     # and a database, migrations, sign-up, sign-in and a page behind it
+```
+
+```bash
+cd my-saas
+lynpy migrate
+lynpy make:crud Task --fields='title:string,due:date:nullable,done:bool'
+lynpy serve
+```
+
+`--preset=saas` writes a random `LYN_APP_SECRET` to `.env`, which `.gitignore` leaves out of Git: give each server its own.
 
 ## Hot Module Replacement (`lynpy serve`)
 

@@ -16,6 +16,9 @@ def Board():
     return <ul>{[<li key={t["id"]}>{t["title"]}</li> for t in tasks]}</ul>
 ```
 
+A write with `Db.table("tasks")` in any server function, job or command is an event on `"tasks"` too. `live()` takes no
+keyword arguments.
+
 When the browser receives an event on `"tasks"`, `live.js` automatically refreshes `tasks` by calling `list_tasks()` over `/_lyn/rpc` (or directly applies the event payload if no RPC was attached).
 
 ## Deny-by-Default Channel Authorization
@@ -29,6 +32,7 @@ Live.channel("tasks", lambda user=None: True)
 Live.channel("org:*", lambda user, ch: user is not None and ch == f"org:{user['org_id']}")
 ```
 
+A subscription to a table's channel needs its guard like every other one: `Live.channel("tasks", ...)`.
 Unauthorized channels are silently excluded from both polling and SSE streams.
 
 ## Publishing Updates
@@ -38,6 +42,19 @@ Live.notify("tasks", {"action": "create", "id": 5})
 # Or from any .lynpy file:
 live_notify("tasks", {"action": "create", "id": 5})
 ```
+
+## Several processes
+
+```python
+# bootstrap.py
+from lyn import Live
+
+Live.use_database()                  # a table of your Db connection
+Live.use_redis(host="127.0.0.1")     # or Redis
+```
+
+Without either, an event reaches only the pages open on the process that published it: with several web workers, or jobs in
+`lynpy queue:work`, choose one.
 
 ## Transport: Multiplexed ETag `304` + Native SSE
 
