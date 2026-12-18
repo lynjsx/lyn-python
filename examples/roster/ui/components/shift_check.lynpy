@@ -1,0 +1,24 @@
+def check_shift_length(hours: int) -> str:
+    return "Too long: split this shift" if hours >= 9 else "Allowed, with a 30-minute break"
+
+
+# Asks the server with check_shift_length() and shows the answer: the if follows the state in the browser.
+def ShiftCheck():
+    hours = state(4)
+    answer = state("")
+
+    if answer != "":
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={lambda: (answer := "")}>Change</button>
+            </div>
+        )
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Shift length:</strong> {hours} hours
+            {" "}<button type="button" class="btn btn-sm" disabled={hours <= 4} onClick={lambda: (hours := hours - 1)}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={lambda: (hours := hours + 1)}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={lambda: (answer := check_shift_length(hours))}>Check the rules</button>
+        </div>
+    )
