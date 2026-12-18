@@ -72,6 +72,8 @@ class Response:
     ) -> None:
         self.status: int = int(status)
         self.headers: dict[str, str] = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        # Set-Cookie values besides headers["set-cookie"]: a header dict can hold only one.
+        self.cookies: list[str] = []
         self.is_stream: bool = is_stream
         if is_stream:
             self._stream: Iterable[bytes | str] | None = body  # type: ignore[assignment]
@@ -133,6 +135,12 @@ class Response:
     ) -> Response:
         return cls(chunks, status=status, headers=headers, is_stream=True)
 
+    def add_cookie(self, cookie: str) -> Response:
+        """Adds a `Set-Cookie` header with this value, and keeps the ones already there."""
+        check_header("set-cookie", cookie)
+        self.cookies.append(str(cookie))
+        return self
+
     @property
     def body_bytes(self) -> bytes:
         if self.is_stream and self._stream is not None:
@@ -152,7 +160,7 @@ class Response:
         """The headers to send, checked: raises ValueError if one could inject a header (see check_header)."""
         for k, v in self.headers.items():
             check_header(k, v)
-        return list(self.headers.items())
+        return [*self.headers.items(), *(("set-cookie", c) for c in self.cookies)]
 
     def iter_bytes(self) -> Iterator[bytes]:
         if self.is_stream and self._stream is not None:

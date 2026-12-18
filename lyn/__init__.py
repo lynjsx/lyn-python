@@ -17,6 +17,7 @@ from .http.response import Response
 from .http.uploaded_file import UploadedFile
 from .integrations import AsgiApp, DjangoAdapter, WsgiMiddleware, init_flask, mount_fastapi, wsgi_app
 from .mail import Mail
+from .oauth import OAuth, OAuthUser
 from .permissions import Permission, Permissions, is_allowed, isAllowed, permission
 from .project import Project
 from .queue import Queue
@@ -72,6 +73,8 @@ __all__ = [
     "Storage",
     "Mail",
     "Auth",
+    "OAuth",
+    "OAuthUser",
     "Admin",
     "AdminPanel",
     "Permission",

@@ -2,6 +2,127 @@
 
 Zero-dependency security primitives built on Python's `hashlib`, `hmac`, and `secrets`.
 
+## Sign in, sign out
+
+```python
+from lyn import Auth, RpcError
+
+@rate_limit(max=5, per=60)
+def sign_in(email: str, password: str):
+    user = Auth.attempt(email=email, password=password)
+    if not user:
+        raise RpcError("Wrong email or password.", 422)
+    return user["name"]
+
+def SignIn():
+    email = state("")
+    password = state("")
+    error = state("")
+
+    def submit(e):
+        e.preventDefault()
+        try:
+            sign_in(email, password)
+            navigate("/dashboard")
+        except Exception as ex:
+            error = ex.message
+
+    return (
+        <form onSubmit={submit}>
+            <input type="email" value={email} onInput={lambda e: (email := e.target.value)} />
+            <input type="password" value={password} onInput={lambda e: (password := e.target.value)} />
+            <p role="alert">{error}</p>
+            <button>Sign in</button>
+        </form>
+    )
+```
+
+`Auth.attempt()` looks the account up in the `users` table, checks the password hash and sets the session cookie on the
+answer, from a server function as well as from an `@route`. It returns the user without the password column, or `None`.
+
+```python
+def sign_out():
+    Auth.logout()          # the token stops working at once, and the cookie is cleared
+```
+
+```python
+# bootstrap.py: the defaults, and what to change when your table differs
+Auth.configure(
+    table="users",
+    id_column="id",
+    password_column="password",      # `password_hash` is found by itself
+    login_redirect="/login",
+    session_cookie="lyn_session",
+)
+```
+
+```python
+Auth.attempt(email=email, active=1, password=password)        # other columns narrow the account
+Auth.attempt(email=email, password=password, remember=3600)   # an hour instead of 14 days
+Auth.login(user, remember=86_400)                             # you checked who it is yourself
+```
+
+The session holds the id, so a changed role or a deleted account counts from the next request on. A wrong email takes as
+long as a wrong password, and a hash made with fewer iterations than today's default is replaced at sign-in.
+
+## Sign in with GitHub, Google, Discord, Microsoft or OpenID Connect
+
+```python
+# bootstrap.py
+from lyn import Env, OAuth
+
+OAuth.provider("github", client_id=Env.require("GITHUB_ID"), client_secret=Env.require("GITHUB_SECRET"),
+               redirect_uri="https://app.example.com/auth/github/callback")
+
+# Any OpenID Connect provider: its endpoints are read from the issuer
+OAuth.provider("okta", issuer="https://id.example.com", client_id="...", client_secret="...",
+               redirect_uri="https://app.example.com/auth/okta/callback")
+```
+
+```python
+from lyn import Auth, Db, OAuth
+
+@route("/auth/{name}")
+def start(name: str):
+    return OAuth.redirect(name)
+
+@route("/auth/{name}/callback")
+def finish(name: str, request):
+    account = OAuth.callback(name, request)
+    key = {"provider": account.provider, "provider_id": account.id}
+    user = Db.table("users").where(key).first()
+    if user is None:
+        Db.table("users").insert({**key, "email": account.email, "name": account.name})
+        user = Db.table("users").where(key).first()
+    Auth.login(user, remember=14 * 86_400)
+    return Response.redirect("/dashboard")
+```
+
+The state, the PKCE verifier and the code exchange are handled: a callback this browser didn't start is a 400. `email` is
+an address the provider verified; one it didn't is `unverified_email`, so find accounts by `provider` and `id`.
+
+```python
+# In a test: no network
+OAuth.http = lambda method, url, headers, body: (200, '{"access_token": "t", "id": 7, "login": "ada"}')
+```
+
+## API tokens
+
+```python
+token = Auth.issue_token(user, ttl=3600)      # the client sends `Authorization: Bearer <token>`
+Auth.revoke_token(token)
+```
+
+```python
+link = Auth.issue_token({"id": user["id"]}, type="password-reset", ttl=900)
+data = Auth.verify_token(link, type="password-reset")                   # None for any other type
+Auth.issue_token(user, audience="mobile")
+Auth.verify_token(token, audience="mobile", leeway=30)                  # 30 s for clocks that differ
+```
+
+A Bearer token of type `access` signs its user in for pages, endpoints and server functions, as the cookie does. Anyone who
+holds a token can read its payload, but not change it.
+
 ## Password Hashing (PBKDF2-HMAC-SHA256)
 
 ```python
@@ -36,16 +157,12 @@ secret. Sessions and `LocalDisk` signed URLs use separate keys derived from the
 secret (`Auth.derived_key("session")`, `Auth.derived_key("storage")`), so neither signature works for the other.
 Tokens without an expiry are refused.
 
-Pages, endpoints and server functions see the user signed in with the `lyn_session` cookie as `request.user` and
-`Auth.user()` (the user `@auth` checks) without any middleware. Attach the session middleware when middleware of
-your own must see `req.user` too, or the cookie has another name. Set the cookie with `Auth.session_cookie()`, which
-is `HttpOnly`, `SameSite=Lax` and `Secure` by default:
+Pages, endpoints and server functions see the signed-in user as `request.user` and `Auth.user()` (the user `@auth`
+checks); a middleware sees them with `Auth.user()`. A token you make yourself goes in a cookie with
+`Auth.session_cookie()`, which is `HttpOnly`, `SameSite=Lax` and `Secure` by default:
 
 ```python
-# bootstrap.py: under `lynpy serve` (and in an entry file that calls App.from_config), `app` is the App
-app.use(Auth.session_middleware(cookie_name="lyn_session"))
-
-# after a successful login, in an endpoint:
+# after a login of your own, in an endpoint:
 return Response.json({"ok": True}, headers={"set-cookie": Auth.session_cookie(token, ttl=86_400)})
 
 # at logout: the token stops working at once, not only when it expires
@@ -57,8 +174,8 @@ Auth.revoke_user_sessions(user["id"])
 
 Every token has its own id (`_sid`), so each login makes a new one. `Auth.revoke_session()` keeps the id in
 `Cache` until the token would have expired: with several processes, use a shared store (`Cache.use(...)` with
-Redis or a shared folder). `Cache.flush()` leaves these entries in place. While `App` handles a request, `Auth.login()` / `Auth.logout()` change only that
-request's user, never other requests'. The Flask, Django and FastAPI integrations do the same for the views of the host
+Redis or a shared folder). `Cache.flush()` leaves these entries in place. While `App` handles a request, `Auth.login()` (without `remember=`) changes only
+that request's user, never other requests'. The Flask, Django and FastAPI integrations do the same for the views of the host
 app. Where none of them handles the request, put it in `with Auth.request_scope():`; outside one, `Auth.login()` sets
 the user of the whole process (for scripts and tests).
 
@@ -107,7 +224,10 @@ Middleware sees `req.path` as routes are matched with it: decoded, and without a
 ### Cross-site requests
 
 - RPC calls need the `X-Lyn-Rpc: 1` header (or a token checked by `Config.csrf_verifier`). Other sites can't
-  send it without a CORS preflight.
+  send it without a CORS preflight, and a call a browser marks as another site's is a 403 even when your CORS
+  middleware lets it through. Let one in by name: `"rpc_origins": ["https://partner.example"]` in `lyn.json`.
+- Only functions that browser code calls answer at `/_lyn/rpc`. One whose name starts with `_` is private: calling it from
+  a handler is a compile error.
 - `@route` endpoints refuse POST, PUT, PATCH and DELETE requests that a browser marks as cross-site
   (`Sec-Fetch-Site: cross-site`, or an `Origin` that isn't the request's host) when the body is one an HTML form
   can send: form-encoded, multipart, `text/plain` or none. JSON bodies need a preflight, so your CORS policy
@@ -165,7 +285,7 @@ snapshot = Permissions.inspect_user(2)
 
 See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for the full RBAC guide, built-in login, and production `/_lyn/admin` security options.
 
-## CSRF & OAuth 2.0 PKCE (S256)
+## CSRF tokens, and OAuth by hand
 
 ```python
 csrf = Auth.generate_csrf_token()

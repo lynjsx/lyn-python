@@ -309,6 +309,10 @@ def BillingPanel():
     return <section>Invoices</section>
 
 # 2. JSX element tag, component tag, top body & inline JSX checks
+@permission("tasks.delete")
+def delete_task(task_id: int):
+    Db.table("tasks").where("id", task_id).delete()
+
 def TaskCard(task: dict):
     can_manage = isAllowed("board.manage")
     if not is_allowed("tasks.view"):
@@ -324,7 +328,7 @@ def TaskCard(task: dict):
 
             <BillingPanel permission="billing.view" />
 
-            {<button onClick={open_create}>New Task</button> if isAllowed("tasks.create") else None}
+            {<a href="/tasks/new">New Task</a> if isAllowed("tasks.create") else None}
             {<a href="/export">Export CSV</a> if is_allowed("tasks.export") else <span>Read-only</span>}
             {<span class="badge">Manager</span> if can_manage else None}
         </article>

@@ -317,7 +317,7 @@ class App:
         req.trusted_proxies = list(cfg.trusted_proxies)
         # `/admin/` reaches the page /admin: middleware that compares paths must see that one
         req.path = req.path.rstrip("/") or "/"
-        auth_scope = Auth.begin_request()
+        auth_scope = Auth.begin_request(req)
         try:
             if cfg.hmr_enabled() and req.path != "/_lyn/hmr":
                 # An edited bootstrap.py runs again before the middleware it adds is chained (see Project._load_bootstrap)
@@ -328,6 +328,11 @@ class App:
                     self._add_security_headers(req, res)
                     return res
             res = self._run_chain(req)
+            for cookie in Auth.take_response_cookies():
+                res.add_cookie(cookie)
+            if res.cookies:
+                # The answer signs somebody in (or out): no shared cache may hand it to the next visitor
+                res.headers["cache-control"] = "no-store"
         finally:
             Auth.end_request(auth_scope)
         self._add_security_headers(req, res)
@@ -542,10 +547,11 @@ class App:
         user = req.user
         if user is None and self.project.config.auth_resolver is not None:
             user = self.project.config.auth_resolver(req)
-        if user is None:
-            lyn_tok = req.cookies.get("lyn_session")
-            if lyn_tok:
-                user = Auth.decode_session(lyn_tok)
+        if user is None and Auth.changed_in_request():
+            return Auth.user()  # a middleware called login() or logout(): that counts, not the cookie the request has
+        if user is None and (req.cookies.get(Auth.session_cookie_name()) or req.header("authorization")):
+            self.project.boot()  # the bootstrap sets the secret and connects the database the user is in
+            user = Auth.user_from_request(req)
         if user is None:
             adm_tok = req.cookies.get("_lyn_admin_session")
             if adm_tok:

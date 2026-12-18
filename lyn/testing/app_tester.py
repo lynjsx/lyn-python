@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from typing import Any
 
@@ -165,13 +166,12 @@ class AppTester:
             merged["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
         req = Request.build(method=method, path=path, headers=merged, body=body)
         resp = self.app.handle(req)
-        set_cookie = resp.headers.get("set-cookie")
-        if set_cookie:
+        for set_cookie in [v for k, v in resp.header_items() if k == "set-cookie"]:
             first = set_cookie.split(";", 1)[0].strip()
             if "=" in first:
                 ck, cv = first.split("=", 1)
                 ck = ck.strip()
-                if "max-age=0" in set_cookie.lower() or cv == "":
+                if re.search(r"max-age=0(?!\d)", set_cookie, re.IGNORECASE) or cv == "":
                     self._cookies.pop(ck, None)
                 else:
                     self._cookies[ck] = cv.strip()
