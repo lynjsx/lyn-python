@@ -13,7 +13,7 @@ import threading
 import time
 import weakref
 from typing import Any, Callable, Iterable, Iterator
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from .._json import dumps as json_dumps
 from .._net import parse_ip, rate_limit_address
@@ -22,11 +22,13 @@ from ..config import Config
 from ..env import Env
 from ..errors import AuthError, CompileError, LynError, RateLimitError, RpcError, ValidationError
 from ..project import EndpointRoute, PageRoute, Project
+from ..middleware import Middleware, middleware_of, user_after
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
 from ..runtime.raw_html import RawHtml
 from ..runtime.server_registry import check_auth, check_permissions, coerce_argument, parse_annotation, public_error
 from ..service import SIG_HEADER, Service
+from ..storage import Storage
 from ..studio import RequestProfiler, Studio
 from .request import JsonBodyError, PayloadTooLarge, Request
 from .response import Response
@@ -43,6 +45,9 @@ MIME_TYPES: dict[str, str] = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".pdf": "application/pdf",
+    ".mp4": "video/mp4",
     ".ico": "image/x-icon",
     ".txt": "text/plain; charset=utf-8",
     ".xml": "application/xml; charset=utf-8",
@@ -76,6 +81,14 @@ def is_cross_site(req: Request) -> bool:
     if fwd:
         hosts.add(fwd)
     return netloc not in hosts
+
+
+def is_foreign_call(req: Request, origins: Iterable[str] = ()) -> bool:
+    """True when a browser says another origin's page makes this RPC call, unless `origins` lists that one."""
+    if req.header("origin").strip().lower().rstrip("/") in {str(o).lower().rstrip("/") for o in origins}:
+        return False
+    sfs = req.header("sec-fetch-site").strip().lower()
+    return sfs not in ("same-origin", "none") if sfs else is_cross_site(req)
 
 
 def _finite(raw: Any, default: float, lo: float, hi: float) -> float:
@@ -309,7 +322,7 @@ class App:
         req.trusted_proxies = list(cfg.trusted_proxies)
         # `/admin/` reaches the page /admin: middleware that compares paths must see that one
         req.path = req.path.rstrip("/") or "/"
-        auth_scope = Auth.begin_request()
+        auth_scope = Auth.begin_request(req)
         try:
             if cfg.hmr_enabled() and req.path != "/_lyn/hmr":
                 # An edited bootstrap.py runs again before the middleware it adds is chained (see Project._load_bootstrap)
@@ -320,6 +333,11 @@ class App:
                     self._add_security_headers(req, res)
                     return res
             res = self._run_chain(req)
+            for cookie in Auth.take_response_cookies():
+                res.add_cookie(cookie)
+            if res.cookies:
+                # The answer signs somebody in (or out): no shared cache may hand it to the next visitor
+                res.headers["cache-control"] = "no-store"
         finally:
             Auth.end_request(auth_scope)
         self._add_security_headers(req, res)
@@ -356,12 +374,21 @@ class App:
             chain = lambda r, _mw=mw, _nxt=next_fn: _mw(r, _nxt)  # noqa: E731
 
         try:
-            res = chain(req)
+            names = self.project.config.middleware
+            if names:
+                self.project.boot()  # the bootstrap file defines them
+            res = self._response_of(Middleware.run(names, req, chain)) if names else chain(req)
             # A header holding CR/LF/NUL (say, a redirect built from user input) would split the response.
             res.header_items()
         except Exception as exc:
             res = self._error_response(req, exc)
         return res
+
+    @staticmethod
+    def _response_of(answer: Any) -> Response:
+        if not isinstance(answer, Response):
+            raise LynError(f"A middleware must return next_fn(req) or a Response, got {type(answer).__name__}")
+        return answer
 
     def _wants_html_error(self, req: Request, exc: BaseException) -> bool:
         """True when a 500 error should render as an HTML `<pre>` page (for browsers and `hmr.js`'s overlay)."""
@@ -492,6 +519,10 @@ class App:
             if path == cfg.live_path and req.method == "GET":
                 return self._handle_live(req)
 
+            # 3b. Stored files behind a signed, expiring URL (`Storage.temporary_url()`)
+            if path.startswith(Storage.FILES_PATH + "/") and req.method in ("GET", "HEAD"):
+                return self._handle_file(req)
+
             # 4. Static files in `public/`
             if req.method in ("GET", "HEAD"):
                 static_res = self._try_static(path)
@@ -517,10 +548,11 @@ class App:
                     user = self._resolve_user(req)
                     tok = Auth.push_request_user(user)
                     try:
-                        self._check_layouts(not_found, user, req)
-                        self._check_component(not_found.mod, not_found.comp_def, user, req, "page")
-                        res = self.project.render_page_route(not_found, request_path=path, request=req)
-                        return Response.html(res["html"], status=404)
+                        res = Middleware.run(
+                            self._page_middleware(not_found), req, lambda r: self._render_not_found(not_found, r, user_after(r, user))
+                        )
+                        if isinstance(res, Response) and res.status == 404:
+                            return res
                     except AuthError:
                         pass  # it or its layout isn't for this visitor: the plain page below
                     finally:
@@ -530,14 +562,27 @@ class App:
         except Exception as exc:
             return self._error_response(req, exc)
 
+    @staticmethod
+    def _page_middleware(route: PageRoute) -> list[Any]:
+        """The middleware of a page's layouts, outermost first, then its own."""
+        parts = [*route.layouts, (route.mod, route.comp_def.name)]
+        return [m for mod, name in parts for m in middleware_of(getattr(mod, name))]
+
+    def _render_not_found(self, route: PageRoute, req: Request, user: Any) -> Response:
+        self._check_layouts(route, user, req)
+        self._check_component(route.mod, route.comp_def, user, req, "page")
+        res = self.project.render_page_route(route, request_path=req.path, request=req)
+        return Response.html(res["html"], status=404)
+
     def _resolve_user(self, req: Request) -> Any:
         user = req.user
         if user is None and self.project.config.auth_resolver is not None:
             user = self.project.config.auth_resolver(req)
-        if user is None:
-            lyn_tok = req.cookies.get("lyn_session")
-            if lyn_tok:
-                user = Auth.decode_session(lyn_tok)
+        if user is None and Auth.changed_in_request():
+            return Auth.user()  # a middleware called login() or logout(): that counts, not the cookie the request has
+        if user is None and (req.cookies.get(Auth.session_cookie_name()) or req.header("authorization")):
+            self.project.boot()  # the bootstrap sets the secret and connects the database the user is in
+            user = Auth.user_from_request(req)
         if user is None:
             adm_tok = req.cookies.get("_lyn_admin_session")
             if adm_tok:
@@ -556,6 +601,8 @@ class App:
     def _handle_rpc(self, req: Request) -> Response:
         if not req.is_json:
             return Response.json({"ok": False, "error": "RPC requires application/json"}, status=415)
+        if is_foreign_call(req, self.project.config.rpc_origins):
+            return Response.json({"ok": False, "error": "Cross-site calls are refused"}, status=403)
 
         if self.project.config.csrf_verifier is not None:
             if not self.project.config.csrf_verifier(req):
@@ -568,9 +615,12 @@ class App:
             payload = Service.verify_request(
                 req.body, req.header(SIG_HEADER), method=req.method, path=self.project.config.rpc_path
             )
-            result = self.project.server_registry.dispatch(
-                payload, request=req, user=payload.get("user"), trusted=True
-            )
+            req.user = payload.get("user")
+            tok = Auth.push_request_user(req.user)
+            try:
+                result = self.project.server_registry.dispatch(payload, request=req, user=req.user, trusted=True)
+            finally:
+                Auth.pop_request_user(tok)
             return Response.json(result, status=200)
 
         try:
@@ -608,7 +658,6 @@ class App:
             if not allowed:
                 # Nothing will ever arrive: don't hold a connection (and a thread) for it.
                 return Response.stream([b"retry: 30000\n: no channel\n\n"], headers=stream_headers)
-            initial = LiveHub.events_since(since, channels=allowed, user=user)
             client = rate_limit_address(req.client_ip)
             refused = self._live_slots.take(
                 client, cfg.max_live_streams, None if self._behind_unknown_proxy(req) else cfg.max_live_streams_per_client
@@ -623,11 +672,14 @@ class App:
             timeout_sec = _finite(req.query.get("timeout"), 25.0, 0.05, 30.0)
 
             def sse_stream() -> Iterator[bytes]:
-                for ev in initial["events"]:
-                    yield f"id: {ev['id']}\ndata: {json_dumps(ev)}\n\n".encode("utf-8")
                 q: queue.Queue[LiveEvent] = queue.Queue(maxsize=LiveHub.MAX_EVENTS)
                 LiveHub.register_sse_queue(q)
                 try:
+                    # Read after the queue is there, so an event that comes in between is in one of the two (or both)
+                    last = 0
+                    for ev in LiveHub.events_since(since, channels=allowed, user=user)["events"]:
+                        last = ev["id"]
+                        yield f"id: {ev['id']}\ndata: {json_dumps(ev)}\n\n".encode("utf-8")
                     deadline = time.monotonic() + timeout_sec
                     last_ping = time.monotonic()
                     while True:
@@ -636,7 +688,7 @@ class App:
                             break
                         try:
                             ev_obj = q.get(timeout=min(0.25, rem))
-                            if ev_obj.channel in allowed_set:
+                            if ev_obj.channel in allowed_set and ev_obj.id > last:
                                 payload = ev_obj.to_dict()
                                 yield f"id: {ev_obj.id}\ndata: {json_dumps(payload)}\n\n".encode("utf-8")
                         except queue.Empty:
@@ -660,6 +712,27 @@ class App:
             return Response(b"", status=304, headers={"etag": etag_hdr})
         return Response.json(data, status=200, headers={"etag": etag_hdr, "cache-control": "private, no-cache"})
 
+    def _handle_file(self, req: Request) -> Response:
+        self.project.boot()  # the bootstrap registers the disks
+        found = Storage.signed_file(req.path, req.query)
+        if found is None:
+            return Response.text("Not Found", status=404, headers={"cache-control": "no-store"})
+        key, data = found
+        name = key.rpartition("/")[2]
+        mime = MIME_TYPES.get(os.path.splitext(name)[1].lower(), "application/octet-stream")
+        # An upload must not run as a page of this site: only images and PDF, video and plain text open in the browser.
+        inline = mime.startswith(("image/", "video/", "application/pdf", "text/plain")) and mime != "image/svg+xml"
+        left = int(req.query["expires"]) - int(time.time())
+        headers = {
+            "content-type": mime,
+            "content-disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name, safe='')}",
+            "x-content-type-options": "nosniff",
+            "cache-control": f"private, max-age={max(left, 0)}",
+        }
+        if mime != "application/pdf":  # (a browser's PDF viewer doesn't open in a sandbox)
+            headers["content-security-policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        return Response(data, headers=headers)
+
     @staticmethod
     def _behind_unknown_proxy(req: Request) -> bool:
         """True when a proxy on a private address forwards the request and isn't in `Config.trusted_proxies`: all
@@ -677,19 +750,27 @@ class App:
         fn = getattr(route.mod, route.fn_def.name)
         tok = Auth.push_request_user(user)
         try:
-            check_auth(route.fn_def, user)
-            check_permissions(route.fn_def, user, fn=fn)
-            rl = getattr(route.fn_def, "rate_limit", None)
-            if rl is not None:
-                self.project.server_registry.rate_limiter.hit(f"route:{route.fn_def.name}", rl, req)
-
-            kw_args = self._endpoint_arguments(route, path_params, req)
-            result = fn(**kw_args)
-            if isinstance(result, Response):
-                return result
-            return Response.json(result, status=200)
+            around = middleware_of(fn)
+            if not around:
+                return self._run_endpoint(route, path_params, req, fn, user)
+            return self._response_of(
+                Middleware.run(around, req, lambda r: self._run_endpoint(route, path_params, r, fn, user_after(r, user)))
+            )
         finally:
             Auth.pop_request_user(tok)
+
+    def _run_endpoint(self, route: EndpointRoute, path_params: dict[str, str], req: Request, fn: Any, user: Any) -> Response:
+        check_auth(route.fn_def, user)
+        check_permissions(route.fn_def, user, fn=fn)
+        rl = getattr(route.fn_def, "rate_limit", None)
+        if rl is not None:
+            self.project.server_registry.rate_limiter.hit(f"route:{route.fn_def.name}", rl, req)
+
+        kw_args = self._endpoint_arguments(route, path_params, req)
+        result = fn(**kw_args)
+        if isinstance(result, Response):
+            return result
+        return Response.json(result, status=200)
 
     @staticmethod
     def _endpoint_arguments(route: EndpointRoute, path_params: dict[str, str], req: Request) -> dict[str, Any]:
@@ -749,51 +830,59 @@ class App:
         user = self._resolve_user(req)
         tok = Auth.push_request_user(user)
         try:
-            expects_json = "application/json" in req.header("accept").lower() or req.is_json
-            # `@auth` / `@auth("ability")`, `@permission` and `@rate_limit` on a page, as on RPC functions and endpoints.
-            # Those on a Layout hold for every page in it, but not for the sign-in page they send people to.
-            try:
-                if req.path != Auth.login_redirect():
-                    self._check_layouts(route, user, req)
-                self._check_component(route.mod, route.comp_def, user, req, "page")
-            except AuthError as exc:
-                if exc.status == 401 and not expects_json:
-                    return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
-                if not expects_json:
-                    return Response.text("Forbidden", status=exc.status)
-                return Response.json({"error": str(exc)}, status=exc.status)
-
-            # Only a token this app made (32 hex chars) is reused; anything else a client sends is replaced.
-            cookie_csrf = req.cookies.get("_lyn_csrf", "")
-            fresh = not _CSRF_COOKIE_RE.fullmatch(cookie_csrf)
-            csrf = secrets.token_hex(16) if fresh else cookie_csrf
-            try:
-                rendered = self.project.render_page_route(
-                    route,
-                    params=path_params,
-                    request_path=req.path,
-                    csrf_token=csrf,
-                    request=req,
-                )
-            except Exception as exc:
-                if expects_json:
-                    raise
-                # A page is HTML, whatever the client accepts (curl sends */*): the error page, not JSON
-                return self._page_error(exc)
-            if rendered.get("redirect"):
-                return Response.redirect(
-                    rendered["redirect"], status=rendered["status"], allow_external=bool(rendered.get("allow_external"))
-                )
-
-            # The page holds this visitor's CSRF token and perhaps their data: no shared cache may keep it.
-            headers = {"x-content-type-options": "nosniff", "cache-control": "private, no-cache"}
-            if fresh:
-                # The page reads the token from <meta name="csrf-token">, so the cookie can be HttpOnly.
-                secure = "; Secure" if req.is_secure or Env.is_production() else ""
-                headers["set-cookie"] = f"_lyn_csrf={csrf}; Path=/; SameSite=Lax; HttpOnly{secure}"
-            return Response.html(rendered["html"], status=rendered["status"], headers=headers)
+            around = self._page_middleware(route)
+            if not around:
+                return self._render_page(route, path_params, req, user)
+            return self._response_of(
+                Middleware.run(around, req, lambda r: self._render_page(route, path_params, r, user_after(r, user)))
+            )
         finally:
             Auth.pop_request_user(tok)
+
+    def _render_page(self, route: PageRoute, path_params: dict[str, str], req: Request, user: Any) -> Response:
+        expects_json = "application/json" in req.header("accept").lower() or req.is_json
+        # `@auth` / `@auth("ability")`, `@permission` and `@rate_limit` on a page, as on RPC functions and endpoints.
+        # Those on a Layout hold for every page in it, but not for the sign-in page they send people to.
+        try:
+            if req.path != Auth.login_redirect():
+                self._check_layouts(route, user, req)
+            self._check_component(route.mod, route.comp_def, user, req, "page")
+        except AuthError as exc:
+            if exc.status == 401 and not expects_json:
+                return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
+            if not expects_json:
+                return Response.text("Forbidden", status=exc.status)
+            return Response.json({"error": str(exc)}, status=exc.status)
+
+        # Only a token this app made (32 hex chars) is reused; anything else a client sends is replaced.
+        cookie_csrf = req.cookies.get("_lyn_csrf", "")
+        fresh = not _CSRF_COOKIE_RE.fullmatch(cookie_csrf)
+        csrf = secrets.token_hex(16) if fresh else cookie_csrf
+        try:
+            rendered = self.project.render_page_route(
+                route,
+                params=path_params,
+                request_path=req.path,
+                csrf_token=csrf,
+                request=req,
+            )
+        except Exception as exc:
+            if expects_json:
+                raise
+            # A page is HTML, whatever the client accepts (curl sends */*): the error page, not JSON
+            return self._page_error(exc)
+        if rendered.get("redirect"):
+            return Response.redirect(
+                rendered["redirect"], status=rendered["status"], allow_external=bool(rendered.get("allow_external"))
+            )
+
+        # The page holds this visitor's CSRF token and perhaps their data: no shared cache may keep it.
+        headers = {"x-content-type-options": "nosniff", "cache-control": "private, no-cache"}
+        if fresh:
+            # The page reads the token from <meta name="csrf-token">, so the cookie can be HttpOnly.
+            secure = "; Secure" if req.is_secure or Env.is_production() else ""
+            headers["set-cookie"] = f"_lyn_csrf={csrf}; Path=/; SameSite=Lax; HttpOnly{secure}"
+        return Response.html(rendered["html"], status=rendered["status"], headers=headers)
 
     def _try_static(self, path: str) -> Response | None:
         pub = self.project.config.public_path

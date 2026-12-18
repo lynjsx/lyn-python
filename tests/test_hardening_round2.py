@@ -786,17 +786,18 @@ class HardeningRound2Test(unittest.TestCase):
             def add_middleware(self, cls: type) -> None:
                 self.app = cls(self.app)
 
-            async def endpoint(self, scope: dict, _receive: object, send: object) -> None:
+            async def endpoint(self, scope: dict, _receive: object, _send: object) -> None:
                 # Sync dependencies and endpoints each run in a thread, with a copy of the context
                 await asyncio.to_thread(view, scope["path"][1:])
-                send.append(await asyncio.to_thread(Auth.user))
+                seen.append(await asyncio.to_thread(Auth.user))
 
-        fast, seen = FastApi(), []
+        seen: list[object] = []
+        fast = FastApi()
         mount_fastapi(fast, app)
 
         async def main() -> None:
             for path in ("/ann", "/guest"):
-                await fast.app({"type": "http", "path": path}, None, seen)
+                await fast.app({"type": "http", "path": path}, None, None)
 
         asyncio.run(main())
         self.assertEqual(seen, [{"id": 1}, None])

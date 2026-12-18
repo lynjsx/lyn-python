@@ -39,7 +39,7 @@ def Inbox():
 
 - `Page.title(text)` — sets `<title>` during SSR and updates `document.title` reactively.
 - `Page.head(html)` — adds `<head>` tags, as text or as markup (`Page.head(<meta name="robots" content={robots} />)`), without duplicates, and updates them reactively.
-- `Page.meta(name, content)` — adds a `<meta>` tag during SSR. The browser doesn't update it: use `Page.head()` for one that depends on state.
+- `Page.meta(name, content)` — adds a `<meta>` tag, and updates it reactively (`property_attr=True` for Open Graph's `<meta property=...>`).
 - Inside an `if`, `Page.title()`, `Page.head()` and `Page.redirect()` apply while that branch does: see [Conditions](components.md#conditions-if).
 - `Page.path()` — returns current pathname in SSR and subscribes to `lyn:navigated` in the browser.
 - `Page.redirect(url, status=302)` — sends an HTTP redirect on SSR or navigates on reactive state change. On the

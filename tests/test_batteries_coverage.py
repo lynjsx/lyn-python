@@ -150,13 +150,15 @@ class DbCoverageTest(unittest.TestCase):
                 conn.table("items")
                 .select(["id", "name"], "score")
                 .where("score", ">", 10)
-                .where("name", "INVALID_OP", "b")
+                .where("name", "=", "b")
                 .limit(10)
                 .offset(0)
                 .get()
             )
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["name"], "b")
+            with self.assertRaises(DbError):  # an unknown operator is a mistake, not "="
+                conn.table("items").where("name", "INVALID_OP", "b")
             self.assertEqual(conn.table("items").where_in("id", []).get(), [])
             self.assertEqual(conn.table("items").where("id", 1).delete(), 1)
 
@@ -430,13 +432,13 @@ class StorageQueueServiceMiscCoverageTest(unittest.TestCase):
         # S3Disk against local loopback HTTP server
         class S3Handler(_MockHttpHandler):
             routes = {
-                ("PUT", "/ok.txt"): (200, b"", "text/plain"),
-                ("GET", "/ok.txt"): (200, b"s3-content", "application/octet-stream"),
-                ("GET", "/missing.txt"): (404, b"nope", "text/plain"),
-                ("GET", "/err.txt"): (500, b"boom", "text/plain"),
-                ("DELETE", "/ok.txt"): (204, b"", "text/plain"),
-                ("DELETE", "/missing.txt"): (404, b"", "text/plain"),
-                ("DELETE", "/err.txt"): (500, b"", "text/plain"),
+                ("PUT", "/bkt/ok.txt"): (200, b"", "text/plain"),
+                ("GET", "/bkt/ok.txt"): (200, b"s3-content", "application/octet-stream"),
+                ("GET", "/bkt/missing.txt"): (404, b"nope", "text/plain"),
+                ("GET", "/bkt/err.txt"): (500, b"boom", "text/plain"),
+                ("DELETE", "/bkt/ok.txt"): (204, b"", "text/plain"),
+                ("DELETE", "/bkt/missing.txt"): (404, b"", "text/plain"),
+                ("DELETE", "/bkt/err.txt"): (500, b"", "text/plain"),
             }
 
         srv = http.server.HTTPServer(("127.0.0.1", 0), S3Handler)

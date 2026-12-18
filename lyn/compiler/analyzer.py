@@ -16,7 +16,7 @@ from typing import Any
 
 from ..errors import CompileError
 from .flow import Base, Flow, Leaf, Reader, branches_as_ifs, in_scope, plain_assignments, stored_names
-from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode
+from .jsx_ast import AttrNode, ComponentNode, ElementNode, ExprNode, FragmentNode
 from .jsx_parser import JsxParser
 from .py_to_js import EXCEPTIONS
 
@@ -142,7 +142,7 @@ def is_browser_pure_expr(node: ast.AST, known: set[str], browser_fns: set[str]) 
 
 
 # Decorators that keep somebody out. One the compiler can't read or place is an error: ignored, its target is public.
-GUARD_NAMES = frozenset({"auth", "permission", "rate_limit"})
+GUARD_NAMES = frozenset({"auth", "permission", "rate_limit", "middleware"})
 
 
 @dataclass
@@ -363,7 +363,8 @@ class Analyzer:
                 ann = self._extract_annotation(stmt.value)
                 if self._guard_name(stmt.value) is not None:
                     loose_guard = loose_guard or stmt
-                    if self._guard_name(stmt.value) == "permission":
+                    if self._guard_name(stmt.value) in ("permission", "middleware"):
+                        self._extract_annotation(stmt.value)
                         # As a decorator of the def below: that is what checks it, wherever the def is used.
                         pending_perms.append(stmt.value)
                         continue
@@ -451,6 +452,13 @@ class Analyzer:
 
         for comp in self._components:
             self._mark_handler_server_calls(comp, fn_by_name)
+        for fn in self._functions:
+            if fn.called_from_handlers and fn.name.startswith("_"):
+                raise self._fail(
+                    f"{fn.name}() is private (its name starts with _), but browser code calls it, which lets anyone call "
+                    "it: give it another name, or call it from a server function that isn't private",
+                    fn.ast_node,
+                )
 
         top_code = "\n".join(self._slice(s) for s in top_level_stmts if self._slice(s))
 
@@ -479,9 +487,13 @@ class Analyzer:
 
     @staticmethod
     def _guard_name(expr: ast.AST) -> str | None:
-        """`auth`, `permission` or `rate_limit` when `expr` is that guard, with or without arguments."""
+        """`auth`, `permission`, `rate_limit` or `middleware` when `expr` is that guard, with or without arguments."""
         func = expr.func if isinstance(expr, ast.Call) else expr
         return func.id if isinstance(func, ast.Name) and func.id in GUARD_NAMES else None
+
+    @classmethod
+    def has_middleware(cls, node: ast.FunctionDef) -> bool:
+        return any(cls._guard_name(d) == "middleware" for d in node.decorator_list)
 
     @staticmethod
     def _is_cache_decorator(dec: ast.expr) -> bool:
@@ -547,7 +559,7 @@ class Analyzer:
             return AuthAnnotation(ability=None)
         if isinstance(expr, ast.Name) and expr.id == "admin":
             return AdminAnnotation(hidden=False)
-        if isinstance(expr, ast.Name) and expr.id in ("rate_limit", "permission"):
+        if isinstance(expr, ast.Name) and expr.id in ("rate_limit", "permission", "middleware"):
             raise self._fail(f"@{expr.id} needs arguments: without them it does nothing", expr)
 
         if not isinstance(expr, ast.Call):
@@ -779,6 +791,8 @@ class Analyzer:
                     if fname == "live":
                         if not val.args:
                             raise CompileError("live() requires at least 1 argument", file=self._file, line=stmt.lineno, col=stmt.col_offset + 1)
+                        if val.keywords:
+                            raise self._fail('live() takes no keyword arguments: live("channel", list_rows()) or live(list_rows())', stmt)
                         if len(val.args) >= 2:
                             live_vars.append(
                                 LiveVar(
@@ -819,6 +833,7 @@ class Analyzer:
         if is_interactive:
             reader = Reader(self._jsx_nodes)
             branches_as_ifs(def_node.body, reader, [0])
+            self._meta_as_head(def_node)
             flow = Flow(def_node, [p.name for p in params], bases, reader, self._file, self._helpers)
             page_bindings = [PageBinding(kind=p.kind, tree=p.tree, line=p.line) for p in flow.pages]
             for lname, val in flow.final.items():
@@ -885,6 +900,26 @@ class Analyzer:
 
     def _is_bare_call(self, node: ast.AST, name: str) -> bool:
         return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+
+    def _meta_as_head(self, def_node: ast.FunctionDef) -> None:
+        """Page.meta(name, content) as Page.head(<meta name={name} content={content} />), which follows state."""
+        for node in ast.walk(def_node):
+            if not (isinstance(node, ast.Call) and self._is_page_call(node) and node.func.attr == "meta"):  # type: ignore[attr-defined]
+                continue
+            given = {**dict(zip(("name", "content", "property_attr"), node.args)), **{k.arg: k.value for k in node.keywords}}
+            as_property = given.pop("property_attr", ast.Constant(False))
+            if set(given) != {"name", "content"} or not isinstance(as_property, ast.Constant):
+                continue
+            names = {"name": "property" if as_property.value else "name", "content": "content"}
+            attrs = [
+                AttrNode(name=names[k], kind="expr", value=ast.unparse(v), line=node.lineno, col=node.col_offset + 1)
+                for k, v in sorted(given.items(), reverse=True)
+            ]
+            self._jsx_nodes.append(ElementNode(tag="meta", attrs=attrs, line=node.lineno, col=node.col_offset + 1))
+            markup = ast.Call(ast.Name("__lyn_jsx__", ast.Load()), [ast.Constant(len(self._jsx_nodes) - 1)], [])
+            node.func.attr, node.args, node.keywords = "head", [markup], []  # type: ignore[attr-defined]
+            ast.copy_location(markup, node)
+            ast.fix_missing_locations(node)
 
     def _is_page_call(self, node: ast.AST) -> bool:
         return (

@@ -17,10 +17,22 @@ def upload_attachment(file):
         allowed_types=["image/*", "application/pdf", "text/plain"],
         extensions=["png", "jpg", "jpeg", "webp", "pdf", "txt"],
     )
-    # Store under a random name: the client's file name is for display only.
-    key = Storage.disk("local").put(f"attachments/{file.safe_name()}", file)
-    return {"ok": True, "key": key, "name": file.filename, "url": Storage.disk("local").url(key)}
+    # Stored under a random name: the client's file name is for display only.
+    key = file.store("attachments", disk="local")
+    return {"ok": True, "key": key, "name": file.filename, "url": Storage.temporary_url(key)}
 ```
+
+## Links that expire (`Storage.temporary_url()`)
+
+```python
+Storage.temporary_url("attachments/a1b2.pdf", expires=600)                 # /_lyn/files/local/attachments/a1b2.pdf?expires=...
+Storage.temporary_url("attachments/a1b2.pdf", disk="s3", expires=600)      # a presigned URL of the bucket
+```
+
+Your app answers the first one itself, so the folder stays out of `public/`. A changed, expired or unsigned link is a 404,
+and HTML, SVG and script files are downloads, never pages of your site.
+
+## What `validate()` checks
 
 `file.content_type` and `file.filename` are whatever the client sent. `validate()` doesn't rely on them alone:
 
@@ -46,9 +58,15 @@ Storage.register("local", disk)
 disk.put("docs/readme.txt", b"hello")
 data = disk.get("docs/readme.txt")
 files = disk.list("docs")
+disk.exists("docs/readme.txt")
+disk.size("docs/readme.txt")     # bytes, or None
+disk.delete("docs/readme.txt")
+```
 
-# HMAC-signed temporary URLs
-temp_url = disk.signed_url("docs/readme.txt", expires=600)
+```python
+# A signed link under `public_prefix`, for files a handler (or another server) of yours answers: check it there
+url = disk.signed_url("docs/readme.txt", expires=600)
+ok = disk.verify_signed_url("docs/readme.txt", query["expires"], query["sig"])
 ```
 
 Keys can't leave `root`: `..`, a NUL byte, or a symlink pointing outside it raise `ValueError`. New files are
@@ -74,4 +92,17 @@ Storage.register("s3", r2)
 
 url = r2.signed_url("avatars/1.png", method="GET", expires=3600)
 r2.put("avatars/1.png", png_bytes, content_type="image/png")
+r2.list("avatars")
+r2.exists("avatars/1.png")
 ```
+
+```python
+# AWS: no endpoint, the bucket is part of the host name
+s3 = Storage.S3Disk(bucket="assets", access_key=key, secret_key=secret, region="eu-west-1")
+# A service that wants the bucket in the host name on its own endpoint
+do = Storage.S3Disk(bucket="assets", access_key=key, secret_key=secret, region="fra1",
+                    endpoint="https://assets.fra1.digitaloceanspaces.com")
+```
+
+With `endpoint=`, requests go to `endpoint/bucket/key`, as R2 and MinIO want it, unless the endpoint names the bucket
+already. `path_style=True` or `False` chooses by hand.

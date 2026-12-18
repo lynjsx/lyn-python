@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 from ..auth import Auth
 from ..http.app import App
+from ..http.request import Request
 from ..project import Project
 from ..runtime.raw_html import RawHtml
 
@@ -39,8 +40,17 @@ class RequestScope:
         if scope.get("type") not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
-        with Auth.request_scope():
-            await self.app(scope, receive, send)
+
+        async def send_with_cookies(msg: dict[str, Any]) -> None:
+            if msg.get("type") == "http.response.start":
+                # Auth.attempt(), login(remember=) and logout() in an endpoint of the host app set their cookie here
+                cookies = [(b"set-cookie", c.encode("latin-1")) for c in Auth.take_response_cookies()]
+                if cookies:
+                    msg = {**msg, "headers": [*(msg.get("headers") or []), *cookies]}
+            await send(msg)
+
+        with Auth.request_scope(lambda: Request.from_asgi(scope, b"")):
+            await self.app(scope, receive, send_with_cookies)
 
 
 def mount_fastapi(fastapi_app: Any, path_or_project: str | Project | App, *, mount_path: str = "/_lyn", hot: bool = False) -> AsgiApp:

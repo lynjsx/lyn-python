@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
-from typing import Any
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Iterator
+from urllib.parse import urlencode
 
 from ..http.app import App
 from ..http.request import Request
 from ..http.response import Response
+from ..runtime.live_hub import LiveHub
+
+if TYPE_CHECKING:
+    from .browser import Browser
 
 
 class LynAssertionError(AssertionError):
@@ -99,6 +106,54 @@ class AppTester:
             hdrs.update(headers)
         return self._dispatch("POST", path, headers=hdrs, body=json.dumps(data if data is not None else {}))
 
+    def post(self, path: str, form: dict[str, Any] | None = None, *, headers: dict[str, str] | None = None) -> TestResponse:
+        """Sends a form, as a browser does for `<form method="post">`."""
+        hdrs = {"Content-Type": "application/x-www-form-urlencoded", **(headers or {})}
+        return self._dispatch("POST", path, headers=hdrs, body=urlencode(form or {}, doseq=True))
+
+    def put_json(self, path: str, data: Any = None, *, headers: dict[str, str] | None = None) -> TestResponse:
+        hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        return self._dispatch("PUT", path, headers=hdrs, body=json.dumps(data if data is not None else {}))
+
+    def browser(self, path: str | None = None, *, timeout: float = 20.0) -> Browser:
+        """Opens a page in a headless browser (it needs Node.js) that shares this client's cookies and user."""
+        from .browser import Browser
+
+        return Browser(self, path, timeout=timeout)
+
+    def live(self, *channels: str, since: int | str = 0) -> list[dict[str, Any]]:
+        """The events on these live() channels that this client's user may see, oldest first: `{"id", "channel",
+        "payload"}`."""
+        query = urlencode({"channels": ",".join(channels), "since": since})
+        return self.get(f"{self.app.project.config.live_path}?{query}").assert_ok().json["events"]
+
+    @contextmanager
+    def assert_live(self, channel: str, payload: Any = ...) -> Iterator[list[dict[str, Any]]]:
+        """The block must publish an event (with this payload, when given) that this client's user may see:
+
+        with http.assert_live("notes"):
+            http.rpc("save_note", ["hi"])
+        """
+        events: list[dict[str, Any]] = []
+        before = LiveHub.events_since(0, channels=[])["cursor"]
+        yield events
+        events += self.live(channel, since=before)
+        seen = [e["payload"] for e in events]
+        if not seen or (payload is not ... and payload not in seen):
+            what = "" if payload is ... else f" with {payload!r}"
+            raise LynAssertionError(f"Expected an event on {channel!r}{what} that this user may see, got {seen!r}")
+
+    @contextmanager
+    def assert_no_live(self, channel: str) -> Iterator[None]:
+        """The block must publish nothing on the channel that this client's user may see."""
+        before = LiveHub.events_since(0, channels=[])["cursor"]
+        yield
+        seen = [e["payload"] for e in self.live(channel, since=before)]
+        if seen:
+            raise LynAssertionError(f"Expected no event on {channel!r}, got {seen!r}")
+
     def delete_json(self, path: str, data: Any = None, *, headers: dict[str, str] | None = None) -> TestResponse:
         hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
         if headers:
@@ -158,21 +213,22 @@ class AppTester:
     def _dispatch(
         self, method: str, path: str, *, headers: dict[str, str] | None = None, body: bytes | str = b""
     ) -> TestResponse:
-        merged = dict(self._default_headers)
-        if headers:
-            merged.update(headers)
-        if self._cookies and not any(k.lower() == "cookie" for k in merged):
-            merged["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
-        req = Request.build(method=method, path=path, headers=merged, body=body)
+        return TestResponse(self.send(Request.build(method=method, path=path, headers=headers, body=body)))
+
+    def send(self, req: Request) -> Response:
+        """The app's answer to a Request, with this client's cookies and default headers, which it fills in."""
+        for key, val in self._default_headers.items():
+            req.headers.setdefault(key.lower(), val)
+        if self._cookies:
+            req.headers.setdefault("cookie", "; ".join(f"{k}={v}" for k, v in self._cookies.items()))
         resp = self.app.handle(req)
-        set_cookie = resp.headers.get("set-cookie")
-        if set_cookie:
+        for set_cookie in [v for k, v in resp.header_items() if k == "set-cookie"]:
             first = set_cookie.split(";", 1)[0].strip()
             if "=" in first:
                 ck, cv = first.split("=", 1)
                 ck = ck.strip()
-                if "max-age=0" in set_cookie.lower() or cv == "":
+                if re.search(r"max-age=0(?!\d)", set_cookie, re.IGNORECASE) or cv == "":
                     self._cookies.pop(ck, None)
                 else:
                     self._cookies[ck] = cv.strip()
-        return TestResponse(resp)
+        return resp

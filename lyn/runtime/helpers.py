@@ -14,6 +14,7 @@ from ..env import Env
 from ..errors import LynError, RpcError, ValidationError
 from ..events import Events
 from ..mail import Mail
+from ..middleware import Middleware, middleware
 from ..permissions import Permission, Permissions, is_allowed, isAllowed, permission
 from ..queue import Queue
 from ..schedule import Schedule
@@ -135,6 +136,13 @@ def emit_event(name: str, payload: Any = None) -> list[Any]:
     return Events.emit(name, payload if payload is not None else {})
 
 
+class Query:
+    """`def Users(tab: Query[str] = "all", page: Query[int] = 1)`: page parameters that the query string sets."""
+
+    def __class_getitem__(cls, kind: Any) -> Any:
+        return kind
+
+
 def navigate(_url: str, **_opts: Any) -> None:
     return None
 
@@ -229,6 +237,8 @@ __all__ = [
     "Schedule",
     "Storage",
     "Mail",
+    "Middleware",
+    "Query",
     "Auth",
     "Events",
     "Service",
@@ -244,6 +254,7 @@ __all__ = [
     "auth",
     "rate_limit",
     "service",
+    "middleware",
     "env",
     "raw_html",
     "z_index",

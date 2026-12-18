@@ -12,10 +12,10 @@ import shutil
 import sys
 import threading
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from .compiler.analyzer import AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
+from .compiler.analyzer import Analyzer, AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
 from .compiler.file_compiler import CompiledFile, FileCompiler
 from .compiler.py_emitter import compile_module
 from .config import Config
@@ -66,6 +66,12 @@ def _path_params_fit(param_defs: list[Any], values: dict[str, str]) -> bool:
             except RpcError:
                 return False
     return True
+
+
+def _query_type(param: Any) -> str | None:
+    """`int` for a parameter annotated `Query[int]`."""
+    m = re.fullmatch(r"(?:lyn\.)?Query(?:\[(.+)\])?", (param.annotation or "").strip().strip("'\""), re.DOTALL)
+    return (m.group(1) or "str") if m else None
 
 
 class _BootstrapApp:
@@ -549,6 +555,8 @@ class Project:
             for fn in cf.functions:
                 if fn.called_from_handlers:
                     self.server_registry.register(fn.name, mod, fn)
+                if fn.service is not None:
+                    self.server_registry.register_service(fn.name, mod, fn)
                 if fn.route is not None:
                     regex, pnames = self._compile_route_pattern(fn.route.path)
                     self.endpoint_routes.append(
@@ -629,10 +637,15 @@ class Project:
         """Guards that nothing would ever run: their targets are public, whatever the source says."""
         errors = []
         for comp in cf.components:
+            if Analyzer.has_middleware(comp.ast_node) and not self._answers_requests(cf.file, comp):
+                errors.append((comp, f"@middleware does nothing on <{comp.name}>, which isn't a page or a Layout: put it on the page"))
+            for p in comp.params:
+                if p.default_code is None and _query_type(p) is not None:
+                    errors.append((comp, f"{p.name}: Query[...] needs a default, for a URL without it: {p.name}: {p.annotation} = ..."))
             if comp.rate_limit is not None and not self._answers_requests(cf.file, comp):
                 errors.append((comp, f"@rate_limit does nothing on <{comp.name}>, which isn't a page or a Layout: put it on the page"))
         for fn in cf.functions:
-            guarded = fn.auth or fn.rate_limit or any(p.enforce for p in fn.permissions)
+            guarded = fn.auth or fn.rate_limit or any(p.enforce for p in fn.permissions) or Analyzer.has_middleware(fn.ast_node)
             requested = fn.route or fn.admin or fn.service or fn.called_from_handlers
             if guarded and not requested:
                 errors.append((
@@ -668,7 +681,7 @@ class Project:
                 if not self._answers_requests(file, comp):
                     add(f"<{comp.name}>", "component", comp, file)
             for fn in cf.functions:
-                if fn.called_from_handlers:
+                if fn.called_from_handlers or fn.service is not None:
                     add(f"{fn.name}()", "server function", fn, file)
         return errors
 
@@ -761,9 +774,11 @@ class Project:
         self, comp_def: ComponentDef, params: dict[str, str], request: Any = None
     ) -> dict[str, Any]:
         """A page's arguments: its path parameters, converted as endpoint arguments are, and a parameter named
-        `request` (the Request). Other parameters keep their defaults: a URL never sets them, so a visitor can't
-        turn on `def Report(show_all: bool = False)`; read the query string from `request.query` instead."""
-        from .runtime.server_registry import coerce_argument
+        `request` (the Request), and those annotated `Query[...]`, from the query string (a value that isn't one keeps
+        the default). Others keep their defaults: a URL never sets them, so a visitor can't turn on
+        `def Report(show_all: bool = False)`."""
+        from .errors import RpcError
+        from .runtime.server_registry import coerce_argument, parse_annotation
 
         kwargs: dict[str, Any] = {}
         for p in comp_def.params:
@@ -773,6 +788,14 @@ class Project:
                 kwargs[p.name] = coerce_argument(p, params[p.name])
             elif p.name == "request":
                 kwargs[p.name] = request
+            elif request is not None and p.name in request.query and (wanted := _query_type(p)) is not None:
+                several = parse_annotation(wanted)[0] in ("list", "tuple")
+                try:
+                    kwargs[p.name] = coerce_argument(
+                        replace(p, annotation=wanted), request.query_lists[p.name] if several else request.query[p.name]
+                    )
+                except RpcError:
+                    pass
         return kwargs
 
     def _layout_key(self, mod: Any, name: str) -> str:

@@ -1354,9 +1354,7 @@ class AdminPanel:
         if u is None and self.project.config.auth_resolver is not None:
             u = self.project.config.auth_resolver(request)
         if u is None:
-            lyn_tok = request.cookies.get("lyn_session")
-            if lyn_tok:
-                u = Auth.decode_session(lyn_tok)
+            u = Auth.user_from_request(request)
         if u is None:
             u = Auth.user()
         return self._normalize_user(u)

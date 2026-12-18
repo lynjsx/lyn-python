@@ -6,6 +6,7 @@ from typing import Any, Callable, Iterable
 
 from ..auth import Auth
 from ..http.app import App
+from ..http.request import Request
 from ..project import Project
 
 
@@ -30,6 +31,12 @@ class WsgiMiddleware:
         path = str(environ.get("PATH_INFO", "/"))
         if path == self._prefix or path.startswith(self._prefix + "/"):
             return self.lyn_app(environ, start_response)
+
+        def start(status: str, headers: list[tuple[str, str]], *exc_info: Any) -> Any:
+            # Auth.attempt(), login(remember=) and logout() in a view of the host app set their cookie here
+            cookies = [("Set-Cookie", c) for c in Auth.take_response_cookies()]
+            return start_response(status, [*headers, *cookies], *exc_info)
+
         # Auth.login() in a view of the host app must not sign in the next visitor
-        with Auth.request_scope():
-            return self._host_app(environ, start_response)
+        with Auth.request_scope(lambda: Request.from_wsgi({**environ, "wsgi.input": None, "CONTENT_LENGTH": ""})):
+            return self._host_app(environ, start)

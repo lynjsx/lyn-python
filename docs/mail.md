@@ -1,6 +1,13 @@
 # Mailer & Component HTML Emails (`lyn.Mail`)
 
-Render `.lynpy` components directly into HTML emails and deliver via `ArrayDriver` (tests), `LogDriver` (dev), or stdlib `smtplib` `SmtpDriver` (STARTTLS / SSL / AUTH).
+```python
+from lyn import Mail
+
+Mail.deliver(to="ada@example.com", subject="Hi", text="Hello")
+Mail.queue(to="ada@example.com", subject="Hi", text="Hello")      # sent by a background job: the page doesn't wait
+```
+
+Without a driver, development keeps messages in memory (`Mail.sent()`); in production sending raises until you choose one.
 
 ## Rendering `.lynpy` Email Templates
 
@@ -29,6 +36,35 @@ Mail.deliver_component(
     subject="Welcome to Lyn Python!",
 )
 ```
+
+## Resend, Postmark or Mailgun
+
+```python
+# bootstrap.py
+Mail.use(Mail.HttpApiDriver(provider="resend", api_key=Env.require("RESEND_API_KEY")))
+```
+
+```python
+Mail.use(Mail.HttpApiDriver(provider="postmark", api_key=Env.require("POSTMARK_TOKEN")))
+```
+
+```python
+Mail.use(Mail.HttpApiDriver(provider="mailgun", api_key=Env.require("MAILGUN_KEY"), domain="mg.example.com"))
+```
+
+A message the service refuses raises `RuntimeError` with its answer. `endpoint=` sends to another address, such as
+Mailgun's EU one (`https://api.eu.mailgun.net/v3/mg.example.com/messages`).
+
+## Sending in the background
+
+```python
+def sign_up(email: str):
+    Mail.queue(to=email, subject="Welcome", html="<p>Glad you're here.</p>")
+    Mail.queue(to=email, subject="How is it going?", text="Any questions?", delay=3 * 86_400)
+```
+
+A worker sends it and tries again when that fails (see [Queue & Schedule](queue-and-schedule.md)): run `lynpy queue:work`
+with the same bootstrap file. A wrong address raises right away, in the code that queued it.
 
 ## Configuring SMTP
 
@@ -65,8 +101,14 @@ add recipients. `from_addr` is checked the same way.
 ## Testing Emails (`Mail.fake()`)
 
 ```python
-mailbox = Mail.fake()
-Mail.deliver(to="user@example.com", subject="Hi", text="Hello")
-assert len(mailbox.sent) == 1
-assert mailbox.sent[0].subject == "Hi"
+Mail.fake()
+Mail.deliver(to="user@example.com", subject="Welcome to Lyn", text="Hello")
+
+Mail.assert_sent(to="user@example.com", subject="Welcome", count=1)
+assert Mail.sent()[0].text == "Hello"
+```
+
+```python
+Queue.work_all()             # runs queued mail too
+Mail.assert_nothing_sent()
 ```

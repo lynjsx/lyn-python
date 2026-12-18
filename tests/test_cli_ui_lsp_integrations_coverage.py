@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -69,9 +70,9 @@ class CliCoverageTest(unittest.TestCase):
                     mstart.assert_called_once()
                     self.assertEqual(os.environ.get("LYN_SPLIT_ROLE"), "billing")
 
-                # queue:work --once and continuous loop interrupted by KeyboardInterrupt
+                # queue:work --once, and the continuous loop until SIGTERM
                 self.assertEqual(Cli.run(["queue:work", app_dir, "--once"]), 0)
-                with patch("lyn.cli.time.sleep", side_effect=KeyboardInterrupt):
+                with patch("lyn.queue.time.sleep", side_effect=lambda _s: signal.raise_signal(signal.SIGTERM)):
                     self.assertEqual(Cli.run(["queue:work", app_dir]), 0)
 
                 # schedule:run

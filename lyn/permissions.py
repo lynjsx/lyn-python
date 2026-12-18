@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .auth import Auth, _request_box, _request_permissions
+from ._dialects import id_column
 from .db import Db
 
 _UNSET = object()
@@ -262,74 +263,52 @@ class Permissions:
         if cls._tables_ensured and cls.has_tables():
             return
 
+        # The types are SQLite's, so tables of older versions stay the same. MySQL can't index TEXT or give it a default.
         conn = Db.connection()
-        pk = "INTEGER PRIMARY KEY AUTOINCREMENT" if conn.native is None else "INTEGER PRIMARY KEY"
-
-        conn.execute(
-            f"""CREATE TABLE IF NOT EXISTS "{cls.TABLE_PERMISSIONS}" (
-                id {pk},
-                perm_key TEXT NOT NULL UNIQUE,
-                label TEXT NOT NULL DEFAULT '',
-                category TEXT NOT NULL DEFAULT 'General',
+        mysql = conn.dialect == "mysql"
+        pk = id_column(conn.dialect)
+        key, text, ref = ("VARCHAR(191)", "VARCHAR(255)", "BIGINT") if mysql else ("TEXT", "TEXT", "INTEGER")
+        tables = {
+            cls.TABLE_PERMISSIONS: f"""
+                perm_key {key} NOT NULL UNIQUE,
+                label {text} NOT NULL DEFAULT '',
+                category {text} NOT NULL DEFAULT 'General',
                 description TEXT,
                 is_custom INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT,
-                updated_at TEXT
-            )"""
-        )
-        conn.execute(
-            f"""CREATE TABLE IF NOT EXISTS "{cls.TABLE_ROLES}" (
-                id {pk},
-                slug TEXT NOT NULL UNIQUE,
-                name TEXT NOT NULL,
+                updated_at TEXT""",
+            cls.TABLE_ROLES: f"""
+                slug {key} NOT NULL UNIQUE,
+                name {text} NOT NULL,
                 description TEXT,
                 is_system INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT,
-                updated_at TEXT
-            )"""
-        )
-        conn.execute(
-            f"""CREATE TABLE IF NOT EXISTS "{cls.TABLE_ROLE_PERMISSIONS}" (
-                id {pk},
-                role_id INTEGER NOT NULL,
-                permission_key TEXT NOT NULL,
-                UNIQUE(role_id, permission_key)
-            )"""
-        )
-        conn.execute(
-            f"""CREATE TABLE IF NOT EXISTS "{cls.TABLE_GROUPS}" (
-                id {pk},
-                slug TEXT NOT NULL UNIQUE,
-                name TEXT NOT NULL,
+                updated_at TEXT""",
+            cls.TABLE_ROLE_PERMISSIONS: f"""
+                role_id {ref} NOT NULL,
+                permission_key {key} NOT NULL,
+                UNIQUE(role_id, permission_key)""",
+            cls.TABLE_GROUPS: f"""
+                slug {key} NOT NULL UNIQUE,
+                name {text} NOT NULL,
                 description TEXT,
                 created_at TEXT,
-                updated_at TEXT
-            )"""
-        )
-        conn.execute(
-            f"""CREATE TABLE IF NOT EXISTS "{cls.TABLE_GROUP_MEMBERS}" (
-                id {pk},
-                group_id INTEGER NOT NULL,
-                user_id TEXT NOT NULL,
-                UNIQUE(group_id, user_id)
-            )"""
-        )
-        conn.execute(
-            f"""CREATE TABLE IF NOT EXISTS "{cls.TABLE_GROUP_ROLES}" (
-                id {pk},
-                group_id INTEGER NOT NULL,
-                role_id INTEGER NOT NULL,
-                UNIQUE(group_id, role_id)
-            )"""
-        )
-        conn.execute(
-            f"""CREATE TABLE IF NOT EXISTS "{cls.TABLE_USER_ROLES}" (
-                id {pk},
-                user_id TEXT NOT NULL,
-                role_id INTEGER NOT NULL,
-                UNIQUE(user_id, role_id)
-            )"""
-        )
+                updated_at TEXT""",
+            cls.TABLE_GROUP_MEMBERS: f"""
+                group_id {ref} NOT NULL,
+                user_id {key} NOT NULL,
+                UNIQUE(group_id, user_id)""",
+            cls.TABLE_GROUP_ROLES: f"""
+                group_id {ref} NOT NULL,
+                role_id {ref} NOT NULL,
+                UNIQUE(group_id, role_id)""",
+            cls.TABLE_USER_ROLES: f"""
+                user_id {key} NOT NULL,
+                role_id {ref} NOT NULL,
+                UNIQUE(user_id, role_id)""",
+        }
+        for table, columns in tables.items():
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {conn.quote_ident(table)} (\n                id {pk},{columns}\n            )")
         cls._tables_ensured = True
 
     # -------------------------------------------------------------------------

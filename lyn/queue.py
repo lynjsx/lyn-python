@@ -1,20 +1,46 @@
-"""Durable zero-dependency Job Queue with retries, exponential backoff, unique keys,
-dead-letter recovery, and realtime UI progress streaming (`job.progress(pct, msg)`).
+"""Durable zero-dependency Job Queue with retries, exponential backoff, unique keys, priorities, owners, leases (a job
+whose worker died is taken by another one), dead-letter recovery, and realtime UI progress (`job.progress(pct, msg)`).
+
+Jobs are in this process's memory, in a folder (`Queue.use_directory`) or in a table (`Queue.use_database`): with the
+last two, `lynpy queue:work` runs what the web process dispatches.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
 import time
+from contextlib import nullcontext
 from typing import Any, Callable
 
 from ._fs import FileLock, make_private_dir, write_private
 from .env import Env
 from .errors import RpcError
 from .runtime.live_hub import LiveHub
+
+log = logging.getLogger("lyn")
+
+# Seconds a worker holds a job before another may take it: its worker died, or hangs
+DEFAULT_LEASE = 300.0
+
+# Jobs the framework itself defines (Mail.queue): known to every manager
+BUILTIN_JOBS: dict[str, dict[str, Any]] = {}
+
+
+def builtin_job(name: str, handler: Callable[[Any, JobContext], Any], *, max_attempts: int = 3) -> None:
+    BUILTIN_JOBS[name] = {"handler": handler, "max_attempts": max_attempts, "lease_seconds": DEFAULT_LEASE}
+
+
+def _json_safe(value: Any) -> Any:
+    """What a job returns, as the JSON it is stored and sent as; None for what has none (an object that holds itself)."""
+    try:
+        return json.loads(json.dumps(value, default=str))
+    except (TypeError, ValueError, RecursionError):
+        return None
 
 
 class JobContext:
@@ -24,6 +50,12 @@ class JobContext:
         self.name: str = record["name"]
         self.payload: Any = record["payload"]
         self.attempts: int = record["attempts"]
+        self.owner: str | None = record.get("owner")
+
+    def extend_lease(self) -> bool:
+        """For a job that runs longer than its lease without reporting progress (which extends it too): call this, or
+        another worker takes the job."""
+        return self._manager.extend_lease(self.id)
 
     def progress(self, percent: int, message: str | None = None, extra: Any = None) -> dict[str, Any] | None:
         pct = min(max(int(percent), 0), 100)
@@ -82,8 +114,26 @@ class QueueManager:
         with self._guard:
             pass
 
-    def define(self, name: str, handler: Callable[[Any, JobContext], Any], *, max_attempts: int = 3) -> None:
-        self._handlers[str(name)] = {"handler": handler, "max_attempts": int(max_attempts)}
+    def define(
+        self,
+        name: str,
+        handler: Callable[[Any, JobContext], Any],
+        *,
+        max_attempts: int = 3,
+        lease_seconds: float = DEFAULT_LEASE,
+    ) -> None:
+        self._handlers[str(name)] = {
+            "handler": handler,
+            "max_attempts": int(max_attempts),
+            "lease_seconds": float(lease_seconds),
+        }
+
+    def _spec(self, name: str) -> dict[str, Any] | None:
+        return self._handlers.get(name) or BUILTIN_JOBS.get(name)
+
+    def _lease(self, rec: dict[str, Any], now: float | None = None) -> float:
+        spec = self._spec(rec["name"])
+        return (time.time() if now is None else now) + float(spec["lease_seconds"] if spec else DEFAULT_LEASE)
 
     def dispatch(
         self,
@@ -93,17 +143,18 @@ class QueueManager:
         delay: float = 0.0,
         max_attempts: int | None = None,
         unique_key: str | None = None,
+        priority: int = 0,
+        owner: Any = None,
     ) -> str:
-        spec = self._handlers.get(str(name))
+        """`unique_key`: while a job with it waits or runs, its id is returned instead of a second job. `priority`: a
+        higher one runs first. `owner`: the id of the user it is for (see job_guard)."""
+        spec = self._spec(str(name))
         now = time.time()
         with self._guard:
             if unique_key is not None:
-                for existing in self._jobs.values():
-                    if (
-                        existing.get("unique_key") == unique_key
-                        and existing.get("status") in ("queued", "running")
-                    ):
-                        return existing["id"]
+                existing = self._with_key(unique_key)
+                if existing is not None:
+                    return str(existing["id"])
 
             jid = f"job_{secrets.token_hex(16)}"
             rec: dict[str, Any] = {
@@ -118,14 +169,66 @@ class QueueManager:
                 "available_at": now + float(delay),
                 "created_at": now,
                 "unique_key": unique_key,
+                "priority": int(priority),
+                "owner": None if owner is None else str(owner),
+                "lease_until": None,
                 "error": None,
                 "result": None,
             }
-            self._jobs[jid] = rec
-            self._order.append(jid)
-            self._persist(rec)
+            taken = self._add(rec)
+        if taken is not None:
+            return taken
         self._publish_progress(rec)
         return jid
+
+    # --- the store: memory, and a folder that mirrors it (DatabaseQueueManager has a table instead) ---
+
+    def _load(self, job_id: str) -> dict[str, Any] | None:
+        return self._jobs.get(str(job_id))
+
+    def _records(self) -> list[dict[str, Any]]:
+        return [self._jobs[j] for j in self._order if j in self._jobs]
+
+    def _with_key(self, unique_key: str) -> dict[str, Any] | None:
+        for rec in self._jobs.values():
+            if rec.get("unique_key") == unique_key and rec.get("status") in ("queued", "running"):
+                return rec
+        return None
+
+    def _add(self, rec: dict[str, Any]) -> str | None:
+        """Stores a new job. The id of another one when that has its unique key."""
+        self._jobs[rec["id"]] = rec
+        self._order.append(rec["id"])
+        self._persist(rec)
+        return None
+
+    def _claim(self, now: float) -> dict[str, Any] | None:
+        """The next job to run, taken: queued and due, or running with a lease that ended (its worker died). The
+        highest priority first, then the oldest."""
+        best: dict[str, Any] | None = None
+        for rec in self._records():
+            if self._claimable(rec, now) and (best is None or rec.get("priority", 0) > best.get("priority", 0)):
+                best = rec
+        if best is not None:
+            self._take(best, now)
+            self._persist(best)
+        return best
+
+    @staticmethod
+    def _claimable(rec: dict[str, Any], now: float) -> bool:
+        if rec["status"] == "queued":
+            return bool(rec["available_at"] <= now)
+        return rec["status"] == "running" and (rec.get("lease_until") or float("inf")) <= now
+
+    def _take(self, rec: dict[str, Any], now: float) -> None:
+        rec["status"] = "running"
+        rec["attempts"] += 1
+        rec["lease_until"] = self._lease(rec, now)
+
+    def _mine(self, rec: dict[str, Any]) -> bool:
+        """Whether this worker still has the job: after its lease ended, another one may have taken it."""
+        stored = self._load(rec["id"])
+        return stored is not None and stored["attempts"] == rec["attempts"]
 
     def update_progress(
         self,
@@ -137,10 +240,12 @@ class QueueManager:
         extra: Any = None,
     ) -> dict[str, Any] | None:
         with self._guard:
-            rec = self._jobs.get(str(job_id))
+            rec = self._load(job_id)
             if rec is None:
                 return None
             rec["percent"] = int(percent)
+            if rec["status"] == "running":
+                rec["lease_until"] = self._lease(rec)
             if message is not None:
                 rec["message"] = message
             if status is not None:
@@ -151,9 +256,34 @@ class QueueManager:
         self._publish_progress(rec)
         return dict(rec)
 
+    def extend_lease(self, job_id: str) -> bool:
+        with self._guard:
+            rec = self._load(job_id)
+            if rec is None or rec["status"] != "running":
+                return False
+            rec["lease_until"] = self._lease(rec)
+            self._persist(rec)
+            return True
+
+    def owner_of(self, job_id: str) -> str | None:
+        with self._guard:
+            rec = self._load(job_id)
+            return rec.get("owner") if rec else None
+
+    def job_guard(self, user_key: str = "id") -> Callable[[Any, str], bool]:
+        """A guard for the progress channels that lets in only the user a job was dispatched for (`owner=`):
+        `Live.channel("job:*", Queue.job_guard())`. `user_key`: the field of the signed-in user that holds the id."""
+
+        def guard(user: Any, channel: str) -> bool:
+            uid = user.get(user_key) if isinstance(user, dict) else getattr(user, user_key, None)
+            owner = self.owner_of(str(channel).removeprefix("job:"))
+            return owner is not None and uid is not None and str(uid) == owner
+
+        return guard
+
     def progress(self, job_id: str) -> dict[str, Any] | None:
         with self._guard:
-            rec = self._jobs.get(str(job_id))
+            rec = self._load(job_id)
             if rec is None:
                 return None
             error, message = rec["error"], rec["message"]
@@ -176,39 +306,57 @@ class QueueManager:
 
     def work_next(self, *, now: float | None = None) -> dict[str, Any] | None:
         ts = time.time() if now is None else float(now)
-        rec: dict[str, Any] | None = None
         with self._guard:
-            for jid in self._order:
-                j = self._jobs.get(jid)
-                if j and j["status"] == "queued" and j["available_at"] <= ts:
-                    rec = j
-                    rec["status"] = "running"
-                    rec["attempts"] += 1
-                    self._persist(rec)
-                    break
+            claimed = self._claim(ts)
+            # A copy: what another worker does with the job once the lease has ended must not show up here
+            rec = dict(claimed) if claimed else None
         if rec is None:
             return None
+        if rec["attempts"] > rec["max_attempts"]:
+            return self._fail_job(rec, "The worker that ran the job stopped before it was done")
 
         self._publish_progress(rec)
-        spec = self._handlers.get(rec["name"])
+        spec = self._spec(rec["name"])
         if spec is None:
             return self._fail_job(rec, f"No job handler defined for '{rec['name']}'")
 
         try:
-            ctx = JobContext(self, rec)
-            res = spec["handler"](rec["payload"], ctx)
-            with self._guard:
-                rec["status"] = "completed"
-                rec["percent"] = 100
-                if rec["message"] == "Queued":
-                    rec["message"] = "Completed"
-                rec["result"] = res
-                rec["error"] = None
-                self._persist(rec)
-            self._publish_progress(rec)
-            return dict(rec)
+            res = _json_safe(spec["handler"](rec["payload"], JobContext(self, rec)))
         except Exception as exc:
+            log.warning("job %s (%s) failed: %s", rec["name"], rec["id"], type(exc).__name__, exc_info=exc)
             return self._fail_job(rec, str(exc), str(exc) if isinstance(exc, RpcError) else None)
+        with self._guard:
+            # Progress went to the store: from what it has now
+            stored = self._load(rec["id"])
+            if stored is None or not self._mine(rec):
+                return rec
+            stored.update(status="completed", percent=100, result=res, error=None, lease_until=None)
+            if stored["message"] == "Queued":
+                stored["message"] = "Completed"
+            self._persist(stored)
+            done = dict(stored)
+        self._publish_progress(done)
+        return done
+
+    def work(
+        self,
+        *,
+        stop: Callable[[], bool] = lambda: False,
+        sleep: float = 0.5,
+        on_job: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> int:
+        """Runs jobs until `stop()` is true (asked between two jobs), waiting `sleep` seconds when none is due.
+        Returns how many it ran."""
+        count = 0
+        while not stop():
+            job = self.work_next()
+            if job is None:
+                time.sleep(sleep)
+                continue
+            count += 1
+            if on_job is not None:
+                on_job(job)
+        return count
 
     def work_all(self, *, now: float | None = None) -> list[dict[str, Any]]:
         ran: list[dict[str, Any]] = []
@@ -222,10 +370,13 @@ class QueueManager:
     def retry_failed(self, job_id: str | None = None) -> int:
         count = 0
         with self._guard:
-            for rec in self._jobs.values():
+            for rec in self._records():
                 if rec["status"] == "failed" and (job_id is None or rec["id"] == job_id):
+                    if rec.get("unique_key") is not None and self._with_key(rec["unique_key"]) is not None:
+                        continue  # the same work waits or runs already
                     rec["status"] = "queued"
                     rec["attempts"] = 0
+                    rec["percent"] = 0
                     rec["available_at"] = time.time()
                     rec["error"] = None
                     rec["message"] = "Re-queued"
@@ -235,7 +386,7 @@ class QueueManager:
 
     def stats(self) -> dict[str, Any]:
         with self._guard:
-            all_jobs = list(self._jobs.values())
+            all_jobs = self._records()
             return {
                 "queued": sum(1 for j in all_jobs if j["status"] == "queued"),
                 "running": sum(1 for j in all_jobs if j["status"] == "running"),
@@ -246,10 +397,16 @@ class QueueManager:
 
     def failed_jobs(self) -> list[dict[str, Any]]:
         with self._guard:
-            return [dict(j) for j in self._jobs.values() if j["status"] == "failed"]
+            return [dict(j) for j in self._records() if j["status"] == "failed"]
 
     def _fail_job(self, rec: dict[str, Any], err_msg: str, public_error: str | None = None) -> dict[str, Any]:
         with self._guard:
+            stored = self._load(rec["id"])
+            if stored is None or not self._mine(rec):
+                return rec
+            rec = stored
+            rec["attempts"] = min(rec["attempts"], rec["max_attempts"])
+            rec["lease_until"] = None
             rec["error"] = err_msg
             rec["public_error"] = public_error
             if rec["attempts"] < rec["max_attempts"]:
@@ -260,8 +417,9 @@ class QueueManager:
                 rec["status"] = "failed"
                 rec["message"] = f"Failed: {err_msg}"
             self._persist(rec)
+            rec = dict(rec)
         self._publish_progress(rec)
-        return dict(rec)
+        return rec
 
     def _publish_progress(self, rec: dict[str, Any]) -> None:
         LiveHub.notify(f"job:{rec['id']}", self.progress(rec["id"]))
@@ -332,6 +490,130 @@ class QueueManager:
     )
 
 
+class DatabaseQueueManager(QueueManager):
+    """Jobs in the table `_lyn_jobs` of a Db connection. A worker takes a job with one UPDATE that names the state it
+    saw, so of several workers only one gets it. A job dispatched in a transaction is there once it commits."""
+
+    TABLE = "_lyn_jobs"
+    _TEXT = ("payload", "result", "extra")
+
+    def __init__(self, connection: str = "default") -> None:
+        self._connection = str(connection)
+        self._ready: Any = None
+        super().__init__()
+        # The database keeps the steps apart. (A lock held while waiting for the connection, which a thread in a
+        # transaction has when it dispatches a job, would stop both.)
+        self._guard = nullcontext()  # type: ignore[assignment]
+
+    def _table(self) -> Any:
+        from .db import Db
+
+        conn = Db.connection(self._connection)
+        if self._ready is not conn:
+            Db.Schema(conn).create_missing(self.TABLE, self._columns)
+            if not conn.in_transaction():  # (a rollback would take the new table away again)
+                self._ready = conn
+        return conn.table(self.TABLE)
+
+    @staticmethod
+    def _columns(t: Any) -> None:
+        t.string("id", 40).unique()
+        t.string("name", 190)
+        t.string("status", 20)
+        t.integer("percent")
+        t.integer("attempts")
+        t.integer("max_attempts")
+        t.integer("priority")
+        for name in ("available_at", "created_at"):
+            t.float(name)
+        t.float("lease_until").nullable()
+        t.text("unique_key").nullable()
+        # The key's hash while the job waits or runs, else NULL: the database itself refuses a second one
+        t.string("active_key", 64).nullable().unique()
+        t.string("owner", 190).nullable()
+        for name in ("payload", "message", "error", "public_error", "result", "extra"):
+            t.long_text(name).nullable()
+        t.index("status", "available_at")
+
+    def _row(self, rec: dict[str, Any]) -> dict[str, Any]:
+        row = {k: rec.get(k) for k in ("id", "name", "status", "percent", "attempts", "max_attempts", "priority", "available_at",
+                                       "created_at", "lease_until", "unique_key", "owner", "message", "error", "public_error")}
+        row.update({k: json.dumps(rec.get(k), default=str) for k in self._TEXT})
+        key = rec.get("unique_key")
+        active = key is not None and rec["status"] in ("queued", "running")
+        row["active_key"] = hashlib.sha256(str(key).encode("utf-8")).hexdigest() if active else None
+        return row
+
+    def _record(self, row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        rec = {k: v for k, v in row.items() if k != "active_key"}
+        for k in self._TEXT:
+            rec[k] = json.loads(rec[k]) if rec[k] else None
+        return rec
+
+    def _load(self, job_id: str) -> dict[str, Any] | None:
+        return self._record(self._table().where("id", str(job_id)).first())
+
+    def _records(self) -> list[dict[str, Any]]:
+        return [r for r in map(self._record, self._table().order_by("created_at").get()) if r]
+
+    def _with_key(self, unique_key: str) -> dict[str, Any] | None:
+        digest = hashlib.sha256(str(unique_key).encode("utf-8")).hexdigest()
+        return self._record(self._table().where("active_key", digest).first())
+
+    def _add(self, rec: dict[str, Any]) -> str | None:
+        table = self._table()
+        try:
+            with table._conn.transaction():  # (in the caller's transaction: a savepoint, which the refusal ends)
+                table.insert(self._row(rec))
+            return None
+        except Exception:
+            other = self._with_key(rec["unique_key"]) if rec["unique_key"] is not None else None
+            if other is None:
+                raise
+            return str(other["id"])
+
+    def _persist(self, rec: dict[str, Any]) -> None:
+        row = self._row(rec)
+        self._table().where("id", row.pop("id")).update(row)
+
+    def _claim(self, now: float) -> dict[str, Any] | None:
+        while True:
+            row = (
+                self._table()
+                .where(lambda q: q.where("status", "queued").where("available_at", "<=", now))
+                .or_where(lambda q: q.where("status", "running").where("lease_until", "<=", now))
+                .order_by("priority", "desc")
+                .order_by("created_at")
+                .first()
+            )
+            rec = self._record(row)
+            if rec is None:
+                return None
+            seen = {"id": rec["id"], "status": rec["status"], "attempts": rec["attempts"]}
+            self._take(rec, now)
+            took = {k: rec[k] for k in ("status", "attempts", "lease_until")}
+            if self._table().where(seen).update(took):
+                return rec
+            # Another worker was faster: the next one
+
+    def stats(self) -> dict[str, Any]:
+        counts = dict.fromkeys(("queued", "running", "completed", "failed"), 0)
+        for row in self._table().select("status", "COUNT(*) AS n").group_by("status").get():
+            counts[row["status"]] = int(row["n"])
+        recent = self._table().order_by("created_at", "desc").limit(25).get()
+        return {**counts, "recent": [self._record(r) for r in recent]}
+
+    def failed_jobs(self) -> list[dict[str, Any]]:
+        rows = self._table().where("status", "failed").order_by("created_at").get()
+        return [r for r in map(self._record, rows) if r]
+
+    def _publish_progress(self, rec: dict[str, Any]) -> None:
+        # Once it can be read: a page that asks for the job before the commit would find nothing
+        self._table()._conn.after_commit(lambda: super(DatabaseQueueManager, self)._publish_progress(rec))
+
+
 class Queue:
     JobContext = JobContext
     Manager = QueueManager
@@ -346,20 +628,56 @@ class Queue:
 
     @classmethod
     def use_directory(cls, directory: str) -> QueueManager:
-        cls._manager = QueueManager(storage_dir=directory)
-        return cls._manager
+        return cls._use(QueueManager(storage_dir=directory))
 
     @classmethod
-    def define(cls, name: str, handler: Callable[[Any, JobContext], Any] | None = None, *, max_attempts: int = 3) -> Any:
+    def use_database(cls, connection: str = "default") -> QueueManager:
+        """Jobs in a table of a Db connection, for the web process and its workers on any machine."""
+        return cls._use(DatabaseQueueManager(connection))
+
+    @classmethod
+    def _use(cls, manager: QueueManager) -> QueueManager:
+        if cls._manager is not None:
+            manager._handlers.update(cls._manager._handlers)  # defined before the store was chosen
+        cls._manager = manager
+        return manager
+
+    @classmethod
+    def is_shared(cls) -> bool:
+        """Whether another process sees the jobs dispatched here."""
+        manager = cls.manager()
+        return manager._storage_dir is not None or isinstance(manager, DatabaseQueueManager)
+
+    @classmethod
+    def define(
+        cls,
+        name: str,
+        handler: Callable[[Any, JobContext], Any] | None = None,
+        *,
+        max_attempts: int = 3,
+        lease_seconds: float = DEFAULT_LEASE,
+    ) -> Any:
+        """`@Queue.define("export", lease_seconds=60)`. A worker that says nothing for `lease_seconds` is taken for
+        dead and another one runs the job: report progress, or call `job.extend_lease()`, in a long one."""
         if handler is not None:
-            cls.manager().define(name, handler, max_attempts=max_attempts)
+            cls.manager().define(name, handler, max_attempts=max_attempts, lease_seconds=lease_seconds)
             return handler
 
         def decorator(fn: Callable[[Any, JobContext], Any]) -> Callable[[Any, JobContext], Any]:
-            cls.manager().define(name, fn, max_attempts=max_attempts)
+            cls.manager().define(name, fn, max_attempts=max_attempts, lease_seconds=lease_seconds)
             return fn
 
         return decorator
+
+    @classmethod
+    def job_guard(cls, user_key: str = "id") -> Callable[[Any, str], bool]:
+        """Lets a `job:<id>` channel's progress out only to the user it was dispatched for (`owner=user["id"]`):
+        `Live.channel("job:*", Queue.job_guard())`."""
+        return lambda user, channel: cls.manager().job_guard(user_key)(user, channel)
+
+    @classmethod
+    def work(cls, **opts: Any) -> int:
+        return cls.manager().work(**opts)
 
     @classmethod
     def dispatch(cls, name: str, payload: Any = None, **opts: Any) -> str:

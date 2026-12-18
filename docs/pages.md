@@ -21,8 +21,7 @@ File and folder names become kebab-case URL segments: `ui/pages/exp/echo_rpc.lyn
 ## The request: query string, cookies, the signed-in user
 
 A page reads the request through a parameter named `request` (give it the default `None`, or it would be a path
-segment). Its other parameters with defaults are never set from the URL, so a visitor can't switch on
-`def Report(show_all: bool = False)`: read the query string from `request.query` yourself.
+segment).
 
 ```python
 def Search(request=None):
@@ -36,6 +35,17 @@ def Search(request=None):
 `request.query` has the last value of each key; `request.query_lists` has them all (`?tag=a&tag=b`). A server
 function (RPC) can take `request` the same way: `def who(x: int, request=None)` gets the request of the call, and
 the browser passes only `x`.
+
+### Typed query parameters
+
+```python
+# /orders?state=paid&page=2&tag=a&tag=b
+def Orders(state: Query[str] = "open", page: Query[int] = 1, tag: Query[list[str]] = []):
+    return <p>{state}, page {page}, {", ".join(tag)}</p>
+```
+
+A value that isn't of the type (`?page=x`) leaves the default. Other parameters with a default are never set from the
+URL, so a visitor can't switch on `def Report(show_all: bool = False)`.
 
 ## Explicit `@route` Overrides
 

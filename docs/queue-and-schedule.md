@@ -40,11 +40,48 @@ error as `Internal Server Error`, because the exception's text can hold a path, 
 Several worker processes may share one `Queue.use_directory()` folder: each job is claimed by one of them, and
 `unique_key` holds across all of them (on Windows, only within one process).
 
-Run workers via CLI:
+### Jobs in the database
+
+```python
+# bootstrap.py
+from lyn import Queue
+
+Queue.use_database()   # the table _lyn_jobs, of SQLite, PostgreSQL or MySQL
+```
+
+Web processes and workers on several machines then share one queue. Call it after `Db.connect()`.
+
+### Priority, delay and the user a job is for
+
+```python
+from lyn import Auth, Live, Queue
+
+Live.channel("job:*", Queue.job_guard())   # only the user a job was dispatched for sees its progress
+Queue.dispatch("export_csv", {"project_id": 1}, owner=Auth.user()["id"], priority=10, delay=60)
+```
+
+### Jobs that outlive their worker
+
+```python
+from lyn import Queue
+
+@Queue.define("encode", lease_seconds=300)
+def encode(payload, job):
+    for part in range(payload["parts"]):
+        job.extend_lease()   # 300 more seconds
+```
+
+A job whose worker died is taken by another one once its lease has run out (`job.progress()` extends it too). It counts as
+an attempt, so write jobs that can run twice.
+
+### Workers
 
 ```bash
-lynpy queue:work            # continuous worker
+lynpy queue:work            # until SIGTERM or Ctrl+C: the job that runs is finished first
 lynpy queue:work --once     # drain due jobs and exit
+lynpy queue:status          # how many wait, run, are done, failed
+lynpy queue:failed          # the failed ones, with their errors
+lynpy queue:retry --all     # or the id of one
 ```
 
 ## Cron Task Scheduler (`lyn.Schedule`)
@@ -61,10 +98,21 @@ Schedule.weekly("weekly_backup", day=0, hhmm="02:00", fn=lambda: run_backup())
 Schedule.cron("custom", "*/10 9-17 * * 1-5", lambda: sync_crm())
 ```
 
-Invoke from system cron or a container sidecar:
+```python
+from lyn import Schedule
+
+Schedule.daily_at("tokyo_report", "08:00", lambda: send_digests(), timezone="Asia/Tokyo")
+Schedule.every_minute("sync", lambda: sync_crm(), without_overlapping=True)
+Schedule.job("nightly_export", "0 3 * * *", "export_csv", {"project_id": 1})   # runs in lynpy queue:work
+```
+
+`without_overlapping` skips a run while the one before goes on, in all processes that share a `Cache` store. A task that
+raises is logged, and the others still run.
 
 ```bash
-* * * * * cd /srv/app && lynpy schedule:run
+lynpy schedule:work         # keeps running, and checks every minute
+lynpy schedule:list         # the tasks, and when each runs next
+* * * * * cd /srv/app && lynpy schedule:run     # or from the system's cron
 ```
 
 Expressions are read as wall-clock time in the timezone of the datetime they are checked against: the server's

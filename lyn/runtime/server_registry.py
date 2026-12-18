@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from .._net import rate_limit_address
 from ..errors import AuthError, RateLimitError, RpcError
+from ..middleware import Middleware, middleware_of, user_after
 from ..service import Service
 
 log = logging.getLogger("lyn")
@@ -153,6 +154,8 @@ class ServerRegistry:
 
     def __init__(self) -> None:
         self._entries: dict[str, RpcEntry] = {}
+        # @service functions: a signed call from another node may name one that no browser code calls
+        self._service_entries: dict[str, RpcEntry] = {}
         self.rate_limiter = RateLimiter()
         self.guard: Callable[..., bool] | None = None
         self.auth_resolver: Callable[[Any], Any] | None = None
@@ -164,6 +167,16 @@ class ServerRegistry:
 
     def register(self, name: str, mod: Any, fn_def: Any) -> None:
         self._entries[str(name)] = RpcEntry(name=str(name), mod=mod, fn_def=fn_def)
+
+    def register_service(self, name: str, mod: Any, fn_def: Any) -> None:
+        self._service_entries[str(name)] = RpcEntry(name=str(name), mod=mod, fn_def=fn_def)
+
+    def service_functions(self) -> dict[str, list[str]]:
+        """The names of the functions marked `@service("x")`, by service."""
+        out: dict[str, list[str]] = {}
+        for entry in self._service_entries.values():
+            out.setdefault(entry.fn_def.service.name, []).append(entry.name)
+        return {name: sorted(fns) for name, fns in sorted(out.items())}
 
     def is_registered(self, name: str) -> bool:
         return str(name) in self._entries
@@ -215,6 +228,8 @@ class ServerRegistry:
         self, fn_name: str, args: list[Any] | dict[str, Any], *, request: Any = None, user: Any = None, trusted: bool = False
     ) -> Any:
         entry = self._entries.get(fn_name)
+        if entry is None and trusted:
+            entry = self._service_entries.get(fn_name)
         if entry is None:
             raise RpcError(f"Unknown server function '{fn_name}'", 404)
 
@@ -227,6 +242,20 @@ class ServerRegistry:
         if current_user is None and not trusted and self.auth_resolver is not None:
             current_user = self.auth_resolver(request)
 
+        # `@middleware(...)` around the checks and the call (a signed mesh call went through it on the node it came to)
+        around = () if trusted else middleware_of(getattr(entry.mod, entry.fn_def.name, None))
+        if around:
+            return Middleware.run_call(
+                around,
+                request,
+                lambda req: self._invoke(entry, args, request=req, user=user_after(req, current_user), trusted=trusted),
+            )
+        return self._invoke(entry, args, request=request, user=current_user, trusted=trusted)
+
+    def _invoke(
+        self, entry: RpcEntry, args: list[Any] | dict[str, Any], *, request: Any, user: Any, trusted: bool
+    ) -> Any:
+        fn_name, current_user = entry.name, user
         # Global RPC guard
         if self.guard is not None and not self.guard(fn_name, args, request, current_user):
             raise AuthError("Forbidden", 403)
@@ -243,7 +272,7 @@ class ServerRegistry:
         # `@service("name")` remote offload in `--split` mode when this process isn't the service worker
         svc = getattr(entry.fn_def, "service", None)
         if svc is not None and svc.name in Service.registry() and os.environ.get("LYN_SPLIT_ROLE", "") != svc.name:
-            return Service.call(svc.name, fn_name, args if isinstance(args, list) else list(args.values()), user=current_user)
+            return Service.forward(svc.name, fn_name, args, user=current_user)
 
         return self._call_with_params(entry.mod, entry.fn_def, args, request)
 

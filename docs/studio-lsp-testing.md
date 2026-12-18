@@ -46,6 +46,8 @@ Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme supp
 - **Routes & Interactive RPC Playground**: Inspect pages, JSON endpoints, and invoke any registered Python Server Function with JSON arguments directly from the browser.
 - **Realtime Live Hub Monitor**: View authorized channel patterns, cursor position, recent events, and broadcast test notifications.
 - **Jobs & Queue Monitor**: Live counts of queued, running, completed, and failed jobs with percent progress.
+- **Database**: every connection's tables and their rows (columns that look like a password, token or secret are masked), and the
+  migrations, with a button that runs the pending ones.
 - **Live Request Profiler**: Recent HTTP/RPC requests with status codes and millisecond durations.
 - **Compiler Diagnostics (`lynpy check`)**: Per-file emitted JS byte sizes, runtime modules, and tree-shaken `__pe.py` helpers.
 - **UI Kit**: the built-in components (DataTable, Pagination, VirtualList, CrudPanel) with source and live demos,
@@ -116,4 +118,38 @@ tester.post_multipart(
     "/api/upload",
     files={"file": {"filename": "note.txt", "content_type": "text/plain", "content": b"hello"}},
 ).assert_ok().assert_json_path("filename", "note.txt")
+
+# Forms, JSON bodies of other methods
+tester.post("/login", {"email": "ada@example.com", "password": "correct horse"}).assert_status(302)
+tester.put_json("/api/tasks/1", {"title": "Ship it"}).assert_ok()
 ```
+
+### Live events
+
+```python
+with tester.assert_live("tasks"):
+    tester.rpc("create_task", ["Ship lynpy", "high"]).assert_ok()
+
+with tester.assert_no_live("tasks"):
+    tester.rpc("create_task", ["", "high"])
+```
+
+### Pages in a headless browser (`tester.browser()`)
+
+```python
+with tester.browser("/") as page:
+    page.fill("[name=title]", "Ship lynpy").click("Add")
+    page.assert_text("ul li", "Ship lynpy")
+    page.click("a[href='/about']").assert_path("/about").back()
+    page.assert_no_errors()
+```
+
+```python
+tester.acting_as({"id": 1}).rpc("create_task", ["From elsewhere", "low"])
+page.live().assert_see("From elsewhere")     # the page's live() channels
+page.find("[name=title]").value
+page.select("[name=state]", "open").check("[name=done]").submit("form").press("input", "Enter")
+```
+
+It runs the page's real JavaScript with a small fake DOM, in [Node.js](https://nodejs.org) (only these tests need it).
+There is no layout and no CSS: for what a page looks like, use a real browser.

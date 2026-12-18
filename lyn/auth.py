@@ -52,6 +52,8 @@ class Auth:
     _id_column: str = "id"
     _password_column: str = "password"
     _login_redirect: str = "/login"
+    _session_cookie: str = "lyn_session"
+    _dummy_hash: str | None = None
     _current_user_resolver: Callable[[], Any] | None = None
     _gates: dict[str, Callable[..., bool]] = {}
     _session_user: Any = None
@@ -66,6 +68,7 @@ class Auth:
         id_column: str | None = None,
         password_column: str | None = None,
         login_redirect: str | None = None,
+        session_cookie: str | None = None,
         current_user_resolver: Callable[[], Any] | None = _UNSET,  # type: ignore[assignment]
     ) -> None:
         if table is not None:
@@ -76,6 +79,10 @@ class Auth:
             cls._password_column = str(password_column).strip() or "password"
         if login_redirect is not None:
             cls._login_redirect = str(login_redirect).strip() or "/login"
+        if session_cookie is not None:
+            if not _COOKIE_NAME_RE.fullmatch(str(session_cookie)):
+                raise ValueError(f"Invalid cookie name {session_cookie!r}")
+            cls._session_cookie = str(session_cookie)
         if current_user_resolver is not _UNSET:
             cls._current_user_resolver = current_user_resolver
         cls.clear_cache()
@@ -105,14 +112,19 @@ class Auth:
         _request_user_var.reset(token)
 
     @classmethod
-    def begin_request(cls) -> tuple[Token[Any], ...]:
-        """Marks the start of a request (App does this): user changes stay inside it. Pass the result to end_request."""
+    def session_cookie_name(cls) -> str:
+        return cls._session_cookie
+
+    @classmethod
+    def begin_request(cls, request: Any = None) -> tuple[Token[Any], ...]:
+        """Marks the start of a request (App does this): user changes stay inside it. Pass the result to end_request.
+        `request` is the Request, or a function that makes it when it is first needed."""
         return (
             _in_request.set(True),
             _request_user_var.set(_UNSET),
             _request_resolved.set(_UNSET),
             _request_permissions.set({}),
-            _request_box.set({}),
+            _request_box.set({"request": request, "cookies": []}),
         )
 
     @classmethod
@@ -125,26 +137,70 @@ class Auth:
 
     @classmethod
     @contextmanager
-    def request_scope(cls) -> Iterator[None]:
+    def request_scope(cls, request: Any = None) -> Iterator[None]:
         """Keeps login() / logout() and the resolver's answer inside the block. App, and the Flask, Django and FastAPI
         integrations, do this for every request; use it around a request handled without any of them."""
-        tokens = cls.begin_request()
+        tokens = cls.begin_request(request)
         try:
             yield
         finally:
             cls.end_request(tokens)
 
     @classmethod
+    def current_request(cls) -> Any:
+        """The Request being handled, or None outside one."""
+        box = _request_box.get()
+        if box is None:
+            return None
+        if callable(box.get("request")):
+            box["request"] = box["request"]()
+        return box.get("request")
+
+    @classmethod
+    def add_response_cookie(cls, cookie: str) -> bool:
+        """Adds a `Set-Cookie` value to the answer of the request being handled. False outside a request."""
+        box = _request_box.get()
+        if box is None or "cookies" not in box:
+            return False
+        box["cookies"].append(cookie)
+        return True
+
+    @classmethod
+    def take_response_cookies(cls) -> list[str]:
+        """The `Set-Cookie` values login(), logout() and others made for this request's answer, once (App sends them)."""
+        box = _request_box.get()
+        if not box or not box.get("cookies"):
+            return []
+        cookies, box["cookies"] = box["cookies"], []
+        return cookies
+
+    @classmethod
     def in_request(cls) -> bool:
         return _in_request.get()
+
+    @classmethod
+    def changed_in_request(cls) -> bool:
+        """True once login() or logout() ran while the current request is handled."""
+        return "user" in (_request_box.get() or {})
 
     @classmethod
     def set_user(cls, user: Any) -> None:
         cls.login(user)
 
+    SESSION_TTL = 14 * 86_400
+
     @classmethod
-    def login(cls, user: Any) -> None:
-        """Sets the current user: for this request only while App handles one, else for the process (CLI, tests)."""
+    def login(cls, user: Any, *, remember: int | None = None) -> None:
+        """Sets the current user: for this request only while App handles one, else for the process (CLI, tests).
+
+        `remember=` (seconds) also signs the browser in for the next requests: the answer carries the session cookie.
+        """
+        user = cls.public_user(user)
+        if remember is not None:
+            if _request_box.get() is None:
+                raise LynError("Auth.login(remember=...) sets a cookie on the answer: call it while a request is handled")
+            token = cls.encode_session(cls._session_payload(user), ttl=int(remember))
+            cls._send_session_cookie(token, int(remember))
         if _in_request.get():
             cls._set_request_user(user)
         else:
@@ -155,8 +211,15 @@ class Auth:
 
     @classmethod
     def logout(cls) -> None:
-        """Clears the current user (this request's only, inside a request). Use revoke_session() for the token."""
+        """Signs out. Inside a request that came with the session cookie, its token stops working at once and the
+        answer clears the cookie."""
         if _in_request.get():
+            req = cls.current_request()
+            token = req.cookies.get(cls._session_cookie) if req is not None else None
+            if token:
+                cls.revoke_session(token)
+            if token or any(c.startswith(f"{cls._session_cookie}=") for c in (_request_box.get() or {}).get("cookies", ())):
+                cls._send_session_cookie("", 0)
             cls._set_request_user(None)
         else:
             cls._session_user = None
@@ -165,6 +228,114 @@ class Auth:
             if _request_user_var.get() is not _UNSET:
                 _request_user_var.set(None)
         cls._clear_permissions_cache()
+
+    @classmethod
+    def attempt(
+        cls, credentials: dict[str, Any] | None = None, *, remember: int = SESSION_TTL, **fields: Any
+    ) -> dict[str, Any] | None:
+        """Checks a sign-in against the users table (Auth.configure) and, when it is right, signs the user in with a
+        session cookie that lasts `remember` seconds. Every key but `password` picks the account.
+
+        Returns the user without its password column, or None. A wrong email takes as long as a wrong password, and a
+        hash made with fewer iterations than today's is replaced.
+        """
+        creds = {str(k): v for k, v in {**(credentials or {}), **fields}.items()}
+        password = creds.pop("password", None)
+        if not cls._has_users_table():
+            raise LynError(f"Auth.attempt() reads the table {cls._table!r}: connect Db, or name it with Auth.configure(table=)")
+        if not creds or not isinstance(password, str) or not password:
+            return None
+        from .db import Db
+
+        columns = {c["name"] for c in Db.columns(cls._table)}
+        usable = all(k in columns and isinstance(v, (str, int)) for k, v in creds.items())
+        row = Db.table(cls._table).where(creds).first() if usable else None
+        column = cls._password_column if cls._password_column in columns else "password_hash"
+        stored = str((row or {}).get(column) or "")
+        if cls._dummy_hash is None or cls.needs_rehash(cls._dummy_hash):
+            cls._dummy_hash = cls.hash_password(secrets.token_hex(16))
+        if not cls.verify_password(password, stored or cls._dummy_hash) or row is None or not stored:
+            return None
+        if cls.needs_rehash(stored):
+            Db.table(cls._table).where(cls._id_column, row[cls._id_column]).update({column: cls.hash_password(password)})
+        user = cls.public_user(row)
+        in_request = _in_request.get()
+        cls.login(user, remember=remember if in_request else None)
+        return user
+
+    @classmethod
+    def public_user(cls, user: Any) -> Any:
+        """A user dict without its password columns; anything else as it is."""
+        if not isinstance(user, dict):
+            return user
+        private = (cls._password_column, "password", "password_hash")
+        return {k: v for k, v in user.items() if k not in private} if any(k in user for k in private) else user
+
+    @classmethod
+    def user_from_request(cls, request: Any) -> Any:
+        """The user of the session cookie, or of an `Authorization: Bearer` token made by issue_token(); else None."""
+        scheme, _, bearer = request.header("authorization").strip().partition(" ")
+        if scheme.lower() == "bearer" and bearer.strip():
+            data = cls.verify_token(bearer.strip())
+        else:
+            data = cls.decode_session(request.cookies.get(cls._session_cookie) or "")
+        return cls.session_user(data)
+
+    @classmethod
+    def session_user(cls, data: dict[str, Any] | None) -> Any:
+        """The user a session's payload stands for: the row of the users table as it is now for a session made by
+        attempt() or login(remember=) (None once it's deleted), else the payload itself."""
+        if data is None or "_ref" not in data:
+            return data
+        if not cls._has_users_table():
+            return None
+        from .db import Db
+
+        return cls.public_user(Db.table(cls._table).where(cls._id_column, data.get("id")).first())
+
+    @classmethod
+    def _session_payload(cls, user: Any) -> dict[str, Any]:
+        """What a token holds: the id alone for a row of the users table, so that a changed role or a deleted account
+        counts from the next request on; else the user's own data."""
+        uid = user.get(cls._id_column) if isinstance(user, dict) else getattr(user, cls._id_column, None)
+        if uid is not None and cls._is_row(user, uid):
+            return {"id": uid, "_ref": 1}
+        if isinstance(user, dict):
+            return user
+        if uid is None:
+            raise LynError(f"A user needs an {cls._id_column!r} to sign in with a session")
+        return {"id": uid}
+
+    @classmethod
+    def _is_row(cls, user: Any, uid: Any) -> bool:
+        """Whether `user` is a row of the users table, not somebody who merely has the same id: account 7 of GitHub
+        isn't user 7. The id has the column's type, all keys are columns, and the address is the row's."""
+        if not cls._has_users_table():
+            return False
+        from .db import Db
+
+        row = Db.table(cls._table).where(cls._id_column, uid).first()
+        if row is None or type(row[cls._id_column]) is not type(uid):
+            return False
+        if not isinstance(user, dict):
+            return True
+        return set(user) <= set(row) and user.get("email", row.get("email")) == row.get("email")
+
+    @classmethod
+    def _has_users_table(cls) -> bool:
+        from .db import Db
+
+        return Db.has_connection() and Db.has_table(cls._table)
+
+    @classmethod
+    def _send_session_cookie(cls, token: str, ttl: int) -> None:
+        req = cls.current_request()
+        secure = Env.is_production() or bool(req is not None and req.is_secure)
+        box = _request_box.get()
+        if box is not None:
+            # One per answer: login() after logout() (or the other way round) replaces it
+            box["cookies"] = [c for c in box.get("cookies", ()) if not c.startswith(f"{cls._session_cookie}=")]
+        cls.add_response_cookie(cls.session_cookie(token, name=cls._session_cookie, ttl=ttl, secure=secure))
 
     @staticmethod
     def _set_request_user(user: Any) -> None:
@@ -183,12 +354,14 @@ class Auth:
         if box and "user" in box:
             return box["user"]
         if _in_request.get():
-            # Never a user another request logged in or resolved: ask the resolver once per request.
-            if cls._current_user_resolver is None:
-                return None
+            # Never a user another request logged in or resolved: ask the resolver (or read the session) once per request.
             cached = _request_resolved.get()
             if cached is _UNSET:
-                cached = cls._current_user_resolver()
+                if cls._current_user_resolver is not None:
+                    cached = cls._current_user_resolver()
+                else:
+                    req = cls.current_request()
+                    cached = None if req is None else req.user if req.user is not None else cls.user_from_request(req)
                 _request_resolved.set(cached)
             return cached
         if cls._current_user_resolver is not None:
@@ -242,6 +415,7 @@ class Auth:
         cls._id_column = "id"
         cls._password_column = "password"
         cls._login_redirect = "/login"
+        cls._session_cookie = "lyn_session"
         cls._current_user_resolver = None
         cls._gates = {}
         cls._session_user = None
@@ -351,31 +525,76 @@ class Auth:
     def encode_session(cls, payload: dict[str, Any], *, ttl: int = 86_400) -> str:
         """A signed session token that ends after `ttl` seconds. Each token has its own id (`_sid`), so a new
         one is made at every login and revoke_session() can end one before it expires."""
+        return cls._sign(payload, "session", ttl)
+
+    @classmethod
+    def issue_token(cls, user: Any, *, type: str = "access", audience: str | None = None, ttl: int = 3600) -> str:
+        """A signed token that isn't a cookie. An `access` token signs an API client in: it sends
+        `Authorization: Bearer <token>`. Any other type (say, "password-reset") is only good for verify_token() with the
+        same type. The payload can be read by whoever holds the token; it can't be changed."""
+        data = dict(cls._session_payload(cls.public_user(user))) if type == "access" else dict(user)
+        if audience is not None:
+            data["_aud"] = str(audience)
+        return cls._sign(data, cls._token_purpose(type), ttl)
+
+    @classmethod
+    def verify_token(
+        cls, token: str | None, *, type: str = "access", audience: str | None = None, leeway: int = 0
+    ) -> dict[str, Any] | None:
+        """The payload of a token issue_token() made for this type and audience, or None. `leeway=` accepts it some
+        seconds (at most an hour) after it expired, for servers whose clocks differ."""
+        data = cls._verify(token or "", cls._token_purpose(type), leeway=min(max(int(leeway), 0), 3600))
+        if data is None or data.pop("_aud", None) != (None if audience is None else str(audience)):
+            return None
+        return data
+
+    @classmethod
+    def revoke_token(cls, token: str | None, *, type: str = "access") -> bool:
+        """Ends a token made by issue_token() before it expires. False for one that isn't valid."""
+        sid, exp = cls._token_sid(token, cls._token_purpose(type))
+        if sid is None:
+            return False
+        cls.revoke_sid(sid, exp)
+        return True
+
+    @staticmethod
+    def _token_purpose(type: str) -> str:
+        if not str(type or ""):
+            raise ValueError("A token needs a type")
+        return f"token:{type}"
+
+    @classmethod
+    def _sign(cls, payload: dict[str, Any], purpose: str, ttl: int) -> str:
         data = dict(payload)
         data["_exp"] = int(time.time()) + int(ttl)
         data["_iat"] = time.time()
         data["_sid"] = secrets.token_hex(16)
-        raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        # default=str: a user row of PostgreSQL or MySQL holds datetime, Decimal and UUID values
+        raw = json.dumps(data, separators=(",", ":"), default=str).encode("utf-8")
         b64 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-        sig = hmac.new(cls.derived_key("session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+        sig = hmac.new(cls.derived_key(purpose), b64.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{b64}.{sig}"
 
     @classmethod
     def decode_session(cls, token: str) -> dict[str, Any] | None:
+        return cls._verify(token, "session")
+
+    @classmethod
+    def _verify(cls, token: str, purpose: str, *, leeway: int = 0) -> dict[str, Any] | None:
         try:
             if not token or "." not in token:
                 return None
             b64, sig = str(token).split(".", 1)
             if not b64 or not sig:
                 return None
-            expected = hmac.new(cls.derived_key("session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+            expected = hmac.new(cls.derived_key(purpose), b64.encode("ascii"), hashlib.sha256).hexdigest()
             if not hmac.compare_digest(sig.encode("utf-8"), expected.encode("ascii")):
                 return None
             pad = "=" * (-len(b64) % 4)
             parsed = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
             if not isinstance(parsed, dict) or not isinstance(parsed.get("_exp"), (int, float)):
                 return None
-            if time.time() > float(parsed["_exp"]):
+            if time.time() > float(parsed["_exp"]) + leeway:
                 return None
             if cls.is_revoked(parsed.get("_sid")) or cls.is_cut_off(parsed.get("id"), parsed.get("_iat")):
                 return None
@@ -523,7 +742,7 @@ class Auth:
         def middleware(req: Any, next_fn: Callable[..., Any]) -> Any:
             token = req.cookies.get(cookie_name)
             if token:
-                data = cls.decode_session(token)
+                data = cls.session_user(cls.decode_session(token))
                 if data is not None:
                     req.user = data
             return next_fn(req)
