@@ -137,9 +137,45 @@ with =: total = total + ...
 - `state()`, `context()`, `live()` and `call()` inside an `if`, or below a return that depends on state. Put them at the
   top of the component.
 - Assigning state in the body (`n = 5`). The body runs once, on the server; change state in an event handler.
-- A component with state or handlers, one from another file, or `{children}`, in markup that an `if` on state chooses
-  (a return, or markup in a local). The browser can't render those: keep them in markup that stays, and put the
-  condition around what changes.
+- `{children}` in markup that an `if` on state chooses (a return, or markup in a local): keep it in markup that stays, and
+  put the condition around what changes.
+- A component [the browser can't render](#components-in-lists-and-conditions), in any markup that changes.
+
+## Components in Lists and Conditions
+
+A component without state or event handlers also works in markup the browser renders again: in a list over state, in a
+condition on state, or with a prop that reads state. It can be in the same file or in another one.
+
+```python
+# ui/components/status_badge.lynpy
+def StatusBadge(label: str, done: bool = False):
+    return <b class={"badge green" if done else "badge gray"}>{label}</b>
+```
+
+```python
+# ui/pages/tasks.lynpy
+def Tasks():
+    tasks = state([{"id": 1, "title": "Write docs", "done": False}])
+
+    def finish():
+        tasks = [{**t, "done": True} for t in tasks]
+
+    return <main>
+        <button onClick={finish}>Finish all</button>
+        <ul>{[<li key={t["id"]}>{t["title"]} <StatusBadge label="Task" done={t["done"]} /></li> for t in tasks]}</ul>
+    </main>
+```
+
+The page gets such a component's code, with the helpers it calls, only when markup like this uses it. So don't keep
+secrets in it. One with `@permission` is sent only to visitors who have the permission.
+
+These can't be there, and `lynpy check` says so at the tag:
+
+| Component | What to do |
+|---|---|
+| With `state()`, `context()`, `live()`, `call()` or event handlers | Write its markup in the list or condition, or keep the tag where it always is, with props that don't change |
+| With `@auth` or another decorator, or a `@permission` that has a `fallback` | Put the condition inside the component |
+| That uses a server function, an import or the database | Compute the value on the server and pass it as a prop |
 
 ## Event Handlers (Two Pythonic Styles)
 

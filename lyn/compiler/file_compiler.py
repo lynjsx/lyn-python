@@ -6,8 +6,10 @@ import hashlib
 import os
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from .analyzer import Analyzer, ComponentDef, FunctionDef
+from .browser_components import BrowserComponents
 from .js_emitter import JsEmitter
 from .py_emitter import PyEmitter
 
@@ -24,6 +26,8 @@ class CompiledFile:
     used_modules: list[str] = field(default_factory=list)
     used_py: list[str] = field(default_factory=list)
     fingerprint: str = ""
+    used_components: dict[str, tuple[int, int]] = field(default_factory=dict)
+    browser_components: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class FileCompiler:
@@ -48,7 +52,7 @@ class FileCompiler:
         py_res = PyEmitter(analysis, module_name=self._module_name).emit()
         js_res = JsEmitter(analysis, py_res.island_plans).emit()
 
-        return CompiledFile(
+        compiled = CompiledFile(
             file=self._file,
             module_name=self._module_name,
             python_code=py_res.finish(),
@@ -59,7 +63,13 @@ class FileCompiler:
             used_modules=js_res.used_modules,
             used_py=js_res.used_py,
             fingerprint=self._fingerprint,
+            used_components=js_res.used_components,
+            browser_components=js_res.browser_components,
         )
+        # (tags of other files' components are checked when the project is put together)
+        for error in BrowserComponents([compiled], partial=True).errors():
+            raise error
+        return compiled
 
     def _derive_module_name(self, file: str, fp: str) -> str:
         base = os.path.basename(file)

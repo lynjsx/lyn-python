@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from .compiler.analyzer import Analyzer, AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
+from .compiler.browser_components import BrowserComponents
 from .compiler.file_compiler import CompiledFile, FileCompiler
 from .compiler.py_emitter import compile_module
 from .config import Config
@@ -292,6 +293,8 @@ class Project:
                     raise exc
             for exc in self._same_names(new_compiled):
                 raise exc
+            for exc in BrowserComponents(new_compiled.values()).errors():
+                raise exc
 
             self.compiled_files = new_compiled
             self._modules = new_modules
@@ -308,7 +311,9 @@ class Project:
                 errors.extend(self._misplaced_guards(compiled[f]))
             except CompileError as exc:
                 errors.append(exc)
-        return errors + self._same_names(compiled)
+        errors += self._same_names(compiled)
+        # (not with a file missing: its components would be reported as unknown)
+        return errors or BrowserComponents(compiled.values()).errors()
 
     def write_cache(self) -> int:
         compiled_dir = os.path.join(self.config.cache_path, "compiled")

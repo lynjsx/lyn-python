@@ -1050,7 +1050,13 @@ class HardeningRound2Test(unittest.TestCase):
                 with self.subTest(guard=guard, use=use):
                     src = self.GUARD_DEFS + guard + "\n" + body + idx % use
                     if use.startswith("<"):
-                        self.assertNotIn("SECRET", FileCompiler.compile_source(src).js_code)
+                        if guard.startswith("@permission"):
+                            # (its code goes to who has the permission: test_conditions.py)
+                            self.assertNotIn("SECRET", FileCompiler.compile_source(src).js_code)
+                            continue
+                        with self.assertRaises(CompileError) as ctx:
+                            FileCompiler.compile_source(src)
+                        self.assertIn("<Panel> has a decorator, which only the server applies", ctx.exception.raw_message)
                         continue
                     # A guarded function that markup changing in the browser calls: a compile error, not its code
                     # (and not a bare call that fails in the page)

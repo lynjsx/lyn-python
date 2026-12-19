@@ -8,7 +8,9 @@ can't have is a CompileError where it is used, with the reason, rather than a na
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +30,10 @@ class JsEmitResult:
     used_modules: list[str] = field(default_factory=list)
     used_py: list[str] = field(default_factory=list)
     component_js: dict[str, str] = field(default_factory=dict)
+    # The components whose tags are in this file's reactive markup, with the line and column of the first
+    used_components: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # What the browser needs to render each component of this file (see JsEmitter._browser_component)
+    browser_components: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _module_bindings(tree: ast.Module) -> tuple[dict[str, ast.expr], dict[str, str]]:
@@ -74,7 +80,10 @@ class JsEmitter:
         self._used_props: set[str] = set()
         self._uses: dict[tuple[str, Any], Formula] = {}
         self._used_fns: set[str] = set()
-        self._referenced_components: set[str] = set()
+        self._referenced_components: dict[str, tuple[int, int]] = {}
+        # (two files of a page can each have a component of the same name)
+        self._mark = hashlib.sha256(analysis.raw_source.encode("utf-8")).hexdigest()[:8]
+        self._component_keys = {c.name: f"{c.name}@{self._mark}" for c in analysis.components}
         self._file = analysis.file
         self._consts, self._module_reasons = _module_bindings(analysis.ast_tree)
         self._fn_by_name = {fn.name: fn for fn in analysis.functions}
@@ -121,6 +130,7 @@ class JsEmitter:
             module_consts=set(self._consts),
             require=self._require,
             async_ok=async_ok,
+            component_keys=self._component_keys,
             **kwargs,
         )
 
@@ -155,29 +165,47 @@ class JsEmitter:
 
     def emit(self) -> JsEmitResult:
         component_names = {c.name for c in self._analysis.components}
-        comp_by_name = {c.name: c for c in self._analysis.components}
-
         parts: list[str] = []
-
-        island_chunks: list[str] = []
         for comp_name, plan in self._island_plans.items():
             js = self._emit_island(plan, component_names)
             self._component_js[comp_name] = js
-            island_chunks.append(js)
+            parts.append(js)
+        parts[:0] = self._used_helpers()
 
-        # Emit client component templates for any same-file stateless components rendered inside dynamic blocks
-        done: set[str] = set()
-        while todo := sorted(self._referenced_components - done):
-            for cname in todo:
-                done.add(cname)
-                cdef = comp_by_name.get(cname)
-                # One with a guard or another decorator stays on the server: the browser would skip it, and show the markup.
-                guarded = cdef is not None and (cdef.auth or cdef.rate_limit or cdef.permissions or cdef.ast_node.decorator_list)
-                if cdef is not None and not cdef.is_interactive and not guarded:
-                    parts.append(self._emit_client_component_template(cdef, component_names))
+        return JsEmitResult(
+            js_code="\n".join(parts),
+            used_modules=sorted(self._used_modules),
+            used_py=sorted(self._used_py),
+            component_js=self._component_js,
+            used_components=dict(self._referenced_components),
+            browser_components={c.name: self._browser_component(c) for c in self._analysis.components},
+        )
 
-        parts.extend(island_chunks)
+    def _browser_component(self, comp: ComponentDef) -> dict[str, Any]:
+        """What a page needs to render `comp` in the browser, when markup there has its tag: its code (__pe.comps[key])
+        with the helpers that calls, and the components in its own markup ("uses"); or "why" the browser can't have it.
+        Pages get it only when some markup on them uses it (see browser_components.py)."""
+        why = self._not_rendered(comp.name)
+        if why is not None:
+            return {"why": why}
+        own = JsEmitter(self._analysis, {})  # (with helpers and needs of its own)
+        try:
+            js = own._emit_client_component_template(comp, {c.name for c in self._analysis.components})
+        except CompileError as exc:
+            return {"why": f"has code that can't run there: {exc.raw_message}, at {exc.file}:{exc.line}"}
+        js = "\n".join([*own._used_helpers(), js])
+        # The file that uses it can have other helpers of the same names
+        js = re.sub(r"__pe\.fn\.(\w+)", rf"__pe.fn.{comp.name}${self._mark}$\1", js)
+        return {
+            "js": js,
+            "key": self._component_keys[comp.name],
+            "permissions": [p.key for p in comp.permissions if p.enforce],
+            "modules": sorted(own._used_modules),
+            "py": sorted(own._used_py),
+            "uses": dict(own._referenced_components),
+        }
 
+    def _used_helpers(self) -> list[str]:
         # Pure Python helpers and module constants compiled to JS (`__pe.fn.<name>`): those the code above uses, and
         # the ones they use, in the file's order (a constant may call a helper above it, as it does in Python).
         order = [st for st in self._analysis.ast_tree.body]
@@ -189,14 +217,7 @@ class JsEmitter:
                 names_in_order.append(st.targets[0].id)
             elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
                 names_in_order.append(st.target.id)
-        parts[:0] = [self._compiled[n] for n in dict.fromkeys(names_in_order) if n in self._compiled]
-
-        return JsEmitResult(
-            js_code="\n".join(parts),
-            used_modules=sorted(self._used_modules),
-            used_py=sorted(self._used_py),
-            component_js=self._component_js,
-        )
+        return [self._compiled[n] for n in dict.fromkeys(names_in_order) if n in self._compiled]
 
     def _emit_browser_helper(self, fn: FunctionDef) -> str:
         trans = self._trans(component_names={c.name for c in self._analysis.components}, unavailable=self._unavailable)
@@ -219,19 +240,10 @@ class JsEmitter:
             prop_vars=prop_vars, component_names=component_names, unavailable=self._unavailable
         )
         trans._server_fns = set(self._server_fns)
-        try:
-            body = trans.emit_body(comp.ast_node.body, return_last=False)
-        except CompileError as inner:
-            raise CompileError(
-                f"<{comp.name}> is rendered by browser code (in markup that changes), so it must run in the browser: "
-                f"{inner.raw_message}",
-                file=self._file,
-                line=inner.line,
-                col=inner.col,
-            ) from inner
+        body = trans.emit_body(comp.ast_node.body, return_last=False)
         self._merge_usage(trans)
         return (
-            f"(__pe.comps = __pe.comps || {{}})[{json.dumps(comp.name)}] = "
+            f"(__pe.comps = __pe.comps || {{}})[{json.dumps(self._component_keys[comp.name])}] = "
             f"{{ name: {json.dumps(comp.name)}, render: (s, p) => {{ {body} }} }};"
         )
 
@@ -263,11 +275,13 @@ class JsEmitter:
         """Why the browser can't render a component inside markup that changes; None when it can."""
         comp = next((c for c in self._analysis.components if c.name == name), None)
         if comp is None:
-            return "comes from another file"
+            return None  # (another file's: checked when the project is put together)
         if comp.is_interactive:
             return "has state or handlers of its own"
-        if comp.auth or comp.rate_limit or comp.permissions or comp.ast_node.decorator_list:
+        if len(comp.ast_node.decorator_list) > len(comp.permissions):
             return "has a decorator, which only the server applies"
+        if any(p.enforce and p.fallback for p in comp.permissions):
+            return "has a @permission with a fallback, which only the server renders"
         return None
 
     def _emit_island(self, plan: IslandPlan, component_names: set[str]) -> str:
@@ -490,7 +504,8 @@ class JsEmitter:
             self._uses[what] = f_or(self._uses.get(what, False), guard)
         self._used_fns.update(trans.used_fns)
         self._used_modules.update(trans.used_modules)
-        self._referenced_components.update(trans.used_components)
+        for name, place in trans.used_components.items():
+            self._referenced_components.setdefault(name, place)
 
 
 __all__ = ["JsEmitter", "JsEmitResult", "js_local"]
