@@ -16,6 +16,7 @@ import subprocess
 import sys
 import textwrap
 import unittest
+from unittest import mock
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -694,7 +695,6 @@ class ConditionErrorsTest(unittest.TestCase):
             (4, "this comes after a return that depends on state", "n = state(0)\nif n:\n    return <i>INC</i>\nx = state(1)"),
             (3, "children is markup the server rendered", "n = state(0)\nif n:\n    return <i>{children}</i>"),
             (3, "<Box> has state or handlers of its own, so the browser can't render it", "n = state(0)\nif n:\n    return <Box />"),
-            (3, "<Other> comes from another file", "n = state(0)\nif n:\n    return <i><Other /></i>"),
         ):
             with self.subTest(body):
                 self.fails(line, text, body.replace("n = state([])", "n = state([0])") + last)
@@ -764,6 +764,94 @@ class StaticStaysStaticTest(unittest.TestCase):
         self.assertNotIn("blocks:", cf.js_code)  # (the text updates in place)
         self.assertNotIn("$if", cf.js_code + cf.python_code)
         self.assertNotIn("p.who", cf.js_code)
+
+
+BADGE = """
+PREFIX = "* "
+
+def tone_of(done):
+    return "green" if done else "gray"
+
+def Badge(label, done=False, children=None):
+    return <b class={tone_of(done)}>{PREFIX}{label}{children}</b>
+"""
+
+
+class ComponentsInMarkupTest(_Case):
+    """Components whose tags are in markup the browser renders again: a list, a condition, a prop that reads state."""
+
+    def project(self, files: dict[str, str]) -> Any:
+        root, app = make_app(files)
+        self.addCleanup(shutil.rmtree, root, True)
+        return app
+
+    @unittest.skipIf(NODE is None, "node not installed")
+    def test_in_a_list_a_condition_a_returned_branch_and_with_a_prop_of_state(self) -> None:
+        app = self.project({"ui/components/badge.lynpy": BADGE, "ui/pages/index.lynpy": """
+            def tone_of(done):
+                return "another helper of this name"
+
+            def Row(item):
+                return <span><Badge label={item["t"]} done={item["on"]} /></span>
+
+            def Index():
+                n = state(0)
+                rows = state([{"id": 1, "t": "a", "on": False}, {"id": 2, "t": "b", "on": True}])
+
+                def go():
+                    n = n + 1
+                    rows = [{**r, "on": not r["on"]} for r in rows]
+
+                if n == 2:
+                    return <main><Badge label="last" /></main>
+                return <main><button id="b" onClick={go}>{n}</button><p>{[<Row key={r["id"]} item={r} /> for r in rows]}</p><p>{<Badge label="shown"><em>{n}</em></Badge> if n else None}</p><Badge label={f"n{n}"} /><p>{tone_of(n)}</p></main>
+        """})
+        first, second, last = [s["html"] for s in self.drive(app, "", ["b", "b"])]
+        for text in ('<b class="gray">* a</b>', '<b class="green">* b</b>', '* n0', "another helper of this name"):
+            self.assertIn(text, first)
+        self.assertNotIn("shown", first)
+        for text in ('<b class="green">* a</b>', '<b class="gray">* b</b>', "* shown<em>1</em>", "* n1", "another helper of this name"):
+            self.assertIn(text, second)
+        self.assertEqual(last, '<main><b class="gray">* last</b></main>')
+
+    def test_its_code_comes_only_with_markup_that_uses_it(self) -> None:
+        app = self.project({"ui/components/badge.lynpy": BADGE, "ui/pages/index.lynpy": """
+            def Index():
+                n = state(0)
+                return <main><button onClick={lambda: (n := n + 1)}>{n}</button><Badge label="x" /></main>
+        """})
+        self.assertNotIn("__pe.comps", self.get(app, "").body_string.split("data-lyn-components")[1].split("register(")[-1])
+        self.assertNotIn("tone_of", self.get(app, "").body_string)
+
+    def test_one_with_a_permission_is_sent_to_who_has_it(self) -> None:
+        app = self.project({"ui/components/chip.lynpy": """
+            @permission("money.view")
+            def Chip(n):
+                return <b>secret margin {n}</b>
+        """, "ui/pages/index.lynpy": """
+            def Index():
+                n = state(0)
+                return <main><button id="b" onClick={lambda: (n := n + 1)}>go</button><p><Chip n={n} /></p></main>
+        """})
+        self.assertNotIn("secret margin", self.get(app, "").body_string)
+        if NODE is not None:
+            self.assertNotIn("margin", self.drive(app, "", ["b"])[1]["html"])
+        with mock.patch("lyn.permissions.Permissions.allowed", return_value=True):
+            self.assertIn("secret margin", self.get(app, "").body_string.split("data-lyn-components")[1])
+
+    def test_what_the_browser_cannot_render_is_an_error_at_the_tag(self) -> None:
+        page = "def Index():\n    n = state(0)\n    return <main onClick={lambda: (n := n + 1)}>\n        {<Bad /> if n else None}\n    </main>\n"
+        for text, code in (
+            ("has state or handlers of its own", "def Bad():\n    m = state(1)\n    return <b>{m}</b>\n"),
+            ("has a decorator", "@auth\ndef Bad():\n    return <b>x</b>\n"),
+            ("has code that can't run there", "import os\n\ndef Bad():\n    return <b>{os.getcwd()}</b>\n"),
+            ("shows <Inner>, which has state", "def Bad():\n    return <i><Inner /></i>\n\ndef Inner():\n    m = state(1)\n    return <b>{m}</b>\n"),
+            ("isn't a component of this app", "def Other():\n    return <b>x</b>\n"),
+        ):
+            with self.subTest(text), self.assertRaises(CompileError) as ctx:
+                self.project({"ui/components/bad.lynpy": code, "ui/pages/index.lynpy": page})
+            self.assertIn(text, ctx.exception.raw_message)
+            self.assertEqual((os.path.basename(ctx.exception.file), ctx.exception.line), ("index.lynpy", 4))
 
 
 if __name__ == "__main__":

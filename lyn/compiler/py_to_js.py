@@ -372,7 +372,9 @@ class PyToJs:
         place: Place | None = None,
         server_only: Callable[[str, Any], str | None] | None = None,
         renders: Callable[[str], str | None] | None = None,
+        component_keys: dict[str, str] | None = None,
     ) -> None:
+        self._component_keys = component_keys or {}  # this file's components, by their names in __pe.comps
         self._place = place
         # Why the browser can't compute a local that doesn't depend on state, and why it can't render a component
         self._server_only = server_only
@@ -400,7 +402,7 @@ class PyToJs:
         self._dom_vars: set[str] = set(dom_vars or ())
         self.used_py: set[str] = set()
         self.used_modules: set[str] = set()
-        self.used_components: set[str] = set()
+        self.used_components: dict[str, tuple[int, int]] = {}  # (and where its first tag is)
         self.needs_async: bool = False
         self._file = file
         # Same-file helpers' parameters (keyword arguments, defaults), module constants the browser has
@@ -1204,7 +1206,7 @@ class PyToJs:
                     col=jnode.col,
                 )
             self.used_modules.add("components")
-            self.used_components.add(jnode.name)
+            self.used_components.setdefault(jnode.name, (jnode.line or 1, jnode.col or 1))
             props_pairs: list[str] = []
             key_js = "null"
             perm_js = None
@@ -1237,8 +1239,9 @@ class PyToJs:
             if jnode.children:
                 kids = [self.emit_jsx_vnode(c) for c in jnode.children]
                 children_js = f"__pe.frag({', '.join(kids)})"
-            comp_ref = f"(__pe.comps && __pe.comps[{json.dumps(jnode.name)}])"
-            call_js = f"({comp_ref} ? __pe.c({comp_ref}, {{ {', '.join(props_pairs)} }}, {children_js}, {key_js}) : null)"
+            # (the page has its code: see compiler/browser_components.py)
+            comp_ref = f"__pe.comps[{json.dumps(self._component_keys.get(jnode.name, jnode.name))}]"
+            call_js = f"__pe.c({comp_ref}, {{ {', '.join(props_pairs)} }}, {children_js}, {key_js})"
             if perm_js is not None:
                 self._use_py("is_allowed")
                 return f"(__pe.py.is_allowed({perm_js}) ? {call_js} : null)"

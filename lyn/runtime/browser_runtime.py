@@ -116,6 +116,7 @@ class BrowserRuntime:
         used_py: set[str] = set()
         comp_js_seen: set[str] = set()
         island_scripts: list[str] = []
+        shown: dict[str, Any] = {}
 
         if islands:
             by_file = {cf.file: cf for cf in compiled_files}
@@ -125,10 +126,21 @@ class BrowserRuntime:
                     continue
                 used_mods.update(cf.used_modules)
                 used_py.update(cf.used_py)
+                shown[cf.file] = cf
                 if cf.file not in comp_js_seen:
                     comp_js_seen.add(cf.file)
                     if cf.js_code.strip():
                         island_scripts.append(cf.js_code)
+
+        # The components in markup the browser renders, from these files and others
+        if any(cf.used_components for cf in shown.values()):
+            from ..compiler.browser_components import BrowserComponents
+            from ..permissions import Permissions
+
+            comp_js, mods, py = BrowserComponents(compiled_files).for_files(shown.values(), Permissions.allowed)
+            used_mods |= mods
+            used_py |= py
+            island_scripts[:0] = comp_js
 
         def asset(name: str) -> str:
             # With the version in the address, a browser that kept an older runtime loads this one
