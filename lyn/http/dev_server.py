@@ -345,7 +345,8 @@ class DevServer:
 
         if not self.quiet:
             cfg = self.app.project.config
-            print(f"lyn-python dev server listening on http://{self.host}:{actual_port}")
+            # (.vscode/launch.json and tasks.json wait for this line)
+            print(f"lyn-python dev server listening on http://{self.host}:{actual_port}", flush=True)
             if cfg.studio_enabled():
                 print(f"Lyn Studio UI: http://{self.host}:{actual_port}{cfg.studio_path}")
             if getattr(self.app, "_admin", None) is not None:

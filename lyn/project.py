@@ -75,6 +75,11 @@ def _query_type(param: Any) -> str | None:
     return (m.group(1) or "str") if m else None
 
 
+def project_id(root: str) -> str:
+    """Names a project to `lynpy serve --reuse` (the X-Lyn-Project header of /_lyn/hmr), without saying its path."""
+    return hashlib.sha256(os.path.realpath(root).encode("utf-8")).hexdigest()[:16]
+
+
 class _BootstrapApp:
     """`app` in bootstrap.py: the App that serves the project (`lynpy serve`'s, or the one an entry file makes with
     `App.from_config()`). The bootstrap file runs while the project loads, which is before that App exists, so what
@@ -366,6 +371,7 @@ class Project:
                 assets_path=self.config.assets_path,
                 spa=False,
                 hot=self.config.hmr_enabled(),
+                root=self.config.root,
             )
         return (html + scripts, {"islands": islands, "scripts": scripts})
 
@@ -413,6 +419,7 @@ class Project:
             assets_path=self.config.assets_path,
             spa=(self.config.navigation == "spa"),
             hot=self.config.hmr_enabled(),
+            root=self.config.root,
         )
         html = self._wrap_document(str(content), page_snap, scripts, csrf_token=csrf_token, layouts=layout_keys)
         return {"html": html, "status": page_snap["status"], "islands": islands}

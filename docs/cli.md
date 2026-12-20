@@ -6,8 +6,9 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 
 | Command | Purpose |
 | --- | --- |
-| `lynpy new <dir> [--preset=minimal\|api\|saas]` | Make a new project. Files already there are kept |
+| `lynpy new <dir> [--preset=minimal\|api\|saas]` | Make a new project, with [debugging options for VS Code](studio-lsp-testing.md#debug-in-vs-code). Files already there are kept |
 | `lynpy serve [dir] [--port 8080] [--host 127.0.0.1] [--no-hot]` | Start the multi-threaded dev server with state-preserving HMR and Lyn Studio |
+| `lynpy serve [dir] --reuse` | The same. When this project's dev server runs on that port already, say so and exit with status 0 (for the VS Code task) |
 | `lynpy serve [dir] --split [--replicas=N] [--split-port=N]` | The same, with a process for each `@service` of the app ([Microservices](microservices.md)) |
 | `lynpy serve [dir] --split=NAME` | Be the node of one service |
 | `lynpy split:plan [dir] [--json]` | List the services and their functions |
@@ -63,6 +64,9 @@ lynpy serve
 - **Compile error overlay:** a JSX or Python syntax error renders an error overlay with file, line, and column over the current page without poisoning cached file timestamps; saving the fix clears the overlay and updates the page automatically.
 - **SSE push + JSON poll fallback:** `DevServer` pushes fingerprint updates immediately over Server-Sent Events (`GET /_lyn/hmr` with `Accept: text/event-stream`), and automatically falls back to JSON polling (`{"code", "css", "version"}`, `Cache-Control: no-store`) under WSGI/ASGI servers.
 - **Disabled in production:** when `LYN_ENV=production` / `APP_ENV=production` or `hot_reload=False`, `<meta name="lyn-hmr">` and `hmr.js` are never emitted, `/_lyn/hmr` returns `404`, and static pages ship 0 bytes of JavaScript. See [Lyn Studio, HMR, LSP & `AppTester`](studio-lsp-testing.md#hot-module-replacement-_lynhmr).
+
+If the port is taken, `lynpy serve` says so and exits with status `1`, before the app starts. With `--reuse` it exits with status `0` when
+the server there is the dev server of the same project, with hot reload on.
 
 ## CI Check Example (GitHub Actions)
 

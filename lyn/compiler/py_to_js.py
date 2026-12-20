@@ -29,6 +29,7 @@ from typing import Any, Callable
 from ..errors import CompileError
 from .flow import Base, Cond, Flow, Formula, Halt, Leaf, Opaque, Unset, f_and, f_decided, f_lit, f_or, f_ways, may_be, jsx_id
 from .jsx_ast import VOID_TAGS, ComponentNode, ElementNode, ExprNode, FragmentNode, TextNode
+from .source_map import END, mark
 
 EVENT_ATTR_RE = re.compile(r"^on[A-Z]")
 # A key a JS object files among its integer keys, ahead of the others, in ascending order
@@ -353,6 +354,7 @@ class PyToJs:
         self,
         jsx_nodes: list[Any] | None = None,
         state_vars: set[str] | None = None,
+        marks: bool = False,  # say which line each statement is from (see source_map.py)
         derived_vars: dict[str, ast.AST] | None = None,
         prop_vars: set[str] | None = None,
         local_handlers: dict[str, ast.AST] | None = None,
@@ -387,6 +389,8 @@ class PyToJs:
         self._in_handler = False
         self._head = False
         self._jsx_nodes = jsx_nodes or []
+        self._mark: Callable[[ast.AST], str] = mark if marks else lambda node: ""
+        self._end = END if marks else ""
         self._state_vars = set(state_vars or ())
         self._derived_vars = dict(derived_vars or {})
         self._prop_vars = set(prop_vars or ())
@@ -861,7 +865,7 @@ class PyToJs:
         for idx, stmt in enumerate(stmts):
             part = self.emit_statement(stmt, as_return=return_last and idx == last_idx)
             if part:
-                out.append(part)
+                out.append(self._mark(stmt) + part)
         return " ".join(out)
 
     def emit_body(self, stmts: list[ast.stmt], return_last: bool = False, args: ast.arguments | None = None) -> str:
@@ -869,7 +873,7 @@ class PyToJs:
         parameter (of `args`) the body assigns to is already declared."""
         params = set(arg_names(args)) if args is not None else set()
         decl = self._declare([n for n in scope_locals(stmts) if n not in params])
-        return decl + self.emit_statements(stmts, return_last=return_last)
+        return decl + self.emit_statements(stmts, return_last=return_last) + self._end
 
     def emit_statement(self, node: ast.stmt, as_return: bool = False) -> str:
         if isinstance(node, (ast.Pass, ast.Nonlocal)):
@@ -1096,10 +1100,10 @@ class PyToJs:
         decl = self._declare([n.target.id for n in _walk_scope(body) if isinstance(n, ast.NamedExpr)])
         # Handle `lambda: ((a := 1), (b := 2))` sequential statements cleanly
         if isinstance(body, ast.Tuple) and any(isinstance(e, (ast.NamedExpr, ast.Call)) for e in body.elts):
-            parts = [f"{self.emit_expr(e)};" for e in body.elts]
-            return decl + " ".join(parts)
+            parts = [f"{self._mark(e)}{self.emit_expr(e)};" for e in body.elts]
+            return decl + " ".join(parts) + self._end
         expr = self.emit_expr(body)
-        return decl + (f"return {expr};" if as_return else f"{expr};")
+        return decl + self._mark(body) + (f"return {expr};" if as_return else f"{expr};") + self._end
 
     # --- JSX ---
 
@@ -1733,7 +1737,7 @@ class PyToJs:
         tail = ""
         if node.orelse:
             if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If):
-                tail = f" else {self._emit_if_stmt(node.orelse[0], as_return=as_return)}"
+                tail = f" else {self._mark(node.orelse[0])}{self._emit_if_stmt(node.orelse[0], as_return=as_return)}"
             else:
                 tail = f" else {{ {self.emit_statements(node.orelse, return_last=as_return)} }}"
         return f"if (__pe.py.bool({test})) {{ {body} }}{tail}"

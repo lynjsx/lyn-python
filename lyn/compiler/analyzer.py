@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..errors import CompileError
-from .flow import Base, Flow, Leaf, Reader, branches_as_ifs, in_scope, plain_assignments, stored_names
+from .flow import Base, Flow, Leaf, Reader, branches_as_ifs, computed_states, in_scope, plain_assignments, stored_names
 from .jsx_ast import AttrNode, ComponentNode, ElementNode, ExprNode, FragmentNode
 from .jsx_parser import JsxParser
 from .py_to_js import EXCEPTIONS
@@ -735,6 +735,7 @@ class Analyzer:
         call_specs: list[CallSpec] = []
         local_handlers: list[LocalHandler] = []
         plain_assignments(def_node.body)
+        self._py_src = computed_states(def_node, Reader(self._jsx_nodes), self._py_src, self._fail)
         store_counts: dict[str, int] = {}
         for stored, _ in stored_names(def_node.body):
             store_counts[stored] = store_counts.get(stored, 0) + 1

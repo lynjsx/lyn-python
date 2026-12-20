@@ -19,6 +19,7 @@ from .analyzer import CALL_STATE_SLOTS, CallSpec, ComponentDef, FileAnalysis, Fu
 from .flow import Base, Cond, Formula, Leaf, Unset, f_decided, f_or, stored_names
 from .py_emitter import IslandPlan
 from .py_to_js import Place, PyToJs, js_local
+from .source_map import END, strip
 
 # Decorators that keep a function on the server (its browser copy would skip them)
 _SERVER_DECORATED = "it has a decorator, which the browser can't apply"
@@ -27,6 +28,7 @@ _SERVER_DECORATED = "it has a decorator, which the browser can't apply"
 @dataclass
 class JsEmitResult:
     js_code: str
+    marked_js: str = ""  # js_code with the lines it came from (see source_map.py)
     used_modules: list[str] = field(default_factory=list)
     used_py: list[str] = field(default_factory=list)
     component_js: dict[str, str] = field(default_factory=dict)
@@ -130,6 +132,7 @@ class JsEmitter:
             module_consts=set(self._consts),
             require=self._require,
             async_ok=async_ok,
+            marks=True,
             component_keys=self._component_keys,
             **kwargs,
         )
@@ -168,12 +171,14 @@ class JsEmitter:
         parts: list[str] = []
         for comp_name, plan in self._island_plans.items():
             js = self._emit_island(plan, component_names)
-            self._component_js[comp_name] = js
+            self._component_js[comp_name] = strip(js)
             parts.append(js)
         parts[:0] = self._used_helpers()
 
+        marked = "\n".join(parts)
         return JsEmitResult(
-            js_code="\n".join(parts),
+            js_code=strip(marked),
+            marked_js=marked,
             used_modules=sorted(self._used_modules),
             used_py=sorted(self._used_py),
             component_js=self._component_js,
@@ -197,7 +202,8 @@ class JsEmitter:
         # The file that uses it can have other helpers of the same names
         js = re.sub(r"__pe\.fn\.(\w+)", rf"__pe.fn.{comp.name}${self._mark}$\1", js)
         return {
-            "js": js,
+            "js": strip(js),
+            "marked": js,
             "key": self._component_keys[comp.name],
             "permissions": [p.key for p in comp.permissions if p.enforce],
             "modules": sorted(own._used_modules),
@@ -371,7 +377,7 @@ class JsEmitter:
                     self._parse(ev["code"], ev.get("line", 1)), default_param="el" if ev["event"] == "mount" else "e"
                 )
                 self._merge_usage(t)
-                ev_entries.append(f"{{ el: {ev['el']}, event: {json.dumps(ev['event'])}, fn: {res['code']} }}")
+                ev_entries.append(f"{END}{{ el: {ev['el']}, event: {json.dumps(ev['event'])}, fn: {res['code']} }}")
             def_fields.append(f"events: [{', '.join(ev_entries)}]")
 
         # 5. Text bindings
@@ -435,7 +441,8 @@ class JsEmitter:
         # In lyn.guard(): an exception in this component's code is reported with its name, and the components after
         # it on the page (in this file and in the others the page's script holds) still register and hydrate
         name = json.dumps(comp.name)
-        return f"__lyn.guard({name}, () => {{ __lyn.register({name}, {{ {', '.join(def_fields)} }}); }});"
+        fields = ", ".join(END + field for field in def_fields)
+        return f"__lyn.guard({name}, () => {{ __lyn.register({name}, {{ {fields} }}); }});"
 
     def _emit_call_spec_js(self, cs: CallSpec, make_trans: Any, guard: Formula = True) -> str:
         """`guard`: the server's decisions under which the component comes to the call(). Where it didn't, the call

@@ -588,6 +588,69 @@ def Dashboard():
 '''
 
 
+# The options of VS Code's Run and Debug view (docs/studio-lsp-testing.md, "Debug in VS Code")
+_BROWSER = {
+    "type": "chrome",
+    "request": "launch",
+    "webRoot": "${workspaceFolder}",
+    "skipFiles": ["**/_lyn/**"],
+}
+_SERVER = {
+    "type": "debugpy",
+    "request": "launch",
+    "module": "lyn",
+    "args": ["serve", "--port", "8090"],
+    "cwd": "${workspaceFolder}",
+    "console": "integratedTerminal",
+}
+VSCODE = {
+    ".vscode/launch.json": {
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "name": "Lyn: full stack (server + browser)",
+                **_SERVER,
+                "serverReadyAction": {
+                    "pattern": "lyn-python dev server listening on (https?://\\S+)",
+                    "action": "startDebugging",
+                    "name": "Lyn: browser for full stack",
+                },
+            },
+            {"name": "Lyn: server only", **_SERVER},
+            {"name": "Lyn: browser only", **_BROWSER, "url": "http://127.0.0.1:8080", "preLaunchTask": "lynpy serve"},
+            {
+                "name": "Lyn: browser for full stack",
+                **_BROWSER,
+                "url": "http://127.0.0.1:8090",
+                "presentation": {"hidden": True},
+            },
+        ],
+    },
+    ".vscode/tasks.json": {
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "lynpy serve",
+                "type": "shell",
+                "command": "lynpy serve --reuse",
+                "options": {"cwd": "${workspaceFolder}"},
+                "isBackground": True,
+                "problemMatcher": {
+                    "owner": "lyn",
+                    "pattern": {"regexp": "^(__lyn_none__)(\\d+)(.*)$", "file": 1, "line": 2, "message": 3},
+                    "background": {
+                        "activeOnStart": True,
+                        "beginsPattern": "^__lyn_none__$",
+                        "endsPattern": "lyn-python dev server (listening|already running) on",
+                    },
+                },
+            }
+        ],
+    },
+    ".vscode/settings.json": {"debug.allowBreakpointsEverywhere": True},
+}
+
+
 def new_project(preset: str, stamp: str) -> dict[str, str]:
     """The files of a new project, by path. `stamp` starts the name of its first migration."""
     config = {"sources": ["ui"], "pages": "ui/pages", "cache": ".lyn-cache", "navigation": "spa", "public": "public"}
@@ -600,6 +663,7 @@ def new_project(preset: str, stamp: str) -> dict[str, str]:
         "ui/pages/layout.lynpy": _LAYOUT.replace("__LINKS__", links),
         "ui/pages/index.lynpy": _INDEX,
         "ui/pages/about.lynpy": _ABOUT,
+        **{name: json.dumps(content, indent=2) + "\n" for name, content in VSCODE.items()},
     }
     if preset == "api":
         files["ui/api.lynpy"] = _API

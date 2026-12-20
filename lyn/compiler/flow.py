@@ -467,6 +467,103 @@ def plain_assignments(stmts: list[ast.stmt]) -> None:
                 plain_assignments(body)
 
 
+def computed_states(def_node: ast.FunctionDef, reader: Reader, source: str, fail: Callable[[str, ast.AST], CompileError]) -> str:
+    """`x = state(init)` as `x = (init)`, in place, when the component's body assigns x too: such a variable is computed,
+    so from here on it is an ordinary local, which the browser recomputes when it depends on state. One that the
+    browser's code changes as well is an error: the next change of state would overwrite what the handler set.
+    Returns the source with the same change; everything in it stays where it was."""
+
+    def declares(st: ast.stmt) -> str | None:
+        value = getattr(st, "value", None)
+        if isinstance(st, ast.Assign) and isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            return value.func.id if value.func.id in ("state", "context", "live", "call") else None
+        return None
+
+    declared = [name for st in def_node.body if isinstance(st, ast.Assign) and declares(st) for name in target_names(st.targets[0])]
+    stored = list(stored_names(def_node.body))
+    for st in def_node.body:
+        if not isinstance(st, ast.Assign) or not isinstance(st.value, ast.Call) or declares(st) != "state":
+            continue
+        target, call = st.targets[0], st.value
+        if len(st.targets) != 1 or not isinstance(target, ast.Name):
+            continue
+        assigned = next((n for name, n in stored if name == target.id and n is not target), None)
+        if assigned is None or declared.count(target.id) > 1:
+            continue
+        if any(_changes(b, target.id, reader, False) for b in def_node.body):
+            raise fail(
+                f'state variable "{target.id}" is computed in the component body and also changed in an event handler. '
+                "Change it in one place: compute it in the body, or let handlers change it and compute a second "
+                "variable from it",
+                assigned,
+            )
+        source = _without_call(source, call, call.args[0] if call.args else None)
+        st.value = call.args[0] if call.args else ast.copy_location(ast.Constant(value=None), call)
+    return source
+
+
+def _without_call(source: str, call: ast.Call, init: ast.expr | None) -> str:
+    """The source with `state(init)` as `(init)`, or `state()` as `None`, and spaces for the rest of the call."""
+    lines = source.encode().splitlines(keepends=True)
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line))
+    out = bytearray(b"".join(lines))
+
+    def at(line: int | None, col: int | None) -> int:
+        return starts[(line or 1) - 1] + (col or 0)
+
+    def blank(a: int, b: int) -> None:
+        out[a:b] = bytes(c if c in b"\r\n" else 32 for c in out[a:b])
+
+    start, end = at(call.lineno, call.col_offset), at(call.end_lineno, call.end_col_offset)
+    if init is None:
+        blank(start, end)
+        out[start : start + 4] = b"None"
+    else:
+        blank(start, at(call.func.end_lineno, call.func.end_col_offset))
+        # From the first comma after the value: `state((1, 2),)` isn't the tuple ((1, 2),)
+        i, stop = at(init.end_lineno, init.end_col_offset), end - 1
+        while i < stop and out[i : i + 1] != b",":
+            i = out.find(b"\n", i, stop) if out[i : i + 1] == b"#" else i + 1
+            if i < 0:
+                break
+        else:
+            blank(i, stop)
+    return out.decode()
+
+
+def _changes(node: ast.AST, name: str, reader: Reader, later: bool) -> bool:
+    """Whether code that runs in the browser when something happens changes the variable: a lambda or a def in node, or
+    an event handler in its markup. `later`: node is such code."""
+    if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
+        a = node.args
+        if any(_changes(d, name, reader, later) for d in (*a.defaults, *(d for d in a.kw_defaults if d is not None))):
+            return True
+        if any(x is not None and x.arg == name for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg)):
+            return False
+        return any(_changes(x, name, reader, True) for x in (node.body if isinstance(node.body, list) else [node.body]))
+    jid = jsx_id(node)
+    if jid is not None:
+        return any(_changes(code, name, reader, attr is not None and is_event(attr)) for attr, code, _ in reader.jsx_code(reader.node(jid)))
+    if isinstance(node, _COMPS) and any(name in target_names(g.target) for g in node.generators):
+        # (the name is the comprehension's own in it)
+        return _changes(node.generators[0].iter, name, reader, later)
+    if later:
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+            return True
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)) and root_name(node) == name:
+            return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in MUTATING_METHODS
+            and root_name(node.func.value) == name
+        ):
+            return True
+    return any(_changes(child, name, reader, later) for child in ast.iter_child_nodes(node))
+
+
 def _bodies(st: ast.stmt) -> Iterator[list[ast.stmt]]:
     for name in ("body", "orelse", "finalbody"):
         sub = getattr(st, name, None)

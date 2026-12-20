@@ -20,6 +20,7 @@ class CompiledFile:
     module_name: str
     python_code: str
     js_code: str
+    marked_js: str = ""  # js_code with the lines it came from, for the dev server (see source_map.py)
     component_js: dict[str, str] = field(default_factory=dict)
     components: list[ComponentDef] = field(default_factory=list)
     functions: list[FunctionDef] = field(default_factory=list)
@@ -57,6 +58,7 @@ class FileCompiler:
             module_name=self._module_name,
             python_code=py_res.finish(),
             js_code=js_res.js_code,
+            marked_js=js_res.marked_js,
             component_js=js_res.component_js,
             components=analysis.components,
             functions=analysis.functions,
