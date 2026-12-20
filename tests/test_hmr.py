@@ -572,6 +572,7 @@ global.document = {{
   }},
 }};
 global.window = global;
+global.addEventListener = (ev, fn) => {{ (listeners[ev] = listeners[ev] || []).push(fn); }}; // as every browser has
 global.location = {{ href: 'http://127.0.0.1:8080/', origin: 'http://127.0.0.1:8080', reload() {{}} }};
 global.history = {{ state: {{}}, replaceState() {{}}, pushState() {{}} }};
 global.performance = {{ now: () => 1 }};
