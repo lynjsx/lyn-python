@@ -667,7 +667,7 @@ class ConditionErrorsTest(unittest.TestCase):
             (3, "in a match that takes its value apart", "n = state([])\nmatch n:\n    case [x, *_]:\n        pass\n    case _:\n        x = 0"),
             (2, "it is assigned with := inside an expression", "n = state(0)\nif (x := n * 2) > 3:\n    Page.title('t')"),
             (3, "it is a def inside an if", "n = state(0)\nif n:\n    def x():\n        return 1\nelse:\n    x = None"),
-            (3, "x is state, so the component's body can't assign it", "x = state(0)\nn = state(0)\nx = 1"),
+            (3, "x is state, so the component's body can't assign it", "x = context('x', 0)\nn = state(0)\nx = 1"),
             (3, "state() works only as `name = state(...)`", "n = state(0)\nif who:\n    x = state(1)"),
         ):
             with self.subTest(body):

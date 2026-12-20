@@ -36,6 +36,22 @@ again with `=` (`text = text.strip()`), and code reads the value it has at that 
 A value only the server can compute (it reads the database or a file, or is built in a loop) isn't available to markup
 that changes in the browser, and `lynpy check` says so. Keep such a value in `state()` instead.
 
+When the body chooses the value with `if`, you can declare the variable with `state()` to show readers that it changes
+on the page:
+
+```python
+def Counter():
+    count = state(0)
+    level = state("low")
+    if count > 2:
+        level = "high"
+
+    return <p>{level} <button onClick={lambda: (count := count + 1)}>{count}</button></p>
+```
+
+`level` starts at `"low"` and follows `count`. Because the body assigns it, it is a derived local and works exactly like
+`level = "low"`. If nothing it reads is state, it is computed once, on the server.
+
 ## Conditions: `if`
 
 An `if` that reads state works the way it reads. Values assigned in its branches update in the browser, and so does the
@@ -136,7 +152,11 @@ with =: total = total + ...
   browser switch to the `except` branch.)
 - `state()`, `context()`, `live()` and `call()` inside an `if`, or below a return that depends on state. Put them at the
   top of the component.
-- Assigning state in the body (`n = 5`). The body runs once, on the server; change state in an event handler.
+- Assigning a `context()`, `live()` or `call()` variable in the body (`n = 5`). Its value comes from other components or
+  from the server; change it in an event handler.
+- Changing one `state()` variable in the body and in an event handler: `state variable "n" is computed in the component
+  body and also changed in an event handler`. The next change of state would overwrite what the handler set. Let handlers
+  change one variable, and compute a second one from it.
 - `{children}` in markup that an `if` on state chooses (a return, or markup in a local): keep it in markup that stays, and
   put the condition around what changes.
 - A component [the browser can't render](#components-in-lists-and-conditions), in any markup that changes.
@@ -199,19 +219,20 @@ These can't be there, and `lynpy check` says so at the tag:
    arguments then).
 
 Handler code is ordinary Python, compiled to JavaScript with Python's meaning: assignments to state names update the
-state, other names are locals of the handler (scoped as Python scopes them), and `try` with several `except`
-clauses, unpacking, swaps (`xs[i], xs[j] = xs[j], xs[i]`), loops, keyword arguments and nested `def`s all work. Any
-Python name can be used, `new`, `default` and `this` included. [Browser stdlib](browser-stdlib.md#statements-in-browser-code)
-lists the statements and methods; anything else is a compile error with its line from `lynpy check`, `compile` and
-`serve`, never JavaScript that fails in the page. An island whose code still throws is reported with its
-component's name (a `lyn:error` event on `window`, `{ detail: { error, component, where } }`, and the console) and
-keeps what it showed, and the page's other islands keep working: while its code registers (`where` is
-`"registering"`), hydrates (`"hydrating"`, or `"rendering block 0"` for one block of markup it renders), or updates
-(`"updating"`, `"updating text binding 0"`, `"updating block 0"`). Each block of an island is its own: one that
-throws leaves the island's others working. After an SPA navigation or a hot reload, each component's code runs on its
-own too, as on a first load: one whose code fails is reported (`"navigating"`, `"hot reload"`) and the components
-after it still get theirs. Markup never makes a `<script>` or `<base>` element in the browser, whatever gives its
-name; compiled markup names its tags in its source, so this only matters to hand-written browser code.
+state (not of one [the body computes](#reactive-state-state--derived-locals)), other names are locals of the handler
+(scoped as Python scopes them), and `try` with several `except` clauses, unpacking, swaps (`xs[i], xs[j] = xs[j],
+xs[i]`), loops, keyword arguments and nested `def`s all work. Any Python name can be used, `new`, `default` and `this`
+included. [Browser stdlib](browser-stdlib.md#statements-in-browser-code) lists the statements and methods; anything else
+is a compile error with its line from `lynpy check`, `compile` and `serve`, never JavaScript that fails in the page. An
+island whose code still throws is reported with its component's name (a `lyn:error` event on `window`, `{ detail: {
+error, component, where } }`, and the console) and keeps what it showed, and the page's other islands keep working:
+while its code registers (`where` is `"registering"`), hydrates (`"hydrating"`, or `"rendering block 0"` for one block
+of markup it renders), or updates (`"updating"`, `"updating text binding 0"`, `"updating block 0"`). Each block of an
+island is its own: one that throws leaves the island's others working. After an SPA navigation or a hot reload, each
+component's code runs on its own too, as on a first load: one whose code fails is reported (`"navigating"`, `"hot
+reload"`) and the components after it still get theirs. Markup never makes a `<script>` or `<base>` element in the
+browser, whatever gives its name; compiled markup names its tags in its source, so this only matters to hand-written
+browser code.
 
 `<textarea value={text}>` works like `<input value={...}>`: the server renders the value as the textarea's content,
 and the browser keeps it in step with the state.
