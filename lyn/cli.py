@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import glob
+import http.client
 import json
 import os
 import platform
 import re
 import signal
+import socket
 import sys
 import threading
 from contextlib import contextmanager
@@ -24,7 +27,7 @@ from .http.dev_server import DevServer
 from .lsp.server import LspServer
 from .migrations import DIRECTORY, Migrator
 from .model import plural, snake
-from .project import Project
+from .project import Project, project_id
 from .queue import Queue
 from .scaffold import (
     PRESETS, Crud, ScaffoldError, crud_page, entry_file, migration, new_project, parse_fields, read_fields, sql_migration,
@@ -52,8 +55,8 @@ class Cli:
     # it is an argument. (`lsp` takes whatever an editor passes, --stdio for one.)
     COMMANDS: dict[str, dict[str, bool]] = {
         "new": {"preset": True, **{p: False for p in PRESETS}},
-        "serve": {"host": True, "port": True, "hot": False, "no-hot": False, "split": True, "only": True,
-                  "replicas": True, "split-port": True},
+        "serve": {"host": True, "port": True, "hot": False, "no-hot": False, "reuse": False, "split": True,
+                  "only": True, "replicas": True, "split-port": True},
         "check": {"format": True},
         "list": {"json": False},
         "compile": {},
@@ -200,6 +203,12 @@ class Cli:
         if split_role:
             os.environ["LYN_SPLIT_ROLE"] = str(split_role)
             follow_parent()
+        if port and self._port_taken(host, port):
+            # (before the app and its services start)
+            if opts.get("reuse") and self._serves_project(host, port, target):
+                print(f"lyn-python dev server already running on http://{host}:{port}", flush=True)
+                return 0
+            raise UsageError(f"{host}:{port} is in use by another server: stop it, or choose another port with --port")
 
         try:
             app = App.from_config(target, hot=hot)
@@ -222,6 +231,32 @@ class Cli:
             if split is not None:
                 split.stop()
         return 0
+
+    @staticmethod
+    def _port_taken(host: str, port: int) -> bool:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM) as sock:
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, port))
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise UsageError(f"Can't listen on {host}:{port}: {exc.strerror or exc}") from exc
+                return True
+        return False
+
+    @staticmethod
+    def _serves_project(host: str, port: int, target: str) -> bool:
+        """Whether the server there is the dev server of this project, with hot reload on."""
+        conn = http.client.HTTPConnection("127.0.0.1" if host in ("", "0.0.0.0") else host, port, timeout=3)
+        try:
+            conn.request("GET", "/_lyn/hmr", headers={"Accept": "application/json"})
+            found = conn.getresponse().getheader("X-Lyn-Project")
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            conn.close()
+        return found == project_id(Config.load_file(target).root)
 
     @staticmethod
     def _start_services(project: Project, target: str, replicas: int, port: int | None, hot: bool) -> Split | None:
@@ -707,6 +742,7 @@ class Cli:
             "Usage:\n"
             "  lynpy new <dir> [--preset=minimal|api|saas]     Scaffold a new lyn-python project\n"
             "  lynpy serve [target] [--port 8080] [--no-hot]   Start dev server with hot reload & Lyn Studio\n"
+            "  lynpy serve [target] --reuse                    The same, or nothing when it runs on that port already\n"
             "  lynpy serve [target] --split [--replicas=N]     The same, with a process for each @service of the app\n"
             "  lynpy serve [target] --split=NAME               Be the node of one service\n"
             "  lynpy split:plan [target] [--json]              List the app's services and their functions\n"

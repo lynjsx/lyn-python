@@ -21,7 +21,7 @@ from ..auth import Auth
 from ..config import Config
 from ..env import Env
 from ..errors import AuthError, CompileError, LynError, RateLimitError, RpcError, ValidationError
-from ..project import EndpointRoute, PageRoute, Project
+from ..project import EndpointRoute, PageRoute, Project, project_id
 from ..middleware import Middleware, middleware_of, user_after
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
@@ -474,7 +474,7 @@ class App:
                 return Response.json(
                     self.project.hmr_fingerprint(),
                     status=200,
-                    headers={"cache-control": "no-store"},
+                    headers={"cache-control": "no-store", "x-lyn-project": project_id(self.project.config.root)},
                 )
 
             if cfg.hmr_enabled():

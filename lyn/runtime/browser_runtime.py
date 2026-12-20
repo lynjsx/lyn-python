@@ -12,6 +12,8 @@ import os
 from collections import deque
 from typing import Any
 
+from ..compiler.source_map import debug_code, script_url
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 # Next to this file in an installed package, runtime/dist at the top of the repository in a checkout.
 DIST_DIR = os.path.join(_HERE, "dist")
@@ -107,7 +109,10 @@ class BrowserRuntime:
         assets_path: str = "/_lyn/assets",
         spa: bool = False,
         hot: bool = False,
+        root: str | None = None,
     ) -> str:
+        """`hot`: the dev server's page, where each file's code is a script of its own with a source map, for
+        breakpoints. `root`: the project's folder, which their names are relative to."""
         if not islands and not spa and not hot:
             return ""
 
@@ -130,14 +135,21 @@ class BrowserRuntime:
                 if cf.file not in comp_js_seen:
                     comp_js_seen.add(cf.file)
                     if cf.js_code.strip():
-                        island_scripts.append(cf.js_code)
+                        island_scripts.append(
+                            debug_code(cf.marked_js, cf.file, script_url(cf.file, root)) if hot else cf.js_code
+                        )
 
         # The components in markup the browser renders, from these files and others
         if any(cf.used_components for cf in shown.values()):
             from ..compiler.browser_components import BrowserComponents
             from ..permissions import Permissions
 
-            comp_js, mods, py = BrowserComponents(compiled_files).for_files(shown.values(), Permissions.allowed)
+            def mapped(cf: Any, name: str, unit: dict[str, Any]) -> str:
+                return debug_code(unit["marked"], cf.file, script_url(cf.file, root, name))
+
+            comp_js, mods, py = BrowserComponents(compiled_files).for_files(
+                shown.values(), Permissions.allowed, mapped if hot else None
+            )
             used_mods |= mods
             used_py |= py
             island_scripts[:0] = comp_js
@@ -160,10 +172,10 @@ class BrowserRuntime:
         py_js = cls.py_bundle_for(sorted(used_py))
         if py_js:
             inline.append(py_js)
-        inline.extend(island_scripts)
-
-        if inline:
-            safe_js = "\n".join(inline).replace("</script", "<\\/script")
-            parts.append(f"<script data-lyn-components>{safe_js}</script>")
+        scripts = [*(["\n".join(inline)] if inline else []), *island_scripts] if hot else ["\n".join([*inline, *island_scripts])]
+        for js in scripts:
+            if js:
+                safe_js = js.replace("</script", "<\\/script")
+                parts.append(f"<script data-lyn-components>{safe_js}</script>")
 
         return "\n".join(parts)

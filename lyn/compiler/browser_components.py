@@ -31,9 +31,12 @@ class BrowserComponents:
                     ))
         return out
 
-    def for_files(self, files: Iterable[Any], allowed: Callable[[str], bool]) -> tuple[list[str], set[str], set[str]]:
+    def for_files(
+        self, files: Iterable[Any], allowed: Callable[[str], bool], code: Callable[[Any, str, dict[str, Any]], str] | None = None
+    ) -> tuple[list[str], set[str], set[str]]:
         """What the browser code of these files needs besides: scripts, runtime modules and Python helpers. A component
-        with a permission the visitor doesn't have comes without its code: it shows nothing."""
+        with a permission the visitor doesn't have comes without its code: it shows nothing. `code` gives the script of
+        a component (of a file, by name) in place of its compiled code."""
         js: list[str] = []
         modules: set[str] = set()
         py: set[str] = set()
@@ -47,7 +50,7 @@ class BrowserComponents:
             if key not in sent:
                 sent.add(key)
                 if all(allowed(p) for p in unit["permissions"]):
-                    js.append(unit["js"])
+                    js.append(code(owner, name, unit) if code else unit["js"])
                     modules.update(unit["modules"])
                     py.update(unit["py"])
                     for child in unit["uses"]:
