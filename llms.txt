@@ -1,6 +1,6 @@
-# Lyn Python (.lynpy · v0.5.2)
+# Lyn Python (.lynpy · v0.6.0)
 
-> Version: v0.5.2 · Canonical: https://lynjsx.com/python/llms.txt · Pinned: https://lynjsx.com/python/v0.5.2/llms.txt
+> Version: v0.6.0 · Canonical: https://lynjsx.com/python/llms.txt · Pinned: https://lynjsx.com/python/v0.6.0/llms.txt
 > Zero-dependency full-stack JSX-in-Python framework (`.lynpy`, Python 3.10+). Components are capitalized Python functions returning JSX; lowercase functions are plain Python or server RPCs. The server renders HTML (0 bytes of JS on static pages); reactive state and handlers compile via Python's built-in `ast` to small tree-shaken JS (`__pe.py`); lowercase functions called from handlers become typed RPC endpoints at `POST /_lyn/rpc`. Zero external PyPI dependencies and no Node.js required. Ships with standalone/WSGI/ASGI/FastAPI/Flask/Django support, Lyn Studio (`/_lyn/studio`), Application Admin Console (`/_lyn/admin`), and Granular RBAC.
 
 ## Install & Verification Loop
