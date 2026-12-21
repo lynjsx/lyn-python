@@ -42,7 +42,7 @@ from the machine itself, or forward the port over SSH.
 
 Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme support:
 
-- **Overview & Redacted ENV**: Python runtime version, `.lynpy` file counts, static vs interactive component counts, and secret-redacted (any name containing `SECRET`, `TOKEN`, `PASS`, `KEY`, `AUTH`, `URL`, `SALT`, ...) `LYN_*` / `PYTHON*` / `FLASK_*` / `DJANGO_*` environment variables.
+- **Overview & Environment**: Python runtime version, `.lynpy` file counts, static vs interactive component counts, and the values loaded from `.env` files with `Env.load` plus the `LYN_*` / `PYTHON*` / `FLASK_*` / `DJANGO_*` environment variables. The value of a sensitive key (any name containing `SECRET`, `TOKEN`, `PASS`, `KEY`, `AUTH`, `URL`, `SALT`, ...) arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). For a value from a `.env` file, **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call (`POST`, `X-Lyn-Studio: 1`, JSON, same-site) and which only gives values loaded from `.env` files, never the process environment. A secret set only in the process environment stays masked.
 - **Routes & Interactive RPC Playground**: Inspect pages, JSON endpoints, and invoke any registered Python Server Function with JSON arguments directly from the browser.
 - **Components**: the component graph (see [below](#the-components-tab-the-component-graph)).
 - **Realtime Live Hub Monitor**: View authorized channel patterns, cursor position, recent events, and broadcast test notifications.

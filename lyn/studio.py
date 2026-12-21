@@ -1,7 +1,7 @@
 """Built-in Developer Management UI at `/_lyn/studio` (auto-enabled in dev / `lynpy serve`).
 
 Shares the unified Lyn Studio layout: topbar, collapsible left sidebar, dark/light theme,
-Overview + redacted ENV, Routes & RPC Playground, the component graph (Components), Live Hub Monitor, Jobs & Queue,
+Overview + Environment (secrets with their middle hidden), Routes & RPC Playground, the component graph (Components), Live Hub Monitor, Jobs & Queue,
 live Request Profiler, `lynpy check` Compiler Diagnostics, and the UI Kit (built-in components,
 Online Explorer, bundle export/install).
 """
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .env import Env
 from .http.request import Request
 from .http.response import Response
 from .queue import Queue
@@ -68,6 +69,82 @@ class RequestProfiler:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+
+
+# Studio's Environment view script: a secret arrives with its middle hidden; its full value is fetched only for
+# Unmask or Copy (a secret set only in the process environment is never sent to the page, so it has neither).
+ENV_JS = """
+let envShown = [];
+function envRowsFrom(env) {
+  envShown = Array.isArray(env)
+    ? env.map(e => ({ key: e.key, value: e.value, masked: !!e.masked, fromFile: !!e.fromFile, full: e.masked ? null : e.value, open: false }))
+    : Object.entries(env || {}).map(([key, value]) => ({ key, value, masked: false, fromFile: false, full: value, open: false }));
+  return envShown;
+}
+async function envFull(e) {
+  if (e.full !== null) return e.full;
+  const res = await api('env/reveal', { method: 'POST', body: JSON.stringify({ key: e.key }) });
+  if (typeof res.value !== 'string') throw new Error(res.error || 'Could not read the value');
+  e.full = res.value;
+  return e.full;
+}
+window.toggleEnv = async (i) => {
+  const e = envShown[i];
+  const val = document.getElementById('env-val-' + i);
+  const eye = document.getElementById('env-eye-' + i);
+  if (!e || !val || !eye) return;
+  try {
+    e.open = !e.open;
+    val.textContent = e.open ? await envFull(e) : e.value;
+    eye.textContent = e.open ? 'Mask' : 'Unmask';
+  } catch (err) {
+    e.open = false;
+    eye.textContent = 'Unmask';
+    val.textContent = e.value + ' (' + err.message + ')';
+  }
+};
+function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  const ok = document.execCommand('copy');
+  area.remove();
+  return ok ? Promise.resolve() : Promise.reject(new Error('Copy is blocked by the browser'));
+}
+window.copyEnv = async (i) => {
+  const e = envShown[i];
+  const btn = document.getElementById('env-copy-' + i);
+  if (!e || !btn) return;
+  try {
+    await copyText(await envFull(e));
+    btn.textContent = 'Copied';
+  } catch (err) {
+    btn.textContent = 'Copy failed';
+    btn.title = err.message;
+  }
+  setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+};
+function envActions(e, i) {
+  if (e.masked && !e.fromFile) return '<span class="muted" title="Set in the process environment, not a .env file">process env</span>';
+  return (e.masked ? `<button class="btn sec sm" id="env-eye-${i}" onclick="toggleEnv(${i})">Unmask</button> ` : '')
+    + `<button class="btn sec sm" id="env-copy-${i}" onclick="copyEnv(${i})">Copy</button>`;
+}
+function renderEnvTable(list) {
+  const rows = list.map((e, i) => `<tr>
+      <td><code>${esc(e.key)}</code></td>
+      <td><code id="env-val-${i}" class="env-val">${esc(e.value)}</code></td>
+      <td class="env-actions">${envActions(e, i)}</td></tr>`).join('')
+    || '<tr><td colspan="3" class="muted">No .env values loaded with Env.load, and no matching environment variables set.</td></tr>';
+  setMain(`<h1>Environment Variables (the middle of secrets is hidden) <button class="btn sec" onclick="renderOverview('env')">Refresh</button></h1>
+    <div class="card"><div class="card-head"><span>.env files &amp; Runtime ENV</span><span>${list.length} entries</span></div>
+    <table><thead><tr><th>Key</th><th>Value</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`);
+}
+"""
 
 
 class Studio:
@@ -146,6 +223,11 @@ class Studio:
             )
         if req.method == "GET" and sub == "/api/overview":
             return Response.json(self._overview_payload())
+        if sub == "/api/env/reveal":
+            # A secret's full value: a POST from Studio's own page only (the header and same-site checks above)
+            if req.method != "POST":
+                return Response.json({"ok": False, "error": "Use POST"}, status=405, headers={"allow": "POST"})
+            return self._env_reveal(req)
         if req.method == "GET" and sub == "/api/routes":
             return Response.json(self._routes_payload())
         if req.method == "GET" and sub == "/api/graph":
@@ -188,6 +270,32 @@ class Studio:
             out[k] = "•••••••• (redacted)" if SECRET_ENV_RE.search(k) else val
         return out
 
+    def _env_rows(self) -> list[dict[str, Any]]:
+        """Studio's Environment view: the LYN_ / PYTHON / ... process variables plus every value loaded from a .env
+        file by Env.load. A secret arrives with its middle hidden (`sk_l••••••••3f9a`) and `masked` set; its full
+        value is only sent when asked for, through env/reveal, and only for a value from a .env file."""
+        rows: dict[str, str] = {}
+        for k in sorted(os.environ.keys()):
+            if k.startswith(ENV_PREFIXES) or k == "APP_ENV":
+                rows[k] = os.environ.get(k, "")
+        for k in Env.loaded_keys():
+            rows[k] = Env.loaded(k) or ""
+        out: list[dict[str, Any]] = []
+        for k in sorted(rows):
+            val = rows[k]
+            secret = bool(SECRET_ENV_RE.search(k))
+            shown = (Env.mask_middle(val) if val else "•••••••• (redacted)") if secret else val
+            out.append({"key": k, "value": shown, "masked": secret, "fromFile": Env.loaded(k) is not None})
+        return out
+
+    def _env_reveal(self, req: Request) -> Response:
+        data = req.json if isinstance(req.json, dict) else {}
+        key = data.get("key")
+        value = Env.loaded(key) if isinstance(key, str) and key else None
+        if value is None:
+            return Response.json({"ok": False, "error": "Unknown .env variable"}, status=404, headers={"cache-control": "no-store"})
+        return Response.json({"key": key, "value": value}, headers={"cache-control": "no-store"})
+
     def _overview_payload(self) -> dict[str, Any]:
         comps = list(self._project.components.values())
         interactive = sum(1 for c in comps if c["def"].is_interactive)
@@ -209,7 +317,7 @@ class Studio:
             "serverFunctionsCount": len(self._project.server_registry.names()),
             "liveChannelsCount": len(LiveHub.channel_patterns()),
             "liveCursor": LiveHub.cursor(),
-            "env": self._redacted_env(),
+            "env": self._env_rows(),
         }
 
     def _routes_payload(self) -> dict[str, Any]:
@@ -352,6 +460,8 @@ class Studio:
   .b-attr{{background:var(--accent-soft);color:var(--teal-text);margin-right:4px}}
   .btn{{background:var(--accent);color:var(--btn-text);border:none;padding:7px 13px;border-radius:3px;font:600 12px/1 ui-sans-serif,system-ui;cursor:pointer}}
   .btn.sec{{background:var(--panel2);border:1px solid var(--border);color:var(--text)}}
+  .btn.sm{{padding:4px 9px;font-size:11px}}
+  .env-val{{word-break:break-all}} .env-actions{{white-space:nowrap;text-align:right;width:1%}}
   .row{{display:flex;gap:10px;align-items:center;flex-wrap:wrap}}
   input,textarea,select{{background:var(--code-bg);border:1px solid var(--border);color:var(--text);border-radius:3px;padding:7px 10px;font:13px ui-monospace,monospace}}
   textarea{{width:100%;min-height:84px;resize:vertical}}
@@ -440,7 +550,7 @@ async function loadTab(tab, sub = null) {{
 async function renderOverview(sub) {{
   activeSub = sub;
   const d = await api('overview');
-  const envEntries = Object.entries(d.env || {{}});
+  const envEntries = envRowsFrom(d.env);
   setSidebar(`
     <div class="side-group">Overview</div>
     <button class="nav ${{sub==='summary'?'active':''}}" onclick="renderOverview('summary')"><span>Health &amp; Summary</span></button>
@@ -452,7 +562,7 @@ async function renderOverview(sub) {{
     <button class="nav" onclick="switchTab('live','channels')"><span>Live Hub</span><span class="nav-count">${{d.liveChannelsCount}}</span></button>
   `);
   if (sub === 'env') {{
-    setMain(`<h1>Environment Variables (Redacted)</h1><div class="card"><div class="card-head"><span>Runtime ENV</span><span>${{envEntries.length}} entries</span></div><table><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>${{envEntries.map(([k,v])=>`<tr><td><code>${{esc(k)}}</code></td><td><code>${{esc(v)}}</code></td></tr>`).join('')||'<tr><td colspan="2" class="muted">No matching environment variables set.</td></tr>'}}</tbody></table></div>`);
+    renderEnvTable(envEntries);
     return;
   }}
   setMain(`
@@ -548,6 +658,7 @@ async function renderDiagnostics(sub) {{
 }}
 {UI_JS}
 {DATABASE_JS}
+{ENV_JS}
 loadTab('overview', 'summary');
 </script>
 <script>
