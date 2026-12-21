@@ -50,6 +50,6 @@ packages = [
 "lyn.runtime.dist" = "runtime/dist"
 
 [tool.setuptools.package-data]
-lyn = ["ui/components/*.lynpy", "ui/demos/*.lynpy"]
+lyn = ["ui/components/*.lynpy", "ui/demos/*.lynpy", "studio-graph.js"]
 "lyn.runtime.dist" = ["*.js", "*.json"]
 "lyn.testing" = ["browser_js/*.js", "browser_js/*.json"]

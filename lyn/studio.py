@@ -1,7 +1,7 @@
 """Built-in Developer Management UI at `/_lyn/studio` (auto-enabled in dev / `lynpy serve`).
 
 Shares the unified Lyn Studio layout: topbar, collapsible left sidebar, dark/light theme,
-Overview + Environment (secrets with their middle hidden), Routes & RPC Playground, Live Hub Monitor, Jobs & Queue,
+Overview + Environment (secrets with their middle hidden), Routes & RPC Playground, the component graph (Components), Live Hub Monitor, Jobs & Queue,
 live Request Profiler, `lynpy check` Compiler Diagnostics, and the UI Kit (built-in components,
 Online Explorer, bundle export/install).
 """
@@ -15,6 +15,7 @@ import platform
 import re
 import threading
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -34,6 +35,8 @@ SECRET_ENV_RE = re.compile(
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 # Headers a reverse proxy adds: Studio is never served through one, even one on this machine.
 PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
+# The component graph view: one file every Lyn port carries, byte for byte
+GRAPH_JS = (Path(__file__).parent / "studio-graph.js").read_text(encoding="utf-8")
 ENV_PREFIXES = ("LYN_", "PYTHON", "FLASK_", "DJANGO_", "FASTAPI_", "UVICORN_", "PORT", "HOST")
 
 
@@ -227,6 +230,8 @@ class Studio:
             return self._env_reveal(req)
         if req.method == "GET" and sub == "/api/routes":
             return Response.json(self._routes_payload())
+        if req.method == "GET" and sub == "/api/graph":
+            return Response.json(self._project.graph())
         if req.method == "GET" and sub == "/api/live":
             return Response.json(self._live_payload())
         if req.method == "POST" and sub == "/api/live/notify":
@@ -475,6 +480,7 @@ class Studio:
   <nav class="tb-center">
     <button class="top-nav active" data-tab="overview">Overview</button>
     <button class="top-nav" data-tab="routes">Routes &amp; RPC</button>
+    <button class="top-nav" data-tab="graph">Components</button>
     <button class="top-nav" data-tab="live">Live Hub</button>
     <button class="top-nav" data-tab="queue">Jobs &amp; Queue</button>
     <button class="top-nav" data-tab="database">Database</button>
@@ -533,6 +539,7 @@ async function loadTab(tab, sub = null) {{
   refreshChrome();
   if (tab === 'overview') return renderOverview(sub || 'summary');
   if (tab === 'routes') return renderRoutes(sub || 'pages');
+  if (tab === 'graph') return renderGraph();
   if (tab === 'live') return renderLive(sub || 'channels');
   if (tab === 'queue') return renderQueue(sub || 'all');
   if (tab === 'database') return renderDatabase(sub);
@@ -604,6 +611,18 @@ async function renderRoutes(sub) {{
   }}
   setMain(`<h1>.lynpy Pages</h1><div class="card"><table><thead><tr><th>Path</th><th>Component</th><th>JS Footprint</th><th>Source</th></tr></thead><tbody>${{d.pages.map(p=>`<tr><td><a href="${{esc(p.pattern)}}"><code>GET ${{esc(p.pattern)}}</code></a></td><td><code>&lt;${{esc(p.component)}} /&gt;</code></td><td><span class="badge ${{p.interactive?'b-post':'b-get'}}">${{p.interactive?'Interactive Island':'Static (0 B JS)'}}</span></td><td><code>${{esc(p.file)}}:${{p.line}}</code></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No pages.</td></tr>'}}</tbody></table></div>`);
 }}
+// --- COMPONENT GRAPH (the same view in every Lyn port: studio-graph.js) ---
+async function renderGraph() {{
+  activeSub = null;
+  setSidebar(`<div class="side-group">Components</div><div class="muted" style="padding:8px 10px;font-size:12px">Props, what renders what, and who reads or writes each context. Click a box to see its details; scroll to zoom, drag to move.</div>`);
+  setMain('<h1>Component graph <button class="btn sec" onclick="renderGraph()">Refresh</button></h1><div id="lyn-graph"><p class="muted">Reading the project…</p></div>');
+  let data;
+  try {{ data = await api('graph'); }} catch (e) {{ data = {{ error: String(e && e.message || e) }}; }}
+  const box = document.getElementById('lyn-graph');
+  if (!box) return;
+  if (!data || data.error || !Array.isArray(data.components)) {{ box.innerHTML = `<div class="card pad"><span class="badge b-err">Error</span> ${{esc((data && data.error) || 'The graph could not be read')}}</div>`; return; }}
+  LynGraph.mount(box, data);
+}}
 async function renderLive(sub) {{
   activeSub = sub;
   const d = await api('live');
@@ -642,5 +661,7 @@ async function renderDiagnostics(sub) {{
 {ENV_JS}
 loadTab('overview', 'summary');
 </script>
+<script>
+{GRAPH_JS}</script>
 </body>
 </html>"""

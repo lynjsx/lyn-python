@@ -44,6 +44,7 @@ Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme supp
 
 - **Overview & Environment**: Python runtime version, `.lynpy` file counts, static vs interactive component counts, and the values loaded from `.env` files with `Env.load` plus the `LYN_*` / `PYTHON*` / `FLASK_*` / `DJANGO_*` environment variables. The value of a sensitive key (any name containing `SECRET`, `TOKEN`, `PASS`, `KEY`, `AUTH`, `URL`, `SALT`, ...) arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). For a value from a `.env` file, **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call (`POST`, `X-Lyn-Studio: 1`, JSON, same-site) and which only gives values loaded from `.env` files, never the process environment. A secret set only in the process environment stays masked.
 - **Routes & Interactive RPC Playground**: Inspect pages, JSON endpoints, and invoke any registered Python Server Function with JSON arguments directly from the browser.
+- **Components**: the component graph (see [below](#the-components-tab-the-component-graph)).
 - **Realtime Live Hub Monitor**: View authorized channel patterns, cursor position, recent events, and broadcast test notifications.
 - **Jobs & Queue Monitor**: Live counts of queued, running, completed, and failed jobs with percent progress.
 - **Database**: every connection's tables and their rows (columns that look like a password, token or secret are masked), and the
@@ -55,6 +56,30 @@ Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme supp
   [lynjsx/python-components](https://github.com/lynjsx/python-components)), bundle export and install, and the
   `lyn-ui.lock.json` status. See [Built-in & Shareable UI Components](ui-components.md#4-the-ui-kit-tab-in-lyn-studio).
 - **Topbar `Admin` Link**: click **Admin** in the Studio topbar to open `/_lyn/admin` (the Application Admin Console) directly.
+
+### The Components tab: the component graph
+
+- Every component of the project as a box: pages (with their route), layouts and components, in columns from the
+  pages to what they render.
+- **Renders**: an arrow from a component to each component it uses, labelled with the props it passes
+  (`title, count, children`). Tags inside `{...}` count too (`{[<Card title={t} /> for t in tags]}`). A layout's
+  dashed arrow points to the pages it wraps (each folder's `Layout` in `ui/pages`, outermost first).
+- **Contexts**: shared state (`cart = context("cart", [])`) as round boxes. An orange arrow goes from each component
+  that writes a context (a handler assigns it, `cart := cart + [sku]`, or changes it in place, `cart.append(sku)`), a
+  dotted one to each component that only reads it. Server code that fills a context with `ContextStore.write("cart", ...)`
+  writes it too: a component, a function of a `.lynpy` file, or middleware in the bootstrap file (listed by its file).
+- Click a box for its details: the props with their annotations and defaults, what it renders and with which props, who
+  renders it (and a required prop they leave out), the layouts around it, and its contexts. Clicking a context lists
+  who writes and who reads it.
+- The list on the left filters by name, route or file; scroll to zoom and drag to move. Components that nothing
+  renders, and files that couldn't be read, are listed when nothing is selected. Studio opens while a file doesn't
+  compile: the graph lists that file and draws the rest.
+- `GET /_lyn/studio/api/graph` answers the same data as JSON: `{components: [{id, name, file, line, kind, route,
+  layouts, props: [{name, type, required, default}], renders: [{component, tag, props, line}], contexts: [{id, key,
+  kind, access, variable}]}], contexts: [{id, key, kind, default, readers, writers}], problems: [{file, line,
+  message}]}`. A component's `id` is its file and name (`ui/pages/index.lynpy:Index`), as each folder may have its
+  own `Index` and `Layout`; `type` is the parameter's annotation as written. Every Lyn port answers in this shape and
+  draws it with the same view.
 
 ### Trying a component in the UI Kit tab
 

@@ -477,14 +477,21 @@ class App:
                     headers={"cache-control": "no-store"},
                 )
 
+            in_studio = cfg.studio_enabled() and (path == cfg.studio_path or path.startswith(cfg.studio_path + "/"))
             if cfg.hmr_enabled():
-                self.project.refresh()
+                try:
+                    self.project.refresh()
+                except CompileError:
+                    # Studio still opens on a broken file: its Diagnostics and Components tabs read the files
+                    # themselves and show the problem; the rest shows the project as it last compiled.
+                    if not in_studio:
+                        raise
 
             if req.is_json and cfg.max_json_bytes is not None and len(req.body) > cfg.max_json_bytes:
                 return self._error_json(PayloadTooLarge(cfg.max_json_bytes))
 
             # 0. Built-in Lyn Studio Developer UI (`/_lyn/studio`)
-            if cfg.studio_enabled() and (path == cfg.studio_path or path.startswith(cfg.studio_path + "/")):
+            if in_studio:
                 return self._studio.handle(req)
 
             # 0b. Built-in Application Admin Console (`/_lyn/admin`)
