@@ -7,7 +7,13 @@ import re
 from typing import Any
 
 
+MASK = "\u2022" * 8
+
+
 class Env:
+    # The values read from .env files by load(), for Studio's .env view (the process environment is not in here)
+    _loaded: dict[str, str] = {}
+
     @classmethod
     def load(cls, path: str = ".env", *, overwrite: bool = False) -> dict[str, str]:
         if not path or not os.path.isfile(path):
@@ -44,9 +50,38 @@ class Env:
                     val = re.sub(r"\s+#.*$", "", val).strip()
 
                 loaded[key] = val
+                Env._loaded[key] = val
                 if overwrite or key not in os.environ:
                     os.environ[key] = val
         return loaded
+
+    @classmethod
+    def loaded(cls, key: str) -> str | None:
+        """A value loaded from a .env file by load() (not the process environment), or None."""
+        return Env._loaded.get(str(key)) if key else None
+
+    @classmethod
+    def loaded_keys(cls) -> list[str]:
+        """The keys loaded from .env files by load(), sorted."""
+        return sorted(Env._loaded)
+
+    @classmethod
+    def reset_loaded(cls) -> None:
+        """Forgets what load() read (for tests); os.environ is left as it is."""
+        Env._loaded.clear()
+
+    @staticmethod
+    def mask_middle(value: str) -> str:
+        """Hides the middle of a value, keeping a few characters at each end so two values can be told apart.
+
+        Under 8 characters it is hidden whole, 8-15 keep 2 at each end, 16 or more keep 4 (by character, so a
+        multibyte character is never cut in half).
+        """
+        s = str(value or "")
+        if len(s) < 8:
+            return MASK
+        keep = 4 if len(s) >= 16 else 2
+        return s[:keep] + MASK + s[-keep:]
 
     @classmethod
     def get(cls, key: str, default: Any = None) -> Any:

@@ -80,8 +80,10 @@ class CliLspStudioIntegrationsTest(unittest.TestCase):
             tester.get("/_lyn/studio").assert_ok().assert_see("Lyn Studio")
             ov = tester.get("/_lyn/studio/api/overview").assert_ok()
             ov.assert_json_path("framework", "lyn-python")
-            self.assertEqual(ov.json["env"]["LYN_PUBLIC_LABEL"], "visible-value")
-            self.assertIn("redacted", ov.json["env"]["LYN_TEST_API_SECRET"])
+            env = {row["key"]: row for row in ov.json["env"]}
+            self.assertEqual(env["LYN_PUBLIC_LABEL"]["value"], "visible-value")
+            self.assertTrue(env["LYN_TEST_API_SECRET"]["masked"])
+            self.assertEqual(env["LYN_TEST_API_SECRET"]["value"], "top-••••••••alue")
 
             routes = tester.get("/_lyn/studio/api/routes").assert_ok()
             self.assertGreaterEqual(len(routes.json["pages"]), 2)
