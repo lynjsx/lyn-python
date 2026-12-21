@@ -423,6 +423,83 @@ class Auth:
         cls._user_loaded = False
         cls._clear_permissions_cache()
 
+    IMPERSONATION_COOKIE = "lyn_impersonator"
+
+    @classmethod
+    def impersonate(cls, user: Any) -> None:
+        """Signs this browser in as `user` (a row of the users table, or an id), remembering who it was before so
+        stop_impersonating() can go back. Lyn Studio's Impersonation uses it; it needs a request being handled."""
+        if not cls.is_impersonating():
+            before = cls.user()
+            original = before.get(cls._id_column) if isinstance(before, dict) else getattr(before, cls._id_column, None)
+        else:
+            original = cls.impersonator_id()
+        target = user
+        if not isinstance(user, dict) and cls._has_users_table():
+            from .db import Db
+
+            target = Db.table(cls._table).where(cls._id_column, user).first() or {cls._id_column: user}
+        elif not isinstance(user, dict):
+            target = {cls._id_column: user}
+        cls.login(target, remember=cls.SESSION_TTL)
+        as_id = target.get(cls._id_column) if isinstance(target, dict) else getattr(target, cls._id_column, None)
+        # Bound to the account taken over: once this browser signs in as anybody else, the mark means nothing
+        cls._set_impersonation({"by": original, "as": as_id})
+
+    @classmethod
+    def stop_impersonating(cls) -> None:
+        """Back to the user who started impersonating, or signed out when that was a guest."""
+        original = cls.impersonator_id()
+        cls._set_impersonation(None)
+        row = None
+        if original is not None and cls._has_users_table():
+            from .db import Db
+
+            row = Db.table(cls._table).where(cls._id_column, original).first()
+        if row is not None:
+            cls.login(row, remember=cls.SESSION_TTL)
+        else:
+            cls.logout()
+
+    @classmethod
+    def is_impersonating(cls) -> bool:
+        return cls._impersonation() is not None
+
+    @classmethod
+    def impersonator_id(cls) -> Any:
+        data = cls._impersonation()
+        return data.get("by") if data else None
+
+    @classmethod
+    def _impersonation(cls) -> dict[str, Any] | None:
+        box = _request_box.get()
+        if box is not None and "impersonation" in box:
+            return box["impersonation"]
+        req = cls.current_request()
+        token = req.cookies.get(cls.IMPERSONATION_COOKIE) if req is not None else None
+        data = cls._verify(token, "impersonation") if token else None
+        if not isinstance(data, dict):
+            return None
+        now = cls.user()
+        now_id = now.get(cls._id_column) if isinstance(now, dict) else getattr(now, cls._id_column, None)
+        return data if now is not None and str(now_id) == str(data.get("as")) else None
+
+    @classmethod
+    def _set_impersonation(cls, data: dict[str, Any] | None) -> None:
+        box = _request_box.get()
+        if box is None:
+            raise LynError("Impersonation sets a cookie on the answer: start or stop it while a request is handled")
+        box["impersonation"] = data
+        req = cls.current_request()
+        secure = Env.is_production() or bool(req is not None and req.is_secure)
+        name = cls.IMPERSONATION_COOKIE
+        box["cookies"] = [c for c in box.get("cookies", ()) if not c.startswith(f"{name}=")]
+        if data is None:
+            cookie = cls.session_cookie("", name=name, ttl=0, secure=secure)
+        else:
+            cookie = cls.session_cookie(cls._sign(dict(data), "impersonation", cls.SESSION_TTL), name=name, ttl=cls.SESSION_TTL, secure=secure)
+        cls.add_response_cookie(cookie)
+
     @classmethod
     def impersonatable_accounts(cls, limit: int = 50) -> list[dict[str, Any]]:
         from .db import Db
@@ -457,12 +534,12 @@ class Auth:
 
     @classmethod
     def secret(cls) -> str:
-        """The app secret: `Auth.set_secret()`, else `LYN_APP_SECRET`.
+        """The app secret: `Auth.set_secret()`, else `LYN_APP_SECRET`, else `APP_KEY` (what `lynpy new` puts in .env).
 
         With neither, production (`LYN_ENV` / `APP_ENV` = production) raises; anywhere else a random secret is
         made for this process, so nothing is ever signed with a key anyone could know.
         """
-        configured = cls._secret or os.environ.get("LYN_APP_SECRET")
+        configured = cls._secret or os.environ.get("LYN_APP_SECRET") or os.environ.get("APP_KEY")
         if configured:
             if Env.is_production() and len(configured.encode("utf-8")) < MIN_SECRET_BYTES:
                 raise LynError(

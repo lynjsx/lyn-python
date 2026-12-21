@@ -363,8 +363,11 @@ class HardeningRound2Test(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_h44_exported_csv_cells_are_not_formulas(self) -> None:
-        src = admin_mod._ADMIN_CONSOLE_HTML
-        fns = [m.group(0) for m in re.finditer(r"^function (?:csvCell|exportCsv)\(.*?^\}$", src, re.M | re.S)]
+        from lyn.port_info import read_ui_file
+
+        src = read_ui_file("admin.html")
+        fns = [m.group(0) for m in re.finditer(r"^function (?:shownCols|exportCsv)\(.*?^\}$", src, re.M | re.S)]
+        self.assertEqual(len(fns), 2)
         rows = [{"=h": '=HYPERLINK("http://evil")', "b": "+1-2", "c": "@x", "d": "-5", "e": -5, "f": "\t=1", "g": "ok"}]
         script = (
             "const schema={items:[]}; const stOf=()=>({result:%s}); const extractRows=x=>x; let out='';\n"

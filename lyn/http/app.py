@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -19,6 +20,7 @@ from .._json import dumps as json_dumps
 from .._net import parse_ip, rate_limit_address
 from ..auth import Auth
 from ..config import Config
+from ..db import record_queries, recorded_queries, stop_recording
 from ..env import Env
 from ..errors import AuthError, CompileError, LynError, RateLimitError, RpcError, ValidationError
 from ..project import EndpointRoute, PageRoute, Project
@@ -198,6 +200,19 @@ class App:
             self._enable_dev_admin()
         return self
 
+    def studio(
+        self,
+        *,
+        guard: Callable[[Request], Any] | None = None,
+        allowed_hosts: list[str] | tuple[str, ...] = (),
+    ) -> App:
+        """Who may open Lyn Studio (development only; never in production). Without a guard only this machine (a
+        loopback peer) gets in; `guard(request)` must return exactly True to let a request in instead. Host names
+        besides localhost and IP addresses go in `allowed_hosts` (or LYN_STUDIO_HOSTS, lyn.json "studio_hosts")."""
+        self._studio.guard = guard
+        self._studio.allowed_hosts = [str(h) for h in allowed_hosts]
+        return self
+
     def admin(
         self,
         *,
@@ -323,6 +338,11 @@ class App:
         # `/admin/` reaches the page /admin: middleware that compares paths must see that one
         req.path = req.path.rstrip("/") or "/"
         auth_scope = Auth.begin_request(req)
+        profiled = cfg.studio_enabled() and not req.path.startswith(cfg.studio_path) and req.path != "/_lyn/hmr"
+        # Studio's profiler: the SQL this request runs, with timings
+        recording = record_queries() if profiled else None
+        user: Any = None
+        impersonating = False
         try:
             if cfg.hmr_enabled() and req.path != "/_lyn/hmr":
                 # An edited bootstrap.py runs again before the middleware it adds is chained (see Project._load_bootstrap)
@@ -338,13 +358,69 @@ class App:
             if res.cookies:
                 # The answer signs somebody in (or out): no shared cache may hand it to the next visitor
                 res.headers["cache-control"] = "no-store"
+            if profiled:
+                try:
+                    user, impersonating = Auth.user(), Auth.is_impersonating()
+                except Exception:
+                    user = None
         finally:
             Auth.end_request(auth_scope)
+            queries = recorded_queries() if recording is not None else []
+            if recording is not None:
+                stop_recording(recording)
         self._add_security_headers(req, res)
-        if cfg.studio_enabled() and not req.path.startswith(cfg.studio_path) and req.path != "/_lyn/hmr":
+        if profiled:
             ms = (time.perf_counter() - t0) * 1000.0
-            self._profiler.record(method=req.method, path=req.path, status=res.status, duration_ms=ms)
+            try:
+                self._profiler.record_request(
+                    req,
+                    res,
+                    ms,
+                    queries=queries,
+                    route=self._profile_route(req),
+                    error=self._profile_error(res),
+                    user=user,
+                    impersonating=impersonating,
+                    param_names=self._rpc_param_names,
+                )
+            except Exception:
+                log.debug("Lyn Studio could not profile a request", exc_info=True)
         return res
+
+    def _profile_route(self, req: Request) -> dict[str, Any] | None:
+        """What answered a request, for Studio's profiler: `{kind, pattern, handler, params}`."""
+        cfg = self.project.config
+        if req.path == cfg.rpc_path:
+            body = req.json if req.is_json and isinstance(req.json, dict) else {}
+            fn = body.get("fn") if isinstance(body.get("fn"), str) else ("batch" if "batch" in body else None)
+            return {"kind": "rpc", "pattern": cfg.rpc_path, "handler": fn, "params": {}}
+        if self._admin is not None and self._admin.handles(req.path):
+            return {"kind": "admin", "pattern": self._admin.prefix, "handler": "AdminPanel", "params": {}}
+        for r in self.project.endpoint_routes:
+            m = r.regex.match(req.path)
+            if m and req.method in r.methods:
+                return {"kind": "endpoint", "pattern": r.pattern, "handler": r.fn_def.name, "params": m.groupdict()}
+        for r in self.project.page_routes:
+            m = r.regex.match(req.path)
+            if m:
+                return {"kind": "page", "pattern": r.pattern, "handler": r.comp_def.name, "params": m.groupdict()}
+        return None
+
+    @staticmethod
+    def _profile_error(res: Response) -> str | None:
+        if res.status < 500:
+            return None
+        try:
+            found = json.loads(res.body_string)
+            if isinstance(found, dict) and isinstance(found.get("error"), str):
+                return found["error"]
+        except (ValueError, AttributeError, TypeError):
+            pass
+        return f"HTTP {res.status}"
+
+    def _rpc_param_names(self, fn: str) -> list[str] | None:
+        entry = self.project.server_registry._entries.get(fn)
+        return [p.name for p in entry.fn_def.params] if entry is not None else None
 
     def _add_security_headers(self, req: Request, res: Response) -> None:
         """Default security headers (Config.security_headers, HSTS on HTTPS); a response's own headers win."""

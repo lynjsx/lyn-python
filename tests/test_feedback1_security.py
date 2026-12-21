@@ -95,10 +95,12 @@ class Feedback1SecurityTest(unittest.TestCase):
         self.assertEqual(call(app, "GET", "/_lyn/studio/api/overview", {**ok_hdrs, "host": "app.localhost"}).status, 200)
         # No custom header (what a cross-site form or simple fetch sends): refused.
         self.assertEqual(call(app, "GET", "/_lyn/studio/api/overview", {"host": "localhost"}).status, 403)
-        notify = json.dumps({"channel": "orders:1", "payload": {}})
-        self.assertEqual(call(app, "POST", "/_lyn/studio/api/live/notify", {"host": "localhost", "content-type": "text/plain"}, notify).status, 403)
-        self.assertEqual(call(app, "POST", "/_lyn/studio/api/live/notify", {**ok_hdrs, "content-type": "text/plain"}, notify).status, 415)
-        self.assertEqual(call(app, "POST", "/_lyn/studio/api/live/notify", {**ok_hdrs, "content-type": "application/json"}, notify).status, 200)
+        forget = json.dumps({"key": "orders:1"})
+        self.assertEqual(call(app, "POST", "/_lyn/studio/api/cache/forget", {"host": "localhost", "content-type": "text/plain"}, forget).status, 403)
+        self.assertEqual(call(app, "POST", "/_lyn/studio/api/cache/forget", {**ok_hdrs, "content-type": "text/plain"}, forget).status, 415)
+        self.assertEqual(call(app, "POST", "/_lyn/studio/api/cache/forget", {**ok_hdrs, "content-type": "application/json"}, forget).status, 200)
+        # A change is a POST
+        self.assertEqual(call(app, "GET", "/_lyn/studio/api/cache/forget", ok_hdrs).status, 405)
         page = call(app, "GET", "/_lyn/studio", {"host": "localhost"})
         self.assertEqual(page.status, 200)
         self.assertEqual(page.headers["x-frame-options"], "DENY")

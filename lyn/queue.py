@@ -384,6 +384,33 @@ class QueueManager:
                     count += 1
         return count
 
+    def forget_failed(self, job_id: str | None = None) -> int:
+        """Removes a failed job (or every failed one, without an id) from the store; returns how many."""
+        removed = 0
+        with self._guard:
+            for rec in self._records():
+                if rec["status"] == "failed" and (job_id is None or rec["id"] == job_id):
+                    self._remove(rec["id"])
+                    removed += 1
+        return removed
+
+    def records(self) -> list[dict[str, Any]]:
+        """Every job the store has, oldest first (copies): what Lyn Studio's Queue view shows."""
+        with self._guard:
+            return [dict(r) for r in self._records()]
+
+    def _remove(self, job_id: str) -> None:
+        self._jobs.pop(job_id, None)
+        self._order = [j for j in self._order if j != job_id]
+        self._stamps.pop(job_id, None)
+        if self._storage_dir:
+            try:
+                os.remove(os.path.join(self._storage_dir, f"{job_id}.json"))
+            except OSError:
+                pass
+            if self._dir_lock is not None:
+                self._seen_mark = self._dir_lock.changed()
+
     def stats(self) -> dict[str, Any]:
         with self._guard:
             all_jobs = self._records()
@@ -574,6 +601,9 @@ class DatabaseQueueManager(QueueManager):
                 raise
             return str(other["id"])
 
+    def _remove(self, job_id: str) -> None:
+        self._table().where("id", str(job_id)).delete()
+
     def _persist(self, rec: dict[str, Any]) -> None:
         row = self._row(rec)
         self._table().where("id", row.pop("id")).update(row)
@@ -706,6 +736,10 @@ class Queue:
     @classmethod
     def failed_jobs(cls) -> list[dict[str, Any]]:
         return cls.manager().failed_jobs()
+
+    @classmethod
+    def forget_failed(cls, job_id: str | None = None) -> int:
+        return cls.manager().forget_failed(job_id)
 
     @classmethod
     def reset(cls) -> None:

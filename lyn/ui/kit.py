@@ -177,6 +177,8 @@ class UiKit:
         """Where `ui:add` and `ui:install` put components: `components/` in the project's first source
         folder that is not the pages folder (a component under pages/ would become a page)."""
         cfg = Config.load_file(target or os.getcwd())
+        if cfg.components_path:
+            return cfg.components_path
         pages = cfg.pages_path
         for src in cfg.source_paths:
             if pages and (src == pages or src.startswith(pages + os.sep)):

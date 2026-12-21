@@ -79,7 +79,7 @@ class CliLspStudioIntegrationsTest(unittest.TestCase):
 
             tester.get("/_lyn/studio").assert_ok().assert_see("Lyn Studio")
             ov = tester.get("/_lyn/studio/api/overview").assert_ok()
-            ov.assert_json_path("framework", "lyn-python")
+            ov.assert_json_path("framework.id", "lyn-python")
             env = {row["key"]: row for row in ov.json["env"]}
             self.assertEqual(env["LYN_PUBLIC_LABEL"]["value"], "visible-value")
             self.assertTrue(env["LYN_TEST_API_SECRET"]["masked"])
@@ -87,12 +87,10 @@ class CliLspStudioIntegrationsTest(unittest.TestCase):
 
             routes = tester.get("/_lyn/studio/api/routes").assert_ok()
             self.assertGreaterEqual(len(routes.json["pages"]), 2)
-            self.assertGreaterEqual(len(routes.json["rpcs"]), 3)
+            self.assertGreaterEqual(len(routes.json["serverFunctions"]), 3)
 
-            tester.post_json("/_lyn/studio/api/live/notify", {"channel": "tasks", "payload": {"x": 1}}).assert_ok()
-            tester.get("/_lyn/studio/api/live").assert_ok()
             tester.get("/_lyn/studio/api/queue").assert_ok()
-            tester.get("/_lyn/studio/api/diagnostics").assert_ok().assert_json_path("ok", True)
+            self.assertEqual(tester.get("/_lyn/studio/api/diagnostics").assert_ok().json["problems"], [])
 
             # Hit a normal page so profiler records it
             tester.get("/about").assert_ok()

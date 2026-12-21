@@ -22,6 +22,13 @@ PROTECTED_PREFIXES = ("lyn:revoked-session:", "lyn:session-cutoff:", "lyn:nonce:
 log = logging.getLogger("lyn")
 
 
+def _size_of(value: Any) -> int:
+    try:
+        return len(json.dumps(value, default=str).encode("utf-8"))
+    except (TypeError, ValueError):
+        return 0
+
+
 class MemoryStore:
     PRUNE_ABOVE = 1024
 
@@ -88,6 +95,16 @@ class MemoryStore:
             self._data[k] = (nxt, exp)
             return nxt
 
+    def entries(self, limit: int = 200) -> list[dict[str, Any]]:
+        """The live keys (never their values), for Lyn Studio's Cache view: `{"key", "bytes", "expiresAt"}`."""
+        now = time.time()
+        with self._lock:
+            items = [(k, v, exp) for k, (v, exp) in self._data.items() if exp is None or exp >= now]
+        out = []
+        for k, v, exp in items[: max(0, int(limit))]:
+            out.append({"key": k, "bytes": _size_of(v), "expiresAt": int(exp) if exp is not None else None})
+        return out
+
     def forget(self, key: str) -> bool:
         with self._lock:
             self._data.pop(str(key), None)
@@ -147,7 +164,8 @@ class FileStore:
             pass
 
     def _write(self, key: str, value: Any, ttl: float | None) -> None:
-        payload = {"value": value, "expires_at": time.time() + float(ttl) if ttl is not None else None}
+        # (the key too: the file's name is its hash, and Lyn Studio's Cache view lists keys)
+        payload = {"key": str(key), "value": value, "expires_at": time.time() + float(ttl) if ttl is not None else None}
         if str(key).startswith(PROTECTED_PREFIXES):
             payload["keep"] = True  # the file's name is a hash, and flush() must know
         write_private(self._file_for(key), json.dumps(payload))
@@ -168,6 +186,27 @@ class FileStore:
     def put(self, key: str, value: Any, *, ttl: float | None = None) -> Any:
         self._write(key, value, ttl)
         return value
+
+    def entries(self, limit: int = 200) -> list[dict[str, Any]]:
+        """The live keys (never their values), for Lyn Studio's Cache view. Files written before keys were kept in
+        them are left out."""
+        out: list[dict[str, Any]] = []
+        for name in sorted(os.listdir(self._dir)):
+            if len(out) >= max(0, int(limit)):
+                break
+            if not name.endswith(".cache"):
+                continue
+            path = os.path.join(self._dir, name)
+            payload = self._read(path)
+            if payload is None or not isinstance(payload.get("key"), str) or self._expired(payload):
+                continue
+            exp = payload.get("expires_at")
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = 0
+            out.append({"key": payload["key"], "bytes": size, "expiresAt": int(exp) if exp is not None else None})
+        return out
 
     def add(self, key: str, value: Any, *, ttl: float | None = None) -> bool:
         """Stores `value` only if `key` isn't set, in one step across processes. False when it was."""

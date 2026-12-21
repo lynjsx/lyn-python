@@ -347,7 +347,10 @@ def purge_old():
             admin_html = t.get(AdminPanel.PREFIX).assert_ok().body
             self.assertIn('data-tab="rbac"', admin_html)
             self.assertIn("function renderRbacView(", admin_html)
-            self.assertIn("Permissions & RBAC", admin_html)
+            docs = t.get(f"{AdminPanel.PREFIX}/api/docs", headers={"X-Lyn-Admin": "1"}).assert_ok().json
+            rbac_doc = next(sec for sec in docs["sections"] if sec["id"] == "rbac")
+            self.assertIn("Permissions & RBAC", rbac_doc["label"])
+            self.assertIn("is_allowed(", rbac_doc["html"])
             self.assertIn("rbacSelectedRoleId = newId;", admin_html)
 
 

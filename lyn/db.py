@@ -10,7 +10,9 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Mapping
+from contextvars import ContextVar
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
@@ -32,6 +34,37 @@ _ROLLBACK_RE = re.compile(r"^\s*ROLLBACK\b(?!\s+((TRANSACTION|WORK)\s+)?TO\b)", 
 _COMMIT_RE = re.compile(r"^\s*(COMMIT|END)\b", re.IGNORECASE)
 
 log = logging.getLogger("lyn.db")
+
+# The queries of the request being handled, for Lyn Studio's profiler: a list while one records, else None
+_query_log: ContextVar[list[dict[str, Any]] | None] = ContextVar("lyn_query_log", default=None)
+MAX_LOGGED_QUERIES = 200
+
+
+def record_queries() -> Any:
+    """Starts recording this context's queries (Studio's profiler); returns the token for stop_recording()."""
+    return _query_log.set([])
+
+
+def recorded_queries() -> list[dict[str, Any]]:
+    return list(_query_log.get() or [])
+
+
+def stop_recording(token: Any) -> None:
+    _query_log.reset(token)
+
+
+def _log_query(sql: str, params: Any, rows: int, started: float) -> None:
+    found = _query_log.get()
+    if found is None or len(found) >= MAX_LOGGED_QUERIES:
+        return
+    found.append(
+        {
+            "sql": str(sql),
+            "bindings": list(params or ()),
+            "rows": int(rows) if isinstance(rows, int) and rows >= 0 else 0,
+            "durationMs": round((time.perf_counter() - started) * 1000.0, 3),
+        }
+    )
 
 
 class Connection:
@@ -91,10 +124,22 @@ class Connection:
         return self._conn
 
     def execute(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
-        return int(self._run(sql, params, lambda cur: getattr(cur, "lastrowid", 0)) or 0)
+        started = time.perf_counter()
+        counted: list[int] = []
+
+        def result(cur: Any) -> Any:
+            counted.append(getattr(cur, "rowcount", 0) or 0)
+            return getattr(cur, "lastrowid", 0)
+
+        value = int(self._run(sql, params, result) or 0)
+        _log_query(sql, params, counted[0] if counted else 0, started)
+        return value
 
     def execute_rowcount(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
-        return int(self._run(sql, params, lambda cur: getattr(cur, "rowcount", 0)) or 0)
+        started = time.perf_counter()
+        value = int(self._run(sql, params, lambda cur: getattr(cur, "rowcount", 0)) or 0)
+        _log_query(sql, params, value, started)
+        return value
 
     def insert(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> Any:
         """Runs an INSERT of one row and returns the id the database gave it (0 when the table has none)."""
@@ -105,7 +150,10 @@ class Connection:
             rows = self._rows(cur)
             return (rows[0].get("id") if rows else None) or 0
 
-        return self._run(f"{sql} RETURNING *", params, new_id)
+        started = time.perf_counter()
+        value = self._run(f"{sql} RETURNING *", params, new_id)
+        _log_query(sql, params, 1, started)
+        return value
 
     def _run(self, sql: str, params: list[Any] | tuple[Any, ...], result: Callable[[Any], Any]) -> Any:
         with self._lock:
@@ -302,6 +350,12 @@ class Connection:
                 return []
 
     def query(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        started = time.perf_counter()
+        rows = self._query(sql, params)
+        _log_query(sql, params, len(rows), started)
+        return rows
+
+    def _query(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         with self._lock:
             if self._is_server:
                 # Outside a transaction, its own end too: a driver that opens one for a SELECT would keep it open, and

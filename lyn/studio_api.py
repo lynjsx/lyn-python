@@ -1,0 +1,810 @@
+"""The actions of Lyn Studio's API (`/_lyn/studio/api/<action>`): the contract in docs/studio-api.md of lyn-php,
+with lyn-python's names. lyn/studio.py checks every request (Host, other sites, who, and per action the header,
+POST and same origin) before it gets here; these methods only do the work and give the JSON the page reads.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import re
+import time
+from typing import Any
+
+from .auth import Auth
+from .cache import Cache
+from .db import Db
+from .env import Env
+from .http.request import Request
+from .http.response import Response
+from .migrations import Migrator
+from .port_info import STUDIO_FEATURES, framework, studio_text
+from .queue import Queue
+from .studio import (
+    ENV_PREFIXES,
+    MASK,
+    SECRET_COLUMN_RE,
+    SECRET_ENV_RE,
+    RequestProfiler,
+    StudioError,
+    json_safe,
+)
+
+MAX_SQL_ROWS = 200
+# Decorators that aren't rules for who may call: the route is shown in its own column
+_NOT_RULES = ("route", "admin")
+_HEX_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _decorators(node: Any) -> list[str]:
+    """A function's guard decorators as written (`@auth("admin")`, `@rate_limit(max=5, per=60)`)."""
+    out: list[str] = []
+    for dec in getattr(node, "decorator_list", None) or []:
+        head = dec.func if isinstance(dec, ast.Call) else dec
+        name = head.id if isinstance(head, ast.Name) else head.attr if isinstance(head, ast.Attribute) else ""
+        if name in _NOT_RULES:
+            continue
+        try:
+            out.append("@" + ast.unparse(dec))
+        except Exception:
+            out.append("@" + (name or "?"))
+    return out
+
+
+def _job_number(job_id: Any) -> int:
+    """A job's number for the page, which reads ids as numbers: lyn-python's ids are text (`job_<hex>`), so the
+    page gets a stable number made from it and sends that back to retry or forget the job."""
+    text = str(job_id)
+    return int(text) if text.isdigit() else int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:12], 16)
+
+
+class StudioApi:
+    def __init__(self, project: Any, profiler: RequestProfiler) -> None:
+        self._project = project
+        self._profiler = profiler
+
+    # --- helpers ------------------------------------------------------------------------------------------------
+
+    @property
+    def _cfg(self) -> Any:
+        return self._project.config
+
+    def _rel(self, path: str) -> str:
+        root = os.path.realpath(self._cfg.root)
+        real = os.path.realpath(path)
+        return os.path.relpath(real, root).replace(os.sep, "/") if real.startswith(root + os.sep) else path
+
+    @staticmethod
+    def _body(req: Request) -> dict[str, Any]:
+        return req.json if isinstance(req.json, dict) else {}
+
+    def _boot(self) -> None:
+        self._project.boot()
+
+    @staticmethod
+    def _need_db() -> None:
+        if not Db.has_connection():
+            raise StudioError("Database is not connected", 400)
+
+    def _components_dir(self) -> str:
+        from .ui.kit import UiKit
+
+        return UiKit.components_dir(self._cfg.root)
+
+    # --- overview -----------------------------------------------------------------------------------------------
+
+    def _env_rows(self) -> list[dict[str, Any]]:
+        """The LYN_ / PYTHON / ... process variables and every value loaded from a .env file by Env.load. A secret
+        arrives with its middle hidden and `masked` set; its full value only through env/reveal, and only for a
+        value from a .env file."""
+        rows: dict[str, str] = {}
+        for k in sorted(os.environ.keys()):
+            if k.startswith(ENV_PREFIXES) or k in ("APP_ENV", "APP_NAME"):
+                rows[k] = os.environ.get(k, "")
+        for k in Env.loaded_keys():
+            rows[k] = Env.loaded(k) or ""
+        out: list[dict[str, Any]] = []
+        for k in sorted(rows):
+            val = rows[k]
+            secret = bool(SECRET_ENV_RE.search(k))
+            shown = (Env.mask_middle(val) if val else MASK + " (redacted)") if secret else val
+            out.append({"key": k, "value": shown, "masked": secret, "fromFile": Env.loaded(k) is not None})
+        return out
+
+    def overview(self, req: Request) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        try:
+            changed = self._project.refresh()
+        except Exception:
+            changed = False  # a file that doesn't compile: Diagnostics shows it
+        refresh_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        total = len(self._project.compiled_files)
+        if changed or self._profiler.last_compile() is None:
+            self._profiler.record_compile(refresh_ms, total if changed else 0, total)
+        comps = list(self._project.components.values())
+        interactive = sum(1 for c in comps if c["def"].is_interactive)
+        entries = self._profiler.entries()
+        errors = sum(1 for e in entries if int(e.get("status") or 200) >= 500 or e.get("error"))
+        try:
+            self._boot()
+        except Exception:
+            pass
+        connected = Db.has_connection()
+        driver, tables = None, 0
+        if connected:
+            try:
+                conn = Db.connection()
+                driver, tables = conn.dialect, len(conn.tables())
+            except Exception:
+                driver = None
+        return {
+            "pythonVersion": framework()["runtimeVersion"],
+            "root": self._cfg.root,
+            "navigation": self._cfg.navigation,
+            "filesCount": total,
+            "componentsCount": len(comps),
+            "interactiveComponentsCount": interactive,
+            "staticComponentsCount": len(comps) - interactive,
+            "pagesCount": len(self._project.page_routes),
+            "endpointsCount": len(self._project.endpoint_routes),
+            "serverFunctionsCount": len(self._project.server_registry.names()),
+            "dbConnected": connected,
+            "dbDriver": driver,
+            "tablesCount": tables,
+            "recentRequests": len(entries),
+            "recentErrors": errors,
+            "lastCompile": self._profiler.last_compile(),
+            "refreshMs": refresh_ms,
+            "env": self._env_rows(),
+            "framework": framework(),
+            "features": list(STUDIO_FEATURES),
+            "text": studio_text(),
+        }
+
+    def env_reveal(self, req: Request) -> Any:
+        key = self._body(req).get("key")
+        value = Env.loaded(key) if isinstance(key, str) and key else None
+        if value is None:
+            raise StudioError("Unknown .env variable", 404)
+        return {"key": key, "value": value}
+
+    # --- routes -------------------------------------------------------------------------------------------------
+
+    def _server_functions(self) -> list[tuple[str, Any, Any]]:
+        """(file, compiled file, function) for every server function, in file order."""
+        registry = self._project.server_registry
+        out = []
+        for file, cf in self._project.compiled_files.items():
+            for fn in cf.functions:
+                if fn.called_from_handlers and registry.is_registered(fn.name):
+                    out.append((file, cf, fn))
+        return out
+
+    @staticmethod
+    def _callers(cf: Any, name: str) -> list[str]:
+        found = []
+        for comp in cf.components:
+            if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(comp.ast_node)):
+                found.append(comp.name)
+        return found
+
+    def routes(self, req: Request) -> dict[str, Any]:
+        self._project.refresh()
+        self._boot()
+        pages = [
+            {
+                "method": "GET",
+                "path": r.pattern,
+                "component": r.comp_def.name,
+                "layouts": [name for _, name in r.layouts],
+                "attributes": _decorators(r.comp_def.ast_node),
+                "file": self._rel(r.file),
+                "line": r.comp_def.line,
+            }
+            for r in self._project.page_routes
+        ]
+        endpoints = [
+            {
+                "method": method,
+                "path": r.pattern,
+                "function": r.fn_def.name,
+                "params": list(r.param_names),
+                "attributes": _decorators(r.fn_def.ast_node),
+                "file": self._rel(r.file),
+                "line": r.fn_def.line,
+            }
+            for r in self._project.endpoint_routes
+            for method in r.methods
+        ]
+        functions = []
+        for file, cf, fn in self._server_functions():
+            params = [
+                {"name": p.name, "type": p.annotation or "Any", "optional": p.default_code is not None or p.kind not in ("req", "keyreq")}
+                for p in fn.params
+            ]
+            sig = ", ".join(f"{p.name}: {p.annotation}" if p.annotation else p.name for p in fn.params)
+            functions.append(
+                {
+                    "function": fn.name,
+                    "path": self._rel(file),
+                    "line": fn.line,
+                    "callers": self._callers(cf, fn.name),
+                    "params": params,
+                    "signature": f"{fn.name}({sig})",
+                    "attributes": _decorators(fn.ast_node),
+                }
+            )
+        return {"pages": pages, "endpoints": endpoints, "serverFunctions": functions}
+
+    def graph(self, req: Request) -> Any:
+        return self._project.graph()
+
+    def services(self, req: Request) -> dict[str, Any]:
+        from .service import Service
+
+        self._boot()
+        by_service = self._project.server_registry.service_functions()
+        out = []
+        for name, entry in sorted(Service.registry().items()):
+            urls = list(entry.get("urls") or [entry.get("url")])
+            out.append(
+                {
+                    "name": name,
+                    "url": entry.get("url"),
+                    "urls": urls,
+                    "replicas": len(urls),
+                    # lyn-python routes by function (@service("name")), not by name prefix: the functions it runs
+                    "prefixes": by_service.get(name, []),
+                    "timeoutSeconds": entry.get("timeout"),
+                    "retries": max(0, len(urls) - 1),
+                    "signed": bool(entry.get("secret")),
+                }
+            )
+        return {"self": os.environ.get("LYN_SPLIT_ROLE") or "app", "services": out}
+
+    # --- auth & middleware --------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _callable_name(fn: Any) -> str:
+        name = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None) or type(fn).__name__
+        mod = getattr(fn, "__module__", None)
+        return f"{mod}.{name}" if mod and mod not in ("builtins", "lyn_project_bootstrap") else str(name)
+
+    def middlewares(self, req: Request) -> dict[str, Any]:
+        self._project.refresh()
+        self._boot()
+        app = self._project.app
+        global_stack = [f'lyn.json "middleware": {n}' for n in self._cfg.middleware]
+        global_stack += [self._callable_name(mw) for mw in (getattr(app, "_middlewares", None) or [])]
+        matrix: list[dict[str, Any]] = []
+
+        def row(kind: str, method: str, target: str, symbol: str, node: Any) -> None:
+            attrs = _decorators(node)
+            protected = any(a.startswith(("@auth", "@permission")) for a in attrs)
+            matrix.append({"kind": kind, "method": method, "target": target, "symbol": symbol, "middlewares": attrs, "protected": protected})
+
+        for r in self._project.page_routes:
+            row("page", "GET", r.pattern, r.comp_def.name, r.comp_def.ast_node)
+        for r in self._project.endpoint_routes:
+            row("endpoint", ",".join(r.methods), r.pattern, r.fn_def.name, r.fn_def.ast_node)
+        for _file, _cf, fn in self._server_functions():
+            row("rpc", "RPC", f"{fn.name}()", fn.name, fn.ast_node)
+        builtin = [
+            {"name": "Auth.security_headers_middleware()", "usage": "app.use(Auth.security_headers_middleware())",
+             "description": "Adds X-Content-Type-Options, X-Frame-Options, Referrer-Policy and a baseline CSP (every response gets lyn.json's \"security_headers\" anyway)"},
+            {"name": "Auth.cors_middleware()", "usage": 'app.use(Auth.cors_middleware(allowed_origins=["https://app.example"]))',
+             "description": "Configurable CORS headers & OPTIONS preflight (never on Studio or the Admin Console)"},
+            {"name": "@auth", "usage": '@auth or @auth("admin")',
+             "description": "Requires a signed-in user and, with an ability, Auth.can() (302 to the login page on pages, 401/403 on API/RPC)"},
+            {"name": "@rate_limit", "usage": "@rate_limit(max=60, per=60)", "description": "Per-address rate limiter with HTTP 429 & Retry-After"},
+            {"name": "@permission", "usage": '@permission("tasks.export")', "description": "Requires an RBAC permission (Admin Console > Access Control)"},
+            {"name": "@middleware", "usage": '@middleware("verified")',
+             "description": "Runs middleware defined with Middleware.define(...) around a page, endpoint or server function"},
+        ]  # fmt: skip
+        return {"global": global_stack, "builtin": builtin, "routes": matrix}
+
+    def _impersonation_state(self) -> dict[str, Any]:
+        Auth.clear_cache()
+        user = Auth.user()
+        return {
+            "currentUser": json_safe(Auth.public_user(user)) if user is not None else None,
+            "isImpersonating": Auth.is_impersonating(),
+            "impersonatorId": json_safe(Auth.impersonator_id()),
+        }
+
+    def impersonation(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        try:
+            accounts = Auth.impersonatable_accounts(50)
+        except Exception:
+            accounts = []
+        return {**self._impersonation_state(), "accounts": json_safe(accounts)}
+
+    def impersonation_start(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        data = self._body(req)
+        want_id, email = data.get("id"), data.get("email")
+        target: Any = None
+        try:
+            accounts = Auth.impersonatable_accounts(100)
+        except Exception:
+            accounts = []
+        for acc in accounts:
+            if want_id not in (None, "") and str(acc.get("id")) == str(want_id):
+                target = acc.get("id")
+                break
+            if email and str(acc.get("email") or "").lower() == str(email).lower():
+                target = acc.get("id")
+                break
+        if target is None:
+            if want_id in (None, ""):
+                raise StudioError("Specify an account id or email to impersonate", 400)
+            target = int(want_id) if str(want_id).isdigit() else str(want_id)
+        Auth.impersonate(target)
+        return {"ok": True, **self._impersonation_state()}
+
+    def impersonation_stop(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        Auth.stop_impersonating()
+        return {"ok": True, **self._impersonation_state()}
+
+    # --- database -----------------------------------------------------------------------------------------------
+
+    def db_tables(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        if not Db.has_connection():
+            return {"connected": False, "tables": []}
+        try:
+            conn = Db.connection()
+            tables = [{"name": t, "rows": conn.table(t).count(), "columns": conn.columns(t)} for t in conn.tables()]
+        except Exception as exc:
+            # A database that can't be reached: the page says it isn't connected, and why
+            return {"connected": False, "tables": [], "error": str(exc)}
+        return {"connected": True, "driver": conn.dialect, "tables": tables}
+
+    def db_rows(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        self._need_db()
+        conn = Db.connection()
+        table = str(req.query.get("table", ""))
+        if not table or table not in conn.tables():
+            raise StudioError("Unknown table", 404)
+
+        def number(name: str, default: int) -> int:
+            raw = str(req.query.get(name, ""))
+            return int(raw) if raw.isascii() and raw.isdigit() else default
+
+        page = max(1, number("page", 1))
+        per_page = max(1, min(100, number("perPage", 25)))
+        columns = conn.columns(table)
+        query = conn.table(table)
+        if any(c["name"] == "id" for c in columns):
+            query = query.order_by("id", "desc")
+        found = query.paginate(page, per_page)
+        # Secrets in rows (password hashes, tokens) stay hidden: Studio shows data, not credentials
+        items = [
+            {k: (MASK if v is not None and SECRET_COLUMN_RE.search(str(k)) else json_safe(v)) for k, v in row.items()}
+            for row in found["rows"]
+        ]
+        return {
+            "items": items,
+            "total": found["total"],
+            "page": found["page"],
+            "perPage": found["per_page"],
+            "lastPage": found["pages"],
+            "columns": columns,
+        }
+
+    def db_query(self, req: Request) -> dict[str, Any]:
+        from . import sql_guard
+
+        self._boot()
+        self._need_db()
+        data = self._body(req)
+        sql = str(data.get("sql") or "").strip()
+        allow_write = data.get("allowWrite") is True
+        if not sql:
+            raise StudioError("SQL query is required", 400)
+        conn = Db.connection()
+        problem = sql_guard.problem(sql, conn.dialect)
+        if problem is not None and not allow_write:
+            raise StudioError(f'Not run, because {problem}. To run it anyway, enable "Allow write queries"', 403)
+        start = time.perf_counter()
+        if problem is None:
+            rows = sql_guard.select(conn, sql)
+            ms = round((time.perf_counter() - start) * 1000.0, 2)
+            return {"type": "select", "rows": json_safe(rows[:MAX_SQL_ROWS]), "count": len(rows), "durationMs": ms}
+        affected = conn.execute_rowcount(sql)
+        ms = round((time.perf_counter() - start) * 1000.0, 2)
+        return {"type": "statement", "affected": affected, "durationMs": ms}
+
+    # --- migrations ---------------------------------------------------------------------------------------------
+
+    def _migration_rows(self) -> list[dict[str, Any]]:
+        return [
+            {"migration": r["name"], "status": "ran" if r.get("applied_at") else "pending", "batch": r.get("batch"), "ran_at": r.get("applied_at")}
+            for r in Migrator().status(self._cfg.migrations_path)
+        ]
+
+    def migrations(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        if not Db.has_connection():
+            return {"connected": False, "migrations": []}
+        return {"connected": True, "directory": self._cfg.migrations_path, "migrations": self._migration_rows()}
+
+    def migrations_run(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        self._need_db()
+        applied = Migrator().run_dir(self._cfg.migrations_path)
+        return {"ok": True, "applied": applied, "migrations": self._migration_rows()}
+
+    def migrations_rollback(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        self._need_db()
+        undone = Migrator().rollback(self._cfg.migrations_path, steps=1)
+        return {"ok": True, "rolledBack": undone, "migrations": self._migration_rows()}
+
+    # --- queue --------------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _queue_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
+        now = time.time()
+        waiting = [r for r in records if r["status"] == "queued"]
+        return {
+            "pending": sum(1 for r in waiting if (r.get("available_at") or 0) <= now),
+            "delayed": sum(1 for r in waiting if (r.get("available_at") or 0) > now),
+            "reserved": sum(1 for r in records if r["status"] == "running"),
+            "failed": sum(1 for r in records if r["status"] == "failed"),
+            # lyn-python has one queue
+            "queues": {"default": sum(1 for r in records if r["status"] in ("queued", "running"))},
+        }
+
+    @staticmethod
+    def _ts(value: Any) -> int | None:
+        return int(value) if isinstance(value, (int, float)) else None
+
+    def queue(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        records = Queue.manager().records()
+        active = [r for r in records if r["status"] in ("queued", "running")][:50]
+        failed = [r for r in records if r["status"] == "failed"][-50:]
+        jobs = [
+            {
+                "id": _job_number(r["id"]),
+                "jobId": r["id"],
+                "queue": "default",
+                "name": r["name"],
+                "payload": json_safe(r.get("payload")),
+                "attempts": r.get("attempts", 0),
+                "maxAttempts": r.get("max_attempts"),
+                "priority": r.get("priority", 0),
+                "availableAt": self._ts(r.get("available_at")),
+                "reservedAt": self._ts(r.get("lease_until")) if r["status"] == "running" else None,
+                "reservedBy": None,
+                "uniqueKey": r.get("unique_key"),
+                "lastError": r.get("error"),
+                "createdAt": self._ts(r.get("created_at")),
+            }
+            for r in active
+        ]
+        dead = [
+            {
+                "id": _job_number(r["id"]),
+                "jobId": r["id"],
+                "queue": "default",
+                "name": r["name"],
+                "payload": json.dumps(json_safe(r.get("payload")), ensure_ascii=False),
+                "exception_class": "Exception",
+                "error_message": r.get("error"),
+                "attempts": r.get("attempts", 0),
+                "failed_at": self._ts(r.get("created_at")),
+            }
+            for r in reversed(failed)
+        ]
+        progress = [
+            {
+                "jobId": r["id"],
+                "queue": "default",
+                "name": r["name"],
+                "status": r["status"],
+                "progress": r.get("percent", 0),
+                "message": r.get("message"),
+                "error": r.get("error"),
+                "updatedAt": self._ts(r.get("created_at")),
+            }
+            for r in list(reversed(records))[:25]
+        ]
+        return {"connected": True, "initialized": True, "stats": self._queue_stats(records), "jobs": jobs, "failed": dead, "progress": progress}
+
+    def _job_id(self, data: dict[str, Any]) -> str:
+        want = data.get("id")
+        if want in (None, "", 0):
+            raise StudioError("Specify a failed job id or all=true", 400)
+        for r in Queue.manager().records():
+            if str(r["id"]) == str(want) or _job_number(r["id"]) == (want if isinstance(want, int) else -1):
+                return str(r["id"])
+        raise StudioError("No such job", 404)
+
+    def queue_work(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        data = self._body(req)
+        raw = data.get("maxJobs", 25)
+        max_jobs = max(1, min(100, int(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 25))
+        processed = 0
+        while processed < max_jobs and Queue.work_next() is not None:
+            processed += 1
+        return {"ok": True, "processed": processed, "stats": self._queue_stats(Queue.manager().records())}
+
+    def queue_retry(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        data = self._body(req)
+        if data.get("all") is True:
+            count = Queue.retry_failed()
+            return {"ok": True, "retried": count, "stats": self._queue_stats(Queue.manager().records())}
+        job = self._job_id(data)
+        count = Queue.retry_failed(job)
+        return {"ok": True, "retried": count, "jobId": job, "stats": self._queue_stats(Queue.manager().records())}
+
+    def queue_forget(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        data = self._body(req)
+        if data.get("all") is True:
+            removed = Queue.forget_failed()
+            return {"ok": True, "removed": removed, "stats": self._queue_stats(Queue.manager().records())}
+        removed = Queue.forget_failed(self._job_id(data))
+        return {"ok": removed > 0, "removed": removed, "stats": self._queue_stats(Queue.manager().records())}
+
+    # --- cache --------------------------------------------------------------------------------------------------
+
+    def cache(self, req: Request) -> dict[str, Any]:
+        """The cache's keys, never the values: those may be what one visitor saw."""
+        self._boot()
+        store = Cache.store()
+        listing = getattr(store, "entries", None)
+        out: dict[str, Any] = {"store": type(store).__name__, "listed": callable(listing), "entries": [], "now": int(time.time()), "error": None}
+        if callable(listing):
+            try:
+                out["entries"] = listing(200)
+            except Exception as exc:
+                out["error"] = str(exc)
+        return out
+
+    def cache_forget(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        key = self._body(req).get("key")
+        if not isinstance(key, str) or not key:
+            raise StudioError("Missing key", 422)
+        return {"ok": bool(Cache.forget(key))}
+
+    def cache_flush(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        return {"ok": bool(Cache.flush())}
+
+    # --- profiler & diagnostics ---------------------------------------------------------------------------------
+
+    def profiler(self, req: Request) -> dict[str, Any]:
+        return {"entries": self._profiler.entries()}
+
+    def profiler_clear(self, req: Request) -> dict[str, Any]:
+        self._profiler.clear()
+        return {"ok": True}
+
+    def diagnostics(self, req: Request) -> dict[str, Any]:
+        problems = [
+            {"message": e.raw_message, "file": self._rel(e.file), "line": e.line, "column": e.col} for e in self._project.check()
+        ]
+        return {"files": len(self._project._discover_files()), "problems": problems}
+
+    # --- UI & generator -----------------------------------------------------------------------------------------
+
+    def _project_files(self) -> list[str]:
+        root = os.path.realpath(self._cfg.root)
+        files = []
+        for f in self._project.compiled_files.keys():
+            real = os.path.realpath(f)
+            if real.startswith(root + os.sep):
+                files.append(os.path.relpath(real, root).replace(os.sep, "/"))
+        return sorted(files)
+
+    def _installed(self, name: str) -> bool:
+        from .ui.kit import EXTENSION, UiError, UiKit
+
+        try:
+            return os.path.isfile(os.path.join(self._components_dir(), UiKit.sanitize_name(name) + EXTENSION))
+        except UiError:
+            return False
+
+    def _components_rel(self) -> str | None:
+        from .ui.kit import UiError
+
+        try:
+            return self._rel(self._components_dir())
+        except UiError:
+            return None
+
+    def ui_catalog(self, req: Request) -> dict[str, Any]:
+        from .ui.kit import UiKit
+
+        self._boot()
+        catalog = [
+            {
+                "name": item["name"],
+                "version": item.get("version"),
+                "category": item.get("category"),
+                "description": item.get("description"),
+                "tags": item.get("tags") or [],
+                "installed": self._installed(item["name"]),
+            }
+            for item in UiKit.catalog().values()
+        ]
+        tables: list[str] = []
+        if Db.has_connection():
+            try:
+                tables = [t for t in Db.connection().tables() if not t.startswith("_lyn_")]
+            except Exception:
+                tables = []
+        return {
+            "catalog": catalog,
+            "componentsDir": self._components_rel(),
+            # Python has no namespaces: components are found by name in the project's source folders
+            "componentsNamespace": "",
+            "tables": tables,
+            "files": self._project_files(),
+        }
+
+    @staticmethod
+    def _repo_branch(values: Any) -> tuple[str, str]:
+        from .ui.registry import DEFAULT_BRANCH, DEFAULT_REPO
+
+        repo = str(values.get("repo") or "").strip() or DEFAULT_REPO
+        branch = str(values.get("branch") or "").strip() or DEFAULT_BRANCH
+        return repo, branch
+
+    def _ui_errors(self, fn: Any) -> Any:
+        from .errors import CompileError, LynError
+
+        try:
+            return fn()
+        except (CompileError, LynError) as exc:
+            raise StudioError(str(exc), 400) from exc
+
+    def ui_remote(self, req: Request) -> dict[str, Any]:
+        from .ui.registry import RemoteRegistry
+
+        repo, branch = self._repo_branch(req.query)
+        data = self._ui_errors(lambda: RemoteRegistry.list(repo, branch, self._cfg.cache_path, req.query.get("refresh") == "1"))
+        for item in data.get("items", []):
+            item["installed"] = self._installed(item["name"])
+        data["componentsDir"] = self._components_rel()
+        data["componentsNamespace"] = ""
+        return data
+
+    def ui_remote_preview(self, req: Request) -> dict[str, Any]:
+        from .ui.registry import RemoteRegistry
+
+        file = str(req.query.get("file", "")).strip()
+        if not file:
+            raise StudioError("File parameter is required", 400)
+        repo, branch = self._repo_branch(req.query)
+        return self._ui_errors(lambda: RemoteRegistry.preview(file, repo, branch))
+
+    def ui_remote_demo(self, req: Request) -> Response:
+        """The component and its demo, compiled, as a page for Studio's iframe. It is served with a CSP sandbox: the
+        demo's scripts run, but in an opaque origin, so code from GitHub can't call Studio's API or the app."""
+        from .ui.registry import RemoteRegistry
+        from .ui.studio import render_demo
+
+        file = str(req.query.get("file", "")).strip()
+        demo = str(req.query.get("demo", "")).strip()
+        if not file or not demo:
+            return Response.text("Both file and demo parameters are required", status=400)
+        repo, branch = self._repo_branch(req.query)
+        try:
+            commit = RemoteRegistry.resolve_commit(repo, branch)
+            if commit is None:
+                return Response.text(f"{repo} has no branch or commit '{branch}'", status=404)
+            comp = RemoteRegistry.preview(file, repo, commit)
+            shown = RemoteRegistry.preview(demo, repo, commit)
+            html = render_demo(RemoteRegistry._base_name(file), comp["source"], shown["source"])
+        except Exception as exc:
+            return Response.text(f"The demo could not be shown: {exc}", status=400)
+        return Response.html(
+            html,
+            headers={
+                "cache-control": "no-store",
+                "content-security-policy": "sandbox allow-scripts allow-forms; frame-ancestors 'self'",
+                "x-frame-options": "SAMEORIGIN",
+                "x-content-type-options": "nosniff",
+                "referrer-policy": "no-referrer",
+            },
+        )
+
+    def ui_remote_install(self, req: Request) -> dict[str, Any]:
+        from .ui.registry import RemoteRegistry
+
+        data = self._body(req)
+        file = str(data.get("file") or "").strip()
+        if not file:
+            raise StudioError("Component file is required", 400)
+        repo, branch = self._repo_branch(data)
+        commit = data.get("commit")
+        # Install the commit the user looked at, not wherever the branch points by now
+        commit = commit if isinstance(commit, str) and _HEX_COMMIT.fullmatch(commit) else None
+        res = self._ui_errors(
+            lambda: RemoteRegistry.install(file, self._components_dir(), repo, branch, overwrite=data.get("force") is True, commit=commit)
+        )
+        self._project.refresh()
+        return {"ok": True, "path": self._rel(res["path"]), "namespace": "", "commit": res["commit"], "sha256": res["sha256"]}
+
+    def ui_add(self, req: Request) -> dict[str, Any]:
+        from .ui.kit import UiKit
+
+        data = self._body(req)
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise StudioError("Component name is required", 400)
+        path = self._ui_errors(lambda: UiKit.add(name, self._components_dir(), overwrite=data.get("force") is True))
+        self._project.refresh()
+        return {"ok": True, "path": self._rel(path), "namespace": ""}
+
+    def ui_crud(self, req: Request) -> dict[str, Any]:
+        from .scaffold import generate_crud
+
+        self._boot()
+        data = self._body(req)
+        model = str(data.get("model") or "").strip()
+        if not model:
+            raise StudioError("Model or table name is required", 400)
+        if self._cfg.pages_path is None:
+            raise StudioError('This app has no pages folder ("pages" in lyn.json)', 400)
+        self._need_db()
+        res = self._ui_errors(
+            lambda: generate_crud(
+                self._project,
+                model,
+                fields=str(data.get("fields") or "").strip() or None,
+                virtual=data.get("virtual") is True,
+                guard="@auth" if data.get("auth") is True else "",
+                overwrite=data.get("force") is True,
+            )
+        )
+        self._project.refresh()
+        return {
+            "ok": True,
+            "path": self._rel(res["path"]),
+            "component": res["component"],
+            "table": res["table"],
+            "route": res["route"],
+            "mode": "VirtualList" if data.get("virtual") is True else "Paginated DataTable",
+        }
+
+    def ui_export(self, req: Request) -> dict[str, Any]:
+        from .ui.kit import UiKit
+
+        data = self._body(req)
+        rel = str(data.get("file") or "").strip().lstrip("/\\")
+        if not rel or ".." in rel.split("/") or rel not in self._project_files():
+            raise StudioError("Only .lynpy files inside configured project sources can be exported", 404)
+        meta = {k: str(data[k]).strip() for k in ("name", "version", "author", "description") if str(data.get(k) or "").strip()}
+        meta.setdefault("version", "1.0.0")
+        tags = data.get("tags")
+        if isinstance(tags, str) and tags.strip():
+            meta["tags"] = [t.strip() for t in tags.split(",") if t.strip()]  # type: ignore[assignment]
+        bundle = self._ui_errors(lambda: UiKit.export(os.path.join(self._cfg.root, rel), None, meta))
+        return {"ok": True, "bundle": bundle}
+
+    def ui_install(self, req: Request) -> dict[str, Any]:
+        from .ui.kit import UiKit
+
+        data = self._body(req)
+        raw = data.get("bundle")
+        if not isinstance(raw, str) or not raw.strip():
+            raise StudioError("Paste a .lyn-ui.json bundle to install", 400)
+        if not raw.strip().startswith("{"):
+            # The CLI accepts a path; Studio takes only the JSON, never a file on this machine
+            raise StudioError("Paste the bundle's JSON, not a path", 400)
+        path = self._ui_errors(lambda: UiKit.install(raw, self._components_dir(), overwrite=data.get("force") is True))
+        self._project.refresh()
+        return {"ok": True, "path": self._rel(path), "namespace": ""}

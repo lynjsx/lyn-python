@@ -230,8 +230,15 @@ def _cell(f: Field) -> str:
     return f"                            <td>{{{shown}}}</td>"
 
 
-def crud_page(crud: Crud, guard: str) -> str:
-    """The page's code. `guard` is the line above each function: `@auth`, `@auth("ability")` or nothing."""
+VIRTUAL_ROWS = 10_000
+_ROW_PX = 40
+
+
+def crud_page(crud: Crud, guard: str, *, virtual: bool = False) -> str:
+    """The page's code. `guard` is the line above each function: `@auth`, `@auth("ability")` or nothing.
+
+    `virtual`: one scrolling list of up to VIRTUAL_ROWS rows, of which only those in view are in the page, instead
+    of pages of 15."""
     text = [f for f in crud.fields if f.type in ("string", "text", "email", "enum")]
     search = ""
     if text:
@@ -257,7 +264,56 @@ def crud_page(crud: Crud, guard: str) -> str:
         "CELLS": "\n".join(map(_cell, crud.fields)),
         "SPAN": str(len(crud.fields) + 1),
     }
-    return re.sub(r"__([A-Z_]+?)__", lambda m: subs[m.group(1)], _CRUD)
+    code = re.sub(r"__([A-Z_]+?)__", lambda m: subs[m.group(1)], _CRUD)
+    return _virtual(code, crud) if virtual else code
+
+
+def _virtual(code: str, crud: Crud) -> str:
+    """The CRUD page with its table as a virtual list: every row (up to VIRTUAL_ROWS) is loaded, and only the rows
+    in view (and a few around them) are in the page, as with the UI kit's VirtualList."""
+    swaps = [
+        ("    per_page = 15\n", f"    per_page = {VIRTUAL_ROWS}  # one scrolling list: only the rows in view are in the page\n"),
+        (
+            "    confirming = state(0)  # the row whose Delete was clicked once\n",
+            "    confirming = state(0)  # the row whose Delete was clicked once\n"
+            "    top = state(0)  # the first row in view\n",
+        ),
+        (
+            '    arrow = " \\u25B2" if direction == "asc" else " \\u25BC"\n',
+            '    arrow = " \\u25B2" if direction == "asc" else " \\u25BC"\n'
+            f"    first = max(0, top - 6)\n    in_view = found[\"items\"][first:top + 18]\n",
+        ),
+        (
+            "    def load(page):\n",
+            f"    def on_scroll(e):\n        top = int(e.target.scrollTop // {_ROW_PX})\n\n    def load(page):\n",
+        ),
+        (
+            "            <table>\n",
+            '            <div class="window" onScroll={on_scroll}>\n'
+            f'            <div style={{f"height:{{len(found[\'items\']) * {_ROW_PX} + {_ROW_PX}}}px;position:relative"}}>\n'
+            f'            <table style={{f"position:absolute;top:{{first * {_ROW_PX}}}px;left:0"}}>\n',
+        ),
+        ("            </table>\n", "            </table>\n            </div>\n            </div>\n"),
+        ('                        for row in found["items"]\n', "                        for row in in_view\n"),
+        (
+            '                <span>{found["total"]} in all, page {found["page"]} of {found["pages"]}</span>\n'
+            '                <button disabled={found["page"] <= 1} onClick={lambda: load(found["page"] - 1)}>Previous</button>\n'
+            '                <button disabled={found["page"] >= found["pages"]} onClick={lambda: load(found["page"] + 1)}>Next</button>\n',
+            f'                <span>{{found["total"]}} in all{{" (the first {VIRTUAL_ROWS:,})" if found["total"] > {VIRTUAL_ROWS} else ""}}</span>\n',
+        ),
+        (
+            '.crud footer { display: flex; gap: 10px; align-items: center; margin-top: 12px }\n',
+            '.crud footer { display: flex; gap: 10px; align-items: center; margin-top: 12px }\n'
+            f'.crud .window {{ height: 480px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px }}\n'
+            f'.crud .window tr {{ height: {_ROW_PX}px }}\n'
+            '.crud .window td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 320px }\n',
+        ),
+    ]
+    for old, new in swaps:
+        if old not in code:
+            raise ScaffoldError("The virtual list could not be made from the CRUD page")  # (a changed template)
+        code = code.replace(old, new, 1)
+    return code.replace(f"`lynpy make:crud {crud.model}`", f"`lynpy make:crud {crud.model} --virtual`", 1)
 
 
 _CRUD = '''"""__TITLE__: list, create, edit and delete the rows of the __TABLE__ table.
@@ -622,3 +678,98 @@ def entry_file(kind: str) -> str:
     """wsgi.py or asgi.py: what the production server loads."""
     name, value = ("application", "wsgi_app") if kind == "wsgi" else ("app", "AsgiApp")
     return f"import os\n\nfrom lyn import {value}\n\n{name} = {value}(os.path.dirname(os.path.abspath(__file__)))\n"
+
+
+def crud_model(name: str) -> str:
+    """The model of a CRUD page from what was typed: `Task` as it is, a table's name (`blog_posts`) as `BlogPost`."""
+    raw = str(name).strip()
+    if re.fullmatch(r"[a-z][a-z0-9_]*", raw):
+        words = [w for w in raw.split("_") if w]
+        if words and words[-1].endswith("s") and not words[-1].endswith("ss"):
+            words[-1] = words[-1][:-3] + "y" if words[-1].endswith("ies") else words[-1][:-1]
+        raw = "".join(w.capitalize() for w in words)
+    return raw
+
+
+def generate_crud(
+    project: object,
+    model: str,
+    *,
+    fields: str | None = None,
+    virtual: bool = False,
+    guard: str = "@auth",
+    overwrite: bool = False,
+    stamp: str | None = None,
+) -> dict[str, object]:
+    """Writes the CRUD page of `model` into the project's pages folder (`lynpy make:crud`, Studio's CRUD generator).
+
+    Reads the table's columns, or makes the table (a migration, run at once) from `fields`. Returns the page's
+    `path`, `component`, `table` and `route`, the `migration` file made (or None) and the columns `left_out`."""
+    import os
+    from datetime import datetime, timezone
+
+    from .compiler.file_compiler import FileCompiler
+    from .db import Db
+    from .migrations import Migrator
+
+    cfg = project.config  # type: ignore[attr-defined]
+    crud = Crud(crud_model(model))
+    wanted = parse_fields(fields) if fields else None
+    if cfg.pages_path is None:
+        raise ScaffoldError('This app has no pages folder ("pages" in lyn.json)')
+    path = os.path.join(cfg.pages_path, crud.file)
+    if os.path.lexists(path) and not overwrite:
+        raise ScaffoldError(f"{path} exists already: pass --force to replace it")
+    others = {
+        fn.name
+        for file, cf in project.compiled_files.items()  # type: ignore[attr-defined]
+        if file != path
+        for fn in cf.functions
+        if fn.called_from_handlers
+    }
+    for fn in crud.functions:
+        if fn in others:
+            raise ScaffoldError(f"{fn}() is a server function of another page already: rename it first")
+
+    left_out: list[str] = []
+    conn = Db.connection()
+    new_table = not conn.has_table(crud.table)
+    if new_table and wanted is None:
+        raise ScaffoldError(f"There is no table {crud.table}: say what it holds with --fields=title:string,done:boolean")
+    if wanted is None:
+        wanted, left_out = read_fields(conn, crud.table)
+    elif not new_table:
+        columns = {c["name"] for c in conn.columns(crud.table)}
+        for f in wanted:
+            if f.name not in columns:
+                raise ScaffoldError(f"The table {crud.table} has no column {f.name}")
+    if not wanted:
+        raise ScaffoldError(f"{crud.table} has no columns to show: name them with --fields")
+    crud.fields = wanted
+
+    code = crud_page(crud, guard, virtual=virtual)
+    FileCompiler.compile_source(code, path)  # never leave a page that doesn't compile
+
+    made = None
+    if new_table:
+        directory = cfg.migrations_path
+        name = f"{stamp or datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_create_{crud.table}"
+        made = os.path.join(directory, name + ".py")
+        if os.path.lexists(made):
+            raise ScaffoldError(f"{made} exists already")
+        os.makedirs(directory, exist_ok=True)
+        with open(made, "w", encoding="utf-8") as fh:
+            fh.write(migration(crud.table, wanted))
+        Migrator().run([(m.name, m.up) for m in Migrator.files(directory) if m.name == name])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(code)
+    return {
+        "path": path,
+        "component": crud.component,
+        "table": crud.table,
+        "route": crud.route,
+        "migration": made,
+        "left_out": left_out,
+        "guard": guard,
+    }

@@ -22,12 +22,22 @@ DEFAULT_HSTS = "max-age=31536000"
 class Config:
     def __init__(self, root: str | None = None) -> None:
         self.root: str = os.path.abspath(root or os.getcwd())
+        # The app's name (lyn.json "name"): the Admin Console's title is "<name> Admin"
+        self.name: str | None = None
         self.sources: list[str] = ["ui"]
         self.pages_dir: str | bool | None = "ui/pages"
         self.cache_dir: str = ".lyn-cache"
         self.navigation: str = "spa"
         self.bootstrap: str | None = None
         self.public_dir: str = "public"
+        # Where `lynpy ui:add`, Studio's UI kit and the generators put components (None: components/ in the first
+        # source folder that isn't the pages folder, which is ui/components)
+        self.components_dir: str | None = None
+        # The default SQLite database, used when the bootstrap file connects none (opened on the first query)
+        self.database: str | None = None
+        self.migrations_dir: str = "database/migrations"
+        # The port `lynpy serve` listens on unless --port is given
+        self.port: int = 8080
         self.rpc_path: str = "/_lyn/rpc"
         self.live_path: str = "/_lyn/live"
         self.assets_path: str = "/_lyn/assets"
@@ -78,6 +88,8 @@ class Config:
         if os.path.isfile(cfg_file):
             with open(cfg_file, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
+            if isinstance(data.get("name"), str) and data["name"].strip():
+                cfg.name = data["name"].strip()
             if isinstance(data.get("sources"), list):
                 cfg.sources = [str(s) for s in data["sources"]]
             elif isinstance(data.get("sources"), dict):
@@ -92,6 +104,14 @@ class Config:
                 cfg.bootstrap = str(data["bootstrap"])
             if data.get("public"):
                 cfg.public_dir = str(data["public"])
+            if data.get("components"):
+                cfg.components_dir = str(data["components"])
+            if data.get("database"):
+                cfg.database = str(data["database"])
+            if data.get("migrations"):
+                cfg.migrations_dir = str(data["migrations"])
+            if data.get("port"):
+                cfg.port = int(data["port"])
             if data.get("rpc_path"):
                 cfg.rpc_path = str(data["rpc_path"])
             if data.get("live_path"):
@@ -129,13 +149,31 @@ class Config:
 
     @property
     def source_paths(self) -> list[str]:
-        return [os.path.abspath(os.path.join(self.root, s)) for s in self.sources]
+        paths = [os.path.abspath(os.path.join(self.root, s)) for s in self.sources]
+        comps = self.components_path
+        # A components folder outside every source folder is one too: its components belong to the project
+        if comps and not any(comps == p or comps.startswith(p + os.sep) for p in paths):
+            paths.append(comps)
+        return paths
 
     @property
     def pages_path(self) -> str | None:
         if self.pages_dir is False or self.pages_dir is None:
             return None
         return os.path.abspath(os.path.join(self.root, str(self.pages_dir)))
+
+    @property
+    def components_path(self) -> str | None:
+        """The components folder lyn.json names ("components"), or None when it names none."""
+        return os.path.abspath(os.path.join(self.root, self.components_dir)) if self.components_dir else None
+
+    @property
+    def database_path(self) -> str | None:
+        return os.path.abspath(os.path.join(self.root, self.database)) if self.database else None
+
+    @property
+    def migrations_path(self) -> str:
+        return os.path.abspath(os.path.join(self.root, self.migrations_dir))
 
     @property
     def cache_path(self) -> str:

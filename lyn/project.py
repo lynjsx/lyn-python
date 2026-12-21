@@ -475,6 +475,7 @@ class Project:
                 sys.path.insert(0, self.config.root)
             self._drop_bootstrap_middlewares()
             if stamp is None:
+                self._default_database()
                 return
             spec = importlib.util.spec_from_file_location("lyn_project_bootstrap", bp)
             if spec and spec.loader:
@@ -487,6 +488,24 @@ class Project:
                     # Shown on this request; run again on the next one until it is fixed.
                     self._bootstrap_stamp = None
                     raise
+            self._default_database()
+
+    def _default_database(self) -> None:
+        """lyn.json's "database": the SQLite file used when the bootstrap file connected no database. It is opened
+        (and made, with its folder) on the first query."""
+        path = self.config.database_path
+        if not path:
+            return
+        from .db import Connection, Db
+
+        if Db.has_connection():
+            return
+
+        def open_default() -> Connection:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            return Connection(path=path, wal=True, foreign_keys=True)
+
+        Db.register(open_default)
 
     def _reread_bootstrap_setting(self) -> None:
         """Takes up a changed `bootstrap` key from lyn.json (the first look only notes the file's stamp)."""

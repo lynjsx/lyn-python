@@ -22,12 +22,12 @@ from .errors import CompileError, LynError
 from .http.app import App
 from .http.dev_server import DevServer
 from .lsp.server import LspServer
-from .migrations import DIRECTORY, Migrator
+from .migrations import Migrator
 from .model import plural, snake
 from .project import Project
 from .queue import Queue
 from .scaffold import (
-    PRESETS, Crud, ScaffoldError, crud_page, entry_file, migration, new_project, parse_fields, read_fields, sql_migration,
+    PRESETS, ScaffoldError, entry_file, generate_crud, migration, new_project, sql_migration,
 )
 from .schedule import Schedule
 from .service import Service, ServiceError
@@ -68,7 +68,7 @@ class Cli:
         "make:page": {},
         "make:component": {},
         "make:model": {},
-        "make:crud": {"fields": True, "ability": True, "public": False, "force": False},
+        "make:crud": {"fields": True, "ability": True, "public": False, "force": False, "virtual": False},
         "queue:work": {"once": False},
         "queue:status": {"json": False},
         "queue:failed": {"json": False},
@@ -191,7 +191,7 @@ class Cli:
                 del args[at]
         target, _, opts = self._target()
         host = str(opts.get("host", "127.0.0.1"))
-        port = self._number(opts, "port", 8080)
+        port = self._number(opts, "port", Config.load_file(target).port)
         replicas, split_port = self._number(opts, "replicas", 1), self._number(opts, "split-port", 0)
         if not every_service and ("replicas" in opts or "split-port" in opts):
             raise UsageError("--replicas and --split-port go with --split")
@@ -263,13 +263,14 @@ class Cli:
         target, _, opts = self._target()
         project = Project.from_config(target)
         self._need_database()
-        return Migrator(), os.path.join(project.config.root, DIRECTORY), opts
+        return Migrator(), project.config.migrations_path, opts
 
     @staticmethod
     def _need_database() -> None:
         if not Db.has_connection():
             raise UsageError(
-                'No database: connect one in the file that lyn.json\'s "bootstrap" names, e.g. Db.connect("storage/app.sqlite3")'
+                'No database: set "database" in lyn.json (e.g. "database/app.sqlite"), or connect one in the file that '
+                'lyn.json\'s "bootstrap" names, e.g. Db.connect("database/app.sqlite")'
             )
 
     def _cmd_migrate(self) -> int:
@@ -299,7 +300,7 @@ class Cli:
         made = re.fullmatch(r"create_([a-z_][a-z0-9_]*)", name)
         table = made.group(1) if made else None
         body = sql_migration(table) if opts.get("sql") else migration(table)
-        path = os.path.join(Config.load_file(target).root, DIRECTORY, f"{self._stamp()}_{name}.{'sql' if opts.get('sql') else 'py'}")
+        path = os.path.join(Config.load_file(target).migrations_path, f"{self._stamp()}_{name}.{'sql' if opts.get('sql') else 'py'}")
         if self._write_new(path, body):
             print(f"Created {path}")
         return 0
@@ -322,7 +323,7 @@ class Cli:
             path = os.path.join(cfg.pages_path, *folders, f"{snake(name)}.lynpy")
             body = f'def {name}():\n    Page.title("{name}")\n    return <section><h1>{name}</h1></section>\n'
         elif kind == "component":
-            path = os.path.join(cfg.source_paths[0], "components", f"{name}.lynpy")
+            path = os.path.join(UiKit.components_dir(cfg.root), f"{name}.lynpy")
             body = f'def {name}(children=None):\n    return <div class="{css}">{{children}}</div>\n'
         else:
             path = os.path.join(cfg.root, "app", "models", f"{snake(name)}.py")
@@ -350,54 +351,27 @@ class Cli:
         target, (model,), opts = self._target("<Model>")
         if opts.get("ability") and opts.get("public"):
             raise UsageError("--ability and --public exclude each other")
-        crud = Crud(model)
-        fields = parse_fields(opts["fields"]) if "fields" in opts else None
         project = Project.from_config(target)
         self._need_database()
-        if project.config.pages_path is None:
-            raise UsageError('This app has no pages folder ("pages" in lyn.json)')
-        path = os.path.join(project.config.pages_path, crud.file)
-        if os.path.lexists(path) and not opts.get("force"):
-            raise UsageError(f"{path} exists already: pass --force to replace it")
-        others = {fn.name for file, cf in project.compiled_files.items() if file != path for fn in cf.functions if fn.called_from_handlers}
-        for fn in crud.functions:
-            if fn in others:
-                raise UsageError(f"{fn}() is a server function of another page already: rename it first")
-
-        left_out: list[str] = []
-        conn = Db.connection()
-        new_table = not conn.has_table(crud.table)
-        if new_table and fields is None:
-            raise UsageError(f"There is no table {crud.table}: say what it holds with --fields=title:string,done:boolean")
-        if fields is None:
-            fields, left_out = read_fields(conn, crud.table)
-        elif not new_table:
-            columns = {c["name"] for c in conn.columns(crud.table)}
-            for field in fields:
-                if field.name not in columns:
-                    raise UsageError(f"The table {crud.table} has no column {field.name}")
-        if not fields:
-            raise UsageError(f"{crud.table} has no columns to show: name them with --fields")
-        crud.fields = fields
-
         ability = opts.get("ability")
         guard = "" if opts.get("public") else f"@auth({json.dumps(ability)})" if ability else "@auth"
-        code = crud_page(crud, guard)
-        FileCompiler.compile_source(code, path)  # never leave a page that doesn't compile
-
-        if new_table:
-            directory = os.path.join(project.config.root, DIRECTORY)
-            name = f"{self._stamp()}_create_{crud.table}"
-            file = os.path.join(directory, name + ".py")
-            self._write_new(file, migration(crud.table, fields))
-            Migrator().run([(m.name, m.up) for m in Migrator.files(directory) if m.name == name])
-            print(f"Created {file}, and the table {crud.table}")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(code)
-        print(f"Created {path}: open {crud.route}")
-        if left_out:
-            print(f"Left out (name them in --fields if the page may show and change them): {', '.join(left_out)}")
+        try:
+            res = generate_crud(
+                project,
+                model,
+                fields=opts.get("fields"),
+                virtual=bool(opts.get("virtual")),
+                guard=guard,
+                overwrite=bool(opts.get("force")),
+                stamp=self._stamp(),
+            )
+        except ScaffoldError as exc:
+            raise UsageError(str(exc)) from exc
+        if res["migration"]:
+            print(f"Created {res['migration']}, and the table {res['table']}")
+        print(f"Created {res['path']}: open {res['route']}")
+        if res["left_out"]:
+            print(f"Left out (name them in --fields if the page may show and change them): {', '.join(res['left_out'])}")  # type: ignore[arg-type]
         print(
             "Anyone can open it and change the rows." if not guard
             else f"It asks for sign-in ({guard}). No sign-in in the app yet? lynpy new --preset=saas shows one."
@@ -512,8 +486,8 @@ class Cli:
             if not os.path.lexists(path):
                 self._write_new(path, entry_file(name))
                 print(f"Created {path}")
-        if not os.environ.get("LYN_APP_SECRET"):
-            print("Set LYN_APP_SECRET in production: sessions and signed links need it.")
+        if not (os.environ.get("LYN_APP_SECRET") or os.environ.get("APP_KEY")):
+            print("Set APP_KEY (or LYN_APP_SECRET) in production: sessions and signed links need it.")
         if not Queue.is_shared():
             print("Jobs stay in the process that queued them: Queue.use_database() hands them to lynpy queue:work.")
         print("Start it: LYN_ENV=production gunicorn wsgi:application   (or: LYN_ENV=production uvicorn asgi:app)")
@@ -716,7 +690,7 @@ class Cli:
             "  lynpy compile <file.lynpy>                      Inspect compiled Python & JS for a .lynpy file\n"
             "  lynpy cache [target] / clear [target]           Precompile or clear .lyn-cache\n"
             "  lynpy make:page|component|model <Name> [target] Write a new page, component or model\n"
-            "  lynpy make:crud <Model> [target] [--fields=...] [--ability=NAME | --public] [--force]\n"
+            "  lynpy make:crud <Model> [target] [--fields=...] [--ability=NAME | --public] [--virtual] [--force]\n"
             "                                                  Write a page that edits a table, behind sign-in\n"
             "  lynpy make:migration <name> [target] [--sql]    Write a migration in database/migrations\n"
             "  lynpy migrate [target]                          Apply the migrations that aren't yet\n"

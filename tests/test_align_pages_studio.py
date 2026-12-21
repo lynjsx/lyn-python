@@ -16,6 +16,10 @@ def Orders(state: Query[str] = "open", page: Query[int] = 1, all: Query[bool] = 
 MIGRATION = '''
 def up(schema, db):
     schema.create("users", lambda t: (t.id(), t.string("name"), t.string("password_hash"), t.text("bio").nullable()))
+
+
+def down(schema, db):
+    schema.drop("users")
 '''
 
 
@@ -62,33 +66,36 @@ class StudioDatabaseTest(_Case):
         http = self.client(
             {"ui/pages/index.lynpy": "def Index():\n    return <p>1</p>\n", "database/migrations/001_users.py": MIGRATION}, hot=True
         )
-        data = http.get("/_lyn/studio/api/database", headers=self.STUDIO).assert_ok().json
-        self.assertEqual([(m["name"], m["applied_at"]) for m in data["migrations"]], [("001_users", None)])
-        ran = http.post_json("/_lyn/studio/api/database/migrate", {}, headers=self.STUDIO).assert_ok()
-        ran.assert_json_path("ran", ["001_users"])
+        data = http.get("/_lyn/studio/api/migrations", headers=self.STUDIO).assert_ok().json
+        self.assertEqual([(m["migration"], m["status"]) for m in data["migrations"]], [("001_users", "pending")])
+        ran = http.post_json("/_lyn/studio/api/migrations/run", {}, headers=self.STUDIO).assert_ok()
+        ran.assert_json_path("applied", ["001_users"])
+        self.assertEqual(ran.json["migrations"][0]["status"], "ran")
         for n in range(60):
-            Db.table("users").insert({"name": f"U{n}", "password_hash": "pbkdf2$abc", "bio": "x" * 400})
-        data = http.get("/_lyn/studio/api/database", headers=self.STUDIO).json
-        users = next(t for t in data["connections"][0]["tables"] if t["name"] == "users")
-        self.assertEqual((users["rows"], users["columns"]), (60, ["id", "name", "password_hash", "bio"]))
-        url = "/_lyn/studio/api/database/table?connection=default&table="
-        page = http.get(url + "users&page=2", headers=self.STUDIO).assert_dont_see("pbkdf2").json
-        self.assertEqual((page["page"], page["pages"], len(page["rows"]), page["rows"][0][:3]), (2, 2, 10, ["10", "U9", "••••••••"]))
-        self.assertEqual(len(page["rows"][0][3]), 301)
+            Db.table("users").insert({"name": f"U{n}", "password_hash": "pbkdf2$abc", "bio": "x" * 2000})
+        data = http.get("/_lyn/studio/api/db/tables", headers=self.STUDIO).assert_ok().json
+        users = next(t for t in data["tables"] if t["name"] == "users")
+        self.assertEqual((users["rows"], [c["name"] for c in users["columns"]]), (60, ["id", "name", "password_hash", "bio"]))
+        url = "/_lyn/studio/api/db/rows?table="
+        page = http.get(url + "users&page=2&perPage=50", headers=self.STUDIO).assert_dont_see("pbkdf2").json
+        first = page["items"][0]
+        self.assertEqual((page["page"], page["lastPage"], len(page["items"])), (2, 2, 10))
+        self.assertEqual((first["id"], first["name"], first["password_hash"]), (10, "U9", "••••••••"))
+        self.assertEqual(len(first["bio"]), 1025)  # long values are cut
         http.get(url + "users%22%3B--", headers=self.STUDIO).assert_status(404)
         http.get(url + "users").assert_status(403)
-        self.assertIn('data-tab="database"', http.get("/_lyn/studio", headers=self.STUDIO).body)
+        undone = http.post_json("/_lyn/studio/api/migrations/rollback", {}, headers=self.STUDIO).assert_ok()
+        undone.assert_json_path("rolledBack", ["001_users"])
 
-    def test_a_connection_that_fails_is_shown_and_the_rest_works(self) -> None:
+    def test_a_connection_that_fails_is_shown(self) -> None:
         def broken() -> Db.Connection:
             raise OSError("no such host")
 
-        Db.connect(":memory:", name="main")
-        Db.register(broken, name="other")
+        Db.register(broken)
         http = self.client({"ui/pages/index.lynpy": "def Index():\n    return <p>1</p>\n"}, hot=True)
-        data = http.get("/_lyn/studio/api/database", headers=self.STUDIO).assert_ok().json
-        self.assertEqual([(c["name"], c.get("error")) for c in data["connections"]], [("main", None), ("other", "no such host")])
-        http.post_json("/_lyn/studio/api/database/migrate", {}, headers=self.STUDIO).assert_status(400)
+        data = http.get("/_lyn/studio/api/db/tables", headers=self.STUDIO).assert_ok().json
+        self.assertEqual((data["connected"], data["error"]), (False, "no such host"))
+        http.post_json("/_lyn/studio/api/migrations/run", {}, headers=self.STUDIO).assert_status(500)
 
 
 if __name__ == "__main__":
