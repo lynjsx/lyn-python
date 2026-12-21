@@ -315,6 +315,14 @@ class Project:
         # (not with a file missing: its components would be reported as unknown)
         return errors or BrowserComponents(compiled.values()).errors()
 
+    def graph(self) -> dict[str, Any]:
+        """The component graph Lyn Studio draws: every component with its props, what it renders (and the props it
+        passes), the pages and layouts, and the contexts each component reads or writes. A file that doesn't parse
+        is listed in `problems` and the rest is still drawn."""
+        from .graph import build_graph
+
+        return build_graph(self)
+
     def write_cache(self) -> int:
         compiled_dir = os.path.join(self.config.cache_path, "compiled")
         os.makedirs(compiled_dir, exist_ok=True)
