@@ -92,6 +92,8 @@ def import_admin_users(file: UploadedFile, dry_run: bool = False):
 '''
 
 _GROUP_SNIPPET = '''# app/bootstrap.py — Tab configuration for "{name}"
+from lyn import Admin
+
 Admin.group({nameJson}, icon={iconJson}, order={order}, description={descriptionJson})
 
 # Add another endpoint or admin-only function to this tab (in a .lynpy file):

@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -214,6 +215,27 @@ class NewTest(DevtoolsCase):
         out = subprocess.run([sys.executable, "-c", "from lyn.cli import main; main()", "serve", self.root], capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual((out.returncode, out.stdout, "Traceback" in out.stderr), (1, "", False))
         self.assertIn("isn't valid JSON", out.stderr)
+
+
+class ExamplesTest(DevtoolsCase):
+    def test_each_bootstrap_file_runs_once(self) -> None:
+        """A page that imports the bootstrap file as a module would run it a second time (and seed and connect twice)."""
+        for name in ("coop", "roster", "site", "taskboard"):
+            with self.subTest(name):
+                root = os.path.join(self.root, name)
+                shutil.copytree(os.path.join(REPO, "examples", name), root, ignore=shutil.ignore_patterns("*.sqlite*", "__pycache__", ".lyn-cache"))
+                path = os.path.join(root, json.loads(open(os.path.join(root, "lyn.json"), encoding="utf-8").read())["bootstrap"])
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write("\n\nprint('bootstrap ran')\n")
+                code = (
+                    "import sys\nfrom lyn import App\nfrom lyn.http.request import Request\n"
+                    f"app = App.from_config({root!r}, hot=True)\n"
+                    "print('status', app.handle(Request.build(path='/', headers={'host': 'localhost'}, remote_ip='127.0.0.1')).status)\n"
+                    "print('problems', len(app.project.check()))\n"
+                )
+                env = {k: v for k, v in os.environ.items() if not k.startswith("LYN_")}
+                out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, cwd=root, env={**env, "PYTHONPATH": REPO})
+                self.assertEqual((out.stdout.count("bootstrap ran"), "status 200" in out.stdout, "problems 0" in out.stdout), (1, True, True), out.stdout + out.stderr)
 
 
 class WindowsFilesTest(StudioCase):
