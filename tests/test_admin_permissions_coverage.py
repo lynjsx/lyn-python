@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from lyn import Admin, App, Auth, Config, Db, Env, Permission, Permissions, Project, Request, Response, admin, permission
+from lyn._net import host_name, is_loopback
 from lyn.admin_panel import AdminPanel
 from lyn.errors import LynError, RateLimitError, RpcError
 from lyn.http.uploaded_file import UploadedFile
@@ -379,17 +380,17 @@ def Home():
         # Secure cookie
         self.assertIn("Secure", AdminPanel.session_cookie("tok", secure=True))
 
-        # Static helpers: _host_name, _is_valid_ip, _is_loopback_ip, _host_of, _normalize_host
-        self.assertIsNone(AdminPanel._host_name(""))
-        self.assertEqual(AdminPanel._host_name("[::1]:8000"), "::1")
-        self.assertIsNone(AdminPanel._host_name("[]:8000"))
-        self.assertEqual(AdminPanel._host_name("2001:db8::1"), "2001:db8::1")
-        self.assertEqual(AdminPanel._host_name("example.com:8080"), "example.com")
+        # Helpers: host_name, _is_valid_ip, is_loopback, _host_of, _normalize_host
+        self.assertIsNone(host_name(""))
+        self.assertEqual(host_name("[::1]:8000"), "::1")
+        self.assertIsNone(host_name("[]:8000"))
+        self.assertEqual(host_name("2001:db8::1"), "2001:db8::1")
+        self.assertEqual(host_name("example.com:8080"), "example.com")
         self.assertTrue(AdminPanel._is_valid_ip("127.0.0.1"))
         self.assertFalse(AdminPanel._is_valid_ip("not-an-ip"))
-        self.assertTrue(AdminPanel._is_loopback_ip("::ffff:127.0.0.1"))
-        self.assertFalse(AdminPanel._is_loopback_ip("8.8.8.8"))
-        self.assertFalse(AdminPanel._is_loopback_ip("not-an-ip"))
+        self.assertTrue(is_loopback("::ffff:127.0.0.1"))
+        self.assertFalse(is_loopback("8.8.8.8"))
+        self.assertFalse(is_loopback("not-an-ip"))
         self.assertIsNone(AdminPanel._host_of("not-a-url"))
         self.assertEqual(AdminPanel._host_of("https://example.com/path"), "example.com:443")
         self.assertEqual(AdminPanel._host_of("http://example.com:8080/p"), "example.com:8080")
@@ -713,7 +714,7 @@ def Home():
 
         # _access_error loopback check when allow_loopback_dev=True and require_login=False
         dev_no_login = AdminPanel(self.project, allow_loopback_dev=True, require_login=False)
-        self.assertEqual(dev_no_login._access_error(_make_req("/_lyn/admin", remote_ip="8.8.8.8"), True, "8.8.8.8").status, 403)  # type: ignore[union-attr]
+        self.assertEqual(dev_no_login._access_error(_make_req("/_lyn/admin", remote_ip="8.8.8.8"), True).status, 403)  # type: ignore[union-attr]
 
         # _active_non_admin_user via auth_resolver and via lyn_session cookie
         self.project.config.auth_resolver = lambda _req: {"id": 5, "role": "admin"}
@@ -770,12 +771,12 @@ def Home():
 
         # Dev quick login in production blocked + _dev_admin_accounts exception & non-dict row
         os.environ["APP_ENV"] = "production"
-        self.assertFalse(db_panel._is_local_dev_quick_login_allowed(_make_req("/_lyn/admin"), "127.0.0.1"))
+        self.assertFalse(db_panel._is_local_dev_quick_login_allowed(_make_req("/_lyn/admin")))
         os.environ.pop("APP_ENV", None)
         with patch.object(Auth, "impersonatable_accounts", side_effect=RuntimeError("err")):
-            self.assertEqual(db_panel._dev_admin_accounts(_make_req("/_lyn/admin"), "127.0.0.1"), [])
+            self.assertEqual(db_panel._dev_admin_accounts(_make_req("/_lyn/admin")), [])
         with patch.object(Auth, "impersonatable_accounts", return_value=["not-a-dict", {"id": 1, "role": "admin"}]):
-            accs = db_panel._dev_admin_accounts(_make_req("/_lyn/admin"), "127.0.0.1")
+            accs = db_panel._dev_admin_accounts(_make_req("/_lyn/admin"))
             self.assertEqual(len(accs), 1)
 
 

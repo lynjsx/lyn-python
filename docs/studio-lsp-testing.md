@@ -21,7 +21,7 @@ Enabled automatically by `lynpy serve` (disable with `--no-hot`) or programmatic
 ### Production disablement & loopback security
 
 - **Always off in production:** when `LYN_ENV=production` or `APP_ENV=production` (or `Config.hot_reload` is `False`), `<meta name="lyn-hmr">` and `hmr.js` are omitted, `GET /_lyn/hmr` returns `404`, and static MPA pages ship **0 bytes of JavaScript**.
-- **Loopback-only guard:** `/_lyn/hmr` enforces the same loopback, `Host`, no-proxy-header, and same-origin checks as Lyn Studio (and strips any app-wide `Access-Control-*` headers), returning `404` to non-loopback or cross-site callers.
+- **Loopback-only guard:** `/_lyn/hmr` enforces the same loopback, `Host`, proxy, and same-origin checks as Lyn Studio (and strips any app-wide `Access-Control-*` headers), returning `404` to non-loopback or cross-site callers.
 
 ## Lyn Studio (`/_lyn/studio`)
 
@@ -29,8 +29,12 @@ Automatically enabled in development (`lynpy serve`) or via `Config.studio = Tru
 
 Studio answers only this machine. Any other request gets a 404, as if Studio were off:
 
-- The client must be loopback (`127.0.0.1` / `::1`), and the request must not have come through a proxy
-  (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` set).
+- The client must be loopback (`127.0.0.1` / `::1`).
+- And not a visitor of a tunnel or proxy that says who it connects for. ngrok, cloudflared and reverse proxies connect
+  from `127.0.0.1` for visitors anywhere, so Studio reads whom they name (`X-Forwarded-For`, `X-Real-IP`,
+  `CF-Connecting-IP`, `Forwarded`...) and refuses unless that is this computer too, even at a name in `studio_hosts`. It
+  also refuses when `X-Forwarded-Host` names another host than the one asked for, and when a header shows a proxy
+  (`X-Forwarded-Proto`, `Via`) that gives no address. Under a WSGI server any such address header is refused.
 - The `Host` header must be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. That stops DNS rebinding,
   where a page on another site gets its name pointed at your machine. Add other names with
   `"studio_hosts": ["dev.internal"]` in `lyn.json`.
@@ -39,9 +43,20 @@ Studio answers only this machine. Any other request gets a 404, as if Studio wer
   must be `POST` with a JSON body (`405` / `415` otherwise). Other websites can't send that header without a CORS
   preflight, which Studio never grants.
 
-So `lynpy serve --host 0.0.0.0` (in Docker, say) serves the app to the network but not Studio. Open Studio
-from the machine itself, or forward the port over SSH. To open it elsewhere on purpose, give it a guard in the
-bootstrap file; only a guard that returns `True` lets a request in (the `Host` and same-site checks still apply):
+**What passes on no address opens Studio to everyone it lets in**, because nothing tells its visitors from you. Never put
+these in front of a development server that others can reach: a raw TCP forward (`ssh -R`, `ngrok tcp`, a port forwarded
+in a router), or a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`. A proxy on your
+own computer needs these lines (Apache passes the address on by itself; add `ProxyPreserveHost On`):
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+So `lynpy serve --host 0.0.0.0` (in Docker, say) serves the app to the network but not Studio. To use Studio on a
+remote machine, bring its port to your own computer (`ssh -L 8080:127.0.0.1:8080 ...`) and open
+`http://localhost:8080/_lyn/studio`. To open it elsewhere on purpose, give it a guard in the bootstrap file; only a guard
+that returns `True` lets a request in (the `Host` and same-site checks still apply):
 
 ```python
 # app/bootstrap.py

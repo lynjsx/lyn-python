@@ -129,6 +129,13 @@ _CD_FILENAME_RE = re.compile(r'\bfilename="([^"]*)"')
 _CD_FILENAME_EXT_RE = re.compile(r"\bfilename\*=([A-Za-z0-9_-]*)'[^']*'([^;\s]+)")
 
 
+def add_header(headers: dict[str, str], name: str, value: str) -> None:
+    """Adds a header as it was sent. One that comes twice is one list (RFC 9110, 5.3): a proxy may add its own
+    X-Forwarded-For line to the visitor's, and neither may hide the other."""
+    key = name.lower()
+    headers[key] = f"{headers[key]}{'; ' if key == 'cookie' else ', '}{value}" if key in headers else value
+
+
 class Request:
     def __init__(
         self,
@@ -140,6 +147,7 @@ class Request:
         body: bytes = b"",
         remote_ip: str = "127.0.0.1",
         scheme: str = "http",
+        folded_headers: bool = False,
     ) -> None:
         self.method: str = str(method).upper()
         self.scheme: str = str(scheme or "http").lower()
@@ -148,6 +156,8 @@ class Request:
         self.headers: dict[str, str] = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
         self.body: bytes = body if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
         self.remote_ip: str = remote_ip
+        # The names came in WSGI's form (HTTP_X_REAL_IP), where X-Real-IP and X_Real_IP can't be told apart
+        self.folded_headers: bool = folded_headers
         # Proxies whose X-Forwarded-For is believed (App sets this from Config.trusted_proxies).
         self.trusted_proxies: list[str] = []
         self.user: Any = None
@@ -172,6 +182,7 @@ class Request:
         body: bytes | str = b"",
         remote_ip: str = "127.0.0.1",
         scheme: str = "http",
+        folded_headers: bool = False,
     ) -> Request:
         if "?" in path:
             p, qs = path.split("?", 1)
@@ -181,8 +192,9 @@ class Request:
         p = unquote(p)
         raw_body = body.encode("utf-8") if isinstance(body, str) else bytes(body)
         return cls(
-            method=method, path=p, query_string=qs, headers=headers, body=raw_body, remote_ip=remote_ip, scheme=scheme
-        )
+            method=method, path=p, query_string=qs, headers=headers, body=raw_body, remote_ip=remote_ip, scheme=scheme,
+            folded_headers=folded_headers,
+        )  # fmt: skip
 
     @classmethod
     def from_wsgi(cls, environ: dict[str, Any], *, max_body_bytes: int | None = DEFAULT_MAX_BODY_BYTES) -> Request:
@@ -223,8 +235,9 @@ class Request:
             query_string=str(environ.get("QUERY_STRING", "")),
             headers=headers,
             body=raw_body or b"",
-            remote_ip=str(environ.get("REMOTE_ADDR", "127.0.0.1")),
+            remote_ip=str(environ.get("REMOTE_ADDR") or ""),  # (none over a Unix socket: whoever that is, not 127.0.0.1)
             scheme=str(environ.get("wsgi.url_scheme", "http")),
+            folded_headers=True,
         )
 
     @staticmethod
@@ -239,13 +252,15 @@ class Request:
     def from_asgi(cls, scope: dict[str, Any], body: bytes) -> Request:
         headers: dict[str, str] = {}
         for k, v in scope.get("headers") or []:
-            hk = k.decode("latin-1").lower() if isinstance(k, (bytes, bytearray)) else str(k).lower()
-            hv = v.decode("latin-1") if isinstance(v, (bytes, bytearray)) else str(v)
-            headers[hk] = hv
+            add_header(
+                headers,
+                k.decode("latin-1") if isinstance(k, (bytes, bytearray)) else str(k),
+                v.decode("latin-1") if isinstance(v, (bytes, bytearray)) else str(v),
+            )
         qs_raw = scope.get("query_string") or b""
         qs = qs_raw.decode("latin-1") if isinstance(qs_raw, (bytes, bytearray)) else str(qs_raw)
         client = scope.get("client")
-        remote_ip = str(client[0]) if client else "127.0.0.1"
+        remote_ip = str(client[0]) if client else ""
         return cls(
             method=str(scope.get("method", "GET")),
             path=str(scope.get("path", "/")),

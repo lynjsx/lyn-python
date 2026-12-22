@@ -460,7 +460,7 @@ class App:
             names = self.project.config.middleware
             if names:
                 self.project.boot()  # the bootstrap file defines them
-            res = self._response_of(Middleware.run(names, req, chain)) if names else chain(req)
+            res = self._response_of(Middleware.run(names, req, chain) if names else chain(req))
             # A header holding CR/LF/NUL (say, a redirect built from user input) would split the response.
             res.header_items()
         except Exception as exc:
@@ -679,7 +679,8 @@ class App:
                 from ..admin_panel import AdminPanel
 
                 self.project.boot()  # it looks the account up, and the bootstrap connects the database
-                user = AdminPanel.decode_session(adm_tok)
+                panel = self._admin
+                user = AdminPanel.decode_session(adm_tok, quick=panel is not None and panel._is_local_dev_quick_login_allowed(req))
         if user is None:
             user = Auth.user()
         if req.user is None and user is not None:

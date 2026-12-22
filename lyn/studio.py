@@ -20,7 +20,6 @@ runs in an opaque origin.
 
 from __future__ import annotations
 
-import base64
 import datetime as _dt
 import decimal
 import ipaddress
@@ -35,12 +34,11 @@ import uuid
 from typing import Any, Callable
 from urllib.parse import quote, unquote, urlsplit
 
-from ._net import came_through_proxy
+from ._net import host_name, is_local_visitor, is_loopback, remote_header
 from .env import Env
 from .http.request import Request
 from .http.response import Response
-from .port_info import STUDIO_FEATURES, framework, read_ui_file, studio_text
-from .queue import Queue
+from .port_info import read_ui_file
 
 SECRET_ENV_RE = re.compile(
     r"(?:SECRET|TOKEN|PASS|PWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|URL|URI|SALT|SIGNATURE|CERT|COOKIE|SESSION)",
@@ -416,18 +414,6 @@ def _err(message: str, status: int, headers: dict[str, str] | None = None) -> Re
     return Response.json({"error": message}, status=status, headers={"cache-control": "no-store", **(headers or {})})
 
 
-def _host_name(host: str) -> str | None:
-    """The name in a Host header, lowercased, without its port or IPv6 brackets: "[::1]:8080" is "::1"."""
-    host = host.strip().lower()
-    if host.startswith("["):
-        end = host.find("]")
-        return None if end <= 1 else host[1:end]
-    if host.count(":") > 1:
-        return host  # a bare IPv6 address
-    name = host.rsplit(":", 1)[0] if ":" in host else host
-    return name or None
-
-
 def _is_ip(name: str) -> bool:
     try:
         ipaddress.ip_address(name)
@@ -480,7 +466,7 @@ class Studio:
             if isinstance(listed, str):
                 raw.extend(listed.split(","))
         for h in raw:
-            name = _host_name(h) if str(h).strip() else None
+            name = host_name(h) if str(h).strip() else None
             if name and name not in names:
                 names.append(name)
         return names
@@ -492,7 +478,7 @@ class Studio:
         raw = req.header("host")
         if not raw.strip():
             return None  # every browser sends Host, so a request without one isn't a rebinding page
-        name = _host_name(raw)
+        name = host_name(raw)
         if name is not None and name in allowed:
             return None
         if name is not None and self.guard is None and (name in LOOPBACK_HOSTS or name.endswith(".localhost") or _is_ip(name)):
@@ -535,8 +521,10 @@ class Studio:
         if self.guard is not None:
             # Only True lets a request in: a guard returning a user must not open Studio, which runs SQL
             return None if self.guard(req) is True else _err("Forbidden", 403)
-        if not self._loopback_peer(req):
-            return _err("Lyn Studio is restricted to localhost unless an explicit guard is configured", 403)
+        if not is_local_visitor(req):
+            forwarded = remote_header(req.headers, folded=req.folded_headers)
+            why = f" (this request came through a proxy or tunnel, {forwarded})" if forwarded and is_loopback(req.remote_ip) else ""
+            return _err(f"Lyn Studio is restricted to localhost unless an explicit guard is configured{why}", 403)
         return None
 
     def refuse_request(self, req: Request) -> Response | None:
@@ -546,24 +534,8 @@ class Studio:
         refused = self.refusal(req)
         if refused is None:
             return None
-        try:
-            reason = json.loads(refused.body_string).get("error")
-        except (ValueError, AttributeError):
-            reason = None
-        log.warning("Lyn Studio refused %s %s: %s", req.method, req.path, reason)
+        log.warning("Lyn Studio refused %s %s: %s", req.method, req.path, json.loads(refused.body_string)["error"])
         return Response.text("Not Found", status=404, headers={"cache-control": "no-store"})
-
-    @staticmethod
-    def _loopback_peer(req: Request) -> bool:
-        """A loopback client reached directly: no header a reverse proxy adds (a proxy on this machine would pass on
-        requests from anywhere)."""
-        try:
-            ip = ipaddress.ip_address(str(req.remote_ip).split("%", 1)[0])
-            mapped = getattr(ip, "ipv4_mapped", None)
-            loopback = ip.is_loopback or bool(mapped is not None and mapped.is_loopback)
-        except ValueError:
-            loopback = False
-        return loopback and not came_through_proxy(req.headers)
 
     def allows(self, req: Request) -> bool:
         return self.refuse_request(req) is None

@@ -496,10 +496,11 @@ class HardeningRound2Test(unittest.TestCase):
         res = call(app, "POST", "/_lyn/admin/api/dev-login", ADMIN_HDRS, json.dumps({"id": 1}))
         self.assertEqual(res.status, 200, res.body_string)
         token = res.headers["set-cookie"].split(";", 1)[0].split("=", 1)[1]
-        self.assertEqual(AdminPanel.decode_session(token)["email"], "root@x.io")
+        self.assertEqual(AdminPanel.decode_session(token, quick=True)["email"], "root@x.io")
+        self.assertIsNone(AdminPanel.decode_session(token))  # without a request that could sign in this way itself
         Auth.set_secret(Auth.secret())
         os.environ["LYN_ENV"] = "production"
-        self.assertIsNone(AdminPanel.decode_session(token))
+        self.assertIsNone(AdminPanel.decode_session(token, quick=True))
 
     def test_h53_all_sessions_of_a_user_can_be_ended(self) -> None:
         a, b = Auth.encode_session({"id": 7}), Auth.encode_session({"id": 8})

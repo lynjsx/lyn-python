@@ -33,7 +33,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from ._net import came_through_proxy, rate_limit_address
+from ._net import host_name, is_local_host, is_local_visitor, is_loopback, rate_limit_address, remote_header
 from .admin import Admin
 from .auth import Auth
 from .cache import Cache, MemoryStore
@@ -53,7 +53,6 @@ _VALUE_TYPES = {"int": "int", "float": "float", "bool": "bool", "str": "string",
 _ADMIN_ROLES = frozenset({"admin", "super", "superadmin", "super_admin", "owner"})
 log = logging.getLogger("lyn")
 
-_LOOPBACK_STRINGS = frozenset({"127.0.0.1", "::1", "localhost"})
 # Sign-in attempts at one account from all new addresses together, per window of seconds
 _ACCOUNT_ATTEMPTS, _ACCOUNT_WINDOW = 20, 300
 # How long an address that signed in to an account is exempt from that account's limit
@@ -266,7 +265,9 @@ class AdminPanel:
         return f"{b64}.{sig}"
 
     @classmethod
-    def decode_session(cls, token: str | None) -> dict[str, Any] | None:
+    def decode_session(cls, token: str | None, *, quick: bool = False) -> dict[str, Any] | None:
+        """The user of a session token. `quick`: also of one from the quick sign-in, which is only for requests that
+        could sign in that way themselves."""
         if not token or "." not in str(token):
             return None
         try:
@@ -287,7 +288,7 @@ class AdminPanel:
             user = parsed.get("user")
             if not isinstance(user, dict) or Auth.is_cut_off(user.get("id"), parsed.get("_iat")):
                 return None
-            return user if parsed.get("src") is None else cls._recheck(user, parsed["src"])
+            return user if parsed.get("src") is None else cls._recheck(user, parsed["src"], quick)
         except LynError:
             raise
         except Exception:
@@ -325,7 +326,7 @@ class AdminPanel:
         return cls._credential("db", cls._stored_password(dict(fresh)), col=id_col, id=row[id_col], **extra)
 
     @classmethod
-    def _recheck(cls, user: dict[str, Any], source: Any) -> dict[str, Any] | None:
+    def _recheck(cls, user: dict[str, Any], source: Any, quick: bool = False) -> dict[str, Any] | None:
         """The session's user as of now, or None when the account is gone or its password has changed since. A role
         taken away in the database counts at the next request, not when the session ends a day later."""
         if not isinstance(source, dict):
@@ -333,7 +334,7 @@ class AdminPanel:
         if source.get("kind") == "env":
             same = hmac.compare_digest(cls._env_credential()["mark"], str(source.get("mark")))
             return user if same and cls.has_env_credentials() else None
-        if source.get("kind") != "db" or (source.get("dev") and (Env.is_production() or cls.has_env_credentials())):
+        if source.get("kind") != "db" or (source.get("dev") and (not quick or Env.is_production() or cls.has_env_credentials())):
             return None
         row = Db.table(Auth.table_name()).where(str(source["col"]), source["id"]).first()
         if row is None:
@@ -351,14 +352,6 @@ class AdminPanel:
         Auth.revoke_sid(sid, exp)
         return True
 
-    @staticmethod
-    def _dev_peer_ok(request: Request, raw_peer: str | None) -> bool:
-        """The localhost-only dev mode: a loopback socket peer, reached directly (no reverse proxy in between)."""
-        peer = raw_peer if raw_peer is not None else request.remote_ip
-        if not AdminPanel._is_loopback_ip(peer):
-            return False
-        return not came_through_proxy(request.headers)
-
     @classmethod
     def session_cookie(cls, token: str, *, secure: bool = False, clear: bool = False) -> str:
         if clear:
@@ -372,7 +365,7 @@ class AdminPanel:
     def handles(self, path: str) -> bool:
         return path == self.prefix or path.startswith(self.prefix + "/")
 
-    def handle(self, request: Request, raw_peer: str | None = None) -> Response:
+    def handle(self, request: Request) -> Response:
         sub = request.path[len(self.prefix) :]
         is_api = sub.startswith("/api/")
 
@@ -388,16 +381,9 @@ class AdminPanel:
             and self.authenticate is None
             and not self.has_env_credentials()
         ):
-            if not self._dev_peer_ok(request, raw_peer):
-                return self._with_security_headers(
-                    Response.json(
-                        {
-                            "ok": False,
-                            "error": "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured",
-                        },
-                        status=403,
-                    )
-                )
+            refused = self._local_only_error(request)
+            if refused is not None:
+                return self._with_security_headers(refused)
 
         # Built-in login page and auth endpoints (accessible before admin session exists)
         if sub == "/login":
@@ -406,7 +392,7 @@ class AdminPanel:
                     Response.json({"error": "Method Not Allowed"}, status=405, headers={"allow": "GET, HEAD"})
                 )
             self.project.boot()
-            html = "" if request.method == "HEAD" else self._render_login_html(request, raw_peer)
+            html = "" if request.method == "HEAD" else self._render_login_html(request)
             return self._with_security_headers(Response.html(html, status=200))
 
         if sub in ("/api/login", "/api/logout", "/api/dev-login"):
@@ -416,10 +402,10 @@ class AdminPanel:
             if sub == "/api/login":
                 return self._with_security_headers(self._api_login(request))
             if sub == "/api/dev-login":
-                return self._with_security_headers(self._api_dev_login(request, raw_peer))
+                return self._with_security_headers(self._api_dev_login(request))
             return self._with_security_headers(self._api_logout(request))
 
-        refused = self._access_error(request, is_api, raw_peer)
+        refused = self._access_error(request, is_api)
         if refused is not None:
             return self._with_security_headers(refused)
 
@@ -1319,7 +1305,7 @@ class AdminPanel:
             return user_can(user, ability) if user is not None else False
         return self.allow_loopback_dev
 
-    def _access_error(self, request: Request, is_api: bool, raw_peer: str | None) -> Response | None:
+    def _access_error(self, request: Request, is_api: bool) -> Response | None:
         if self.guard is not None:
             if self.guard(request) is not True:
                 if is_api:
@@ -1342,7 +1328,7 @@ class AdminPanel:
             if active_user is None:
                 if not is_api and not self._expects_json(request):
                     if self.built_in_login:
-                        return Response.html(self._render_login_html(request, raw_peer), status=200)
+                        return Response.html(self._render_login_html(request), status=200)
                     return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
                 return Response.json({"ok": False, "error": "Unauthenticated"}, status=401)
             if not self._user_satisfies_ability(active_user, self.ability):
@@ -1358,7 +1344,7 @@ class AdminPanel:
             if admin_session is None:
                 if not is_api and not self._expects_json(request):
                     if self.built_in_login:
-                        return Response.html(self._render_login_html(request, raw_peer), status=200)
+                        return Response.html(self._render_login_html(request), status=200)
                     return Response.redirect(Auth.login_redirect(), status=302, allow_external=True)
                 return Response.json({"ok": False, "error": "Unauthenticated"}, status=401)
             if self.authenticate is None and not self._is_console_admin(admin_session):
@@ -1368,15 +1354,7 @@ class AdminPanel:
             return None
 
         if self.allow_loopback_dev:
-            if not self._dev_peer_ok(request, raw_peer):
-                return Response.json(
-                    {
-                        "ok": False,
-                        "error": "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured",
-                    },
-                    status=403,
-                )
-            return None
+            return self._local_only_error(request)
 
         return Response.json({"ok": False, "error": "Forbidden"}, status=403)
 
@@ -1415,7 +1393,7 @@ class AdminPanel:
         tok = request.cookies.get(self.COOKIE_NAME)
         if not tok:
             return None
-        return self.decode_session(tok)
+        return self.decode_session(tok, quick=self._is_local_dev_quick_login_allowed(request))
 
     def _active_non_admin_user(self, request: Request) -> dict[str, Any] | None:
         u = request.user
@@ -1606,10 +1584,10 @@ class AdminPanel:
         cookie = self.session_cookie("", secure=request.is_secure or Env.is_production(), clear=True)
         return Response.json({"ok": True}, status=200, headers={"set-cookie": cookie})
 
-    def _api_dev_login(self, request: Request, raw_peer: str | None) -> Response:
+    def _api_dev_login(self, request: Request) -> Response:
         if request.method != "POST":
             return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "POST"})
-        if not self._is_local_dev_quick_login_allowed(request, raw_peer):
+        if not self._is_local_dev_quick_login_allowed(request):
             return Response.json(
                 {"ok": False, "error": "Quick admin picker is only available on localhost in development"},
                 status=403,
@@ -1620,7 +1598,7 @@ class AdminPanel:
             return Response.json({"ok": False, "error": "Specify an admin account id"}, status=422)
 
         self.project.boot()
-        accounts = self._dev_admin_accounts(request, raw_peer)
+        accounts = self._dev_admin_accounts(request)
         picked: dict[str, Any] | None = None
         for acc in accounts:
             if str(acc.get("id", acc.get(Auth.id_column(), ""))) == target_id:
@@ -1639,7 +1617,7 @@ class AdminPanel:
         cookie = self.session_cookie(token, secure=request.is_secure or Env.is_production())
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
 
-    def _is_local_dev_quick_login_allowed(self, request: Request, raw_peer: str | None) -> bool:
+    def _is_local_dev_quick_login_allowed(self, request: Request) -> bool:
         """Signing in without a password: only in the dev console that nothing else protects, for a browser on this
         machine that opened it as localhost. A tunnel to this machine is a loopback peer too, so a name that was
         merely allowed (LYN_ADMIN_HOSTS) doesn't do, and nothing may have forwarded the request."""
@@ -1649,16 +1627,10 @@ class AdminPanel:
             return False
         # (Browsers always send a Host.)
         host = request.header("host").strip()
-        if host and not self._is_this_machine(host):
-            return False
-        return self._dev_peer_ok(request, raw_peer)
+        return (not host or is_local_host(host)) and is_local_visitor(request)
 
-    def _is_this_machine(self, raw: str) -> bool:
-        name = self._host_name(raw)
-        return name is not None and (name == "localhost" or name.endswith(".localhost") or self._is_loopback_ip(name))
-
-    def _dev_admin_accounts(self, request: Request, raw_peer: str | None) -> list[dict[str, Any]]:
-        if not self._is_local_dev_quick_login_allowed(request, raw_peer):
+    def _dev_admin_accounts(self, request: Request) -> list[dict[str, Any]]:
+        if not self._is_local_dev_quick_login_allowed(request):
             return []
         try:
             all_accs = Auth.impersonatable_accounts(500)
@@ -1679,6 +1651,17 @@ class AdminPanel:
 
     # -------------------------------------------------------------------------
     # Security & Host Checks
+
+    @staticmethod
+    def _local_only_error(request: Request) -> Response | None:
+        """The console of an app without a way to sign in is for the developer at this computer."""
+        if is_local_visitor(request):
+            return None
+        error = "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured"
+        forwarded = remote_header(request.headers, folded=request.folded_headers)
+        if forwarded and is_loopback(request.remote_ip):
+            error += f" (this request came through a proxy or tunnel, {forwarded})"
+        return Response.json({"ok": False, "error": error}, status=403)
 
     def _require_admin_call(self, request: Request) -> Response | None:
         if request.header(self.HEADER) != "1":
@@ -1706,7 +1689,7 @@ class AdminPanel:
         raw = request.header("host").strip()
         if not raw:
             return None
-        name = self._host_name(raw)
+        name = host_name(raw)
         if name is not None and name in allowed:
             return None
         if name is not None and not guarded and (
@@ -1729,7 +1712,7 @@ class AdminPanel:
             raw_list.extend(env_val.split(","))
         names: list[str] = []
         for h in raw_list:
-            nm = self._host_name(h)
+            nm = host_name(h)
             if nm and nm not in names:
                 names.append(nm)
         return names
@@ -1756,36 +1739,10 @@ class AdminPanel:
         return v.strip() if isinstance(v, str) and v.strip() else None
 
     @staticmethod
-    def _host_name(host: str) -> str | None:
-        h = str(host or "").strip().lower()
-        if not h:
-            return None
-        if h.startswith("["):
-            end = h.find("]")
-            return None if end <= 1 else h[1:end]
-        if h.count(":") > 1:
-            return h
-        if ":" in h:
-            h = h.rsplit(":", 1)[0]
-        return h or None
-
-    @staticmethod
     def _is_valid_ip(val: str) -> bool:
         try:
             ipaddress.ip_address(val)
             return True
-        except ValueError:
-            return False
-
-    @staticmethod
-    def _is_loopback_ip(ip: str) -> bool:
-        s = str(ip or "").strip().lower()
-        if s in _LOOPBACK_STRINGS:
-            return True
-        try:
-            addr = ipaddress.ip_address(s.split("%", 1)[0])
-            mapped = getattr(addr, "ipv4_mapped", None)
-            return addr.is_loopback or bool(mapped is not None and mapped.is_loopback)
         except ValueError:
             return False
 
@@ -1940,10 +1897,10 @@ class AdminPanel:
     def _render_html(self) -> str:
         return fill(read_ui_file("admin.html"), self._page_vars())
 
-    def _render_login_html(self, request: Request | None = None, raw_peer: str | None = None) -> str:
+    def _render_login_html(self, request: Request | None = None) -> str:
         studio_val = self.studio_url() if callable(self.studio_url) else self.studio_url
         accounts = []
-        for acc in self._dev_admin_accounts(request, raw_peer) if request is not None else []:
+        for acc in self._dev_admin_accounts(request) if request is not None else []:
             accounts.append(
                 {
                     "id": str(acc.get("id", acc.get(Auth.id_column(), ""))),

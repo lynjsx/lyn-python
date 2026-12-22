@@ -304,7 +304,17 @@ A session lasts 24 hours and follows its login: for a database account, the row 
 
 ### Localhost Quick Admin Sign-In (Development Only)
 
-In development, while nothing else protects the console (no `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH`, `ability`, `guard` or `authenticate`), the login screen displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `("admin", "super", "superadmin", "super_admin", "owner")` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, and the endpoint is **strictly disabled in production**. It works on your own machine only: the browser connects from a loopback address, the console is open as `localhost`, `*.localhost` or a loopback IP address, and no proxy or tunnel is in between. A name in `allowed_hosts` isn't enough: whoever reaches the console by that name (a tunnel's visitor, or a website that points its own domain at your machine) would be signed in without a password.
+In development, while nothing else protects the console (no `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH`, `ability`, `guard` or `authenticate`), the login screen displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `("admin", "super", "superadmin", "super_admin", "owner")` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, and the endpoint is **strictly disabled in production**.
+
+It asks for no password, so it is only for you, at this computer:
+
+- The address in the browser has to be `localhost`, `*.localhost` or a loopback address (`127.0.0.1`, `[::1]`). A name in `LYN_ADMIN_HOSTS` or `allowed_hosts` doesn't count: whoever reaches the console by that name (a tunnel's visitor, or a website that points its own domain at your machine) would be signed in without a password.
+- Visitors of a tunnel or proxy that says who it connects for (ngrok and cloudflared do) don't get it, though it connects from `127.0.0.1` too: the address it passes on (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded`...) isn't this computer's, or `X-Forwarded-Host` names another host than the one asked for. Without `LYN_ADMIN_PASSWORD*` or another access rule, the same goes for the whole console.
+- Its session works at this computer only, and ends once a password or another access rule is set.
+
+To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`, and the tunnel's name in `LYN_ADMIN_HOSTS`.
+
+**What passes on no address opens the console to everyone it lets in**, because nothing tells its visitors from you: raw TCP forwards (`ssh -R`, `ngrok tcp`, a port forwarded in a router), and a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`. Never put these in front of a development server that others can reach. [Lyn Studio](studio-lsp-testing.md#lyn-studio-_lynstudio) has the lines a proxy on your own computer needs.
 
 ### Production Configuration (Fail-Closed)
 
