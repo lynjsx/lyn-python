@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from lyn import Admin, App, Auth, Config, Db, Env, Permission, Permissions, Project, Request, Response, admin, permission
-from lyn._net import host_name, is_loopback
 from lyn.admin_panel import AdminPanel
 from lyn.errors import LynError, RateLimitError, RpcError
 from lyn.http.uploaded_file import UploadedFile
@@ -380,17 +379,9 @@ def Home():
         # Secure cookie
         self.assertIn("Secure", AdminPanel.session_cookie("tok", secure=True))
 
-        # Helpers: host_name, _is_valid_ip, is_loopback, _host_of, _normalize_host
-        self.assertIsNone(host_name(""))
-        self.assertEqual(host_name("[::1]:8000"), "::1")
-        self.assertIsNone(host_name("[]:8000"))
-        self.assertEqual(host_name("2001:db8::1"), "2001:db8::1")
-        self.assertEqual(host_name("example.com:8080"), "example.com")
+        # Static helpers: _is_valid_ip, _host_of, _normalize_host (host_name, is_loopback: test_dev_visitor.py)
         self.assertTrue(AdminPanel._is_valid_ip("127.0.0.1"))
         self.assertFalse(AdminPanel._is_valid_ip("not-an-ip"))
-        self.assertTrue(is_loopback("::ffff:127.0.0.1"))
-        self.assertFalse(is_loopback("8.8.8.8"))
-        self.assertFalse(is_loopback("not-an-ip"))
         self.assertIsNone(AdminPanel._host_of("not-a-url"))
         self.assertEqual(AdminPanel._host_of("https://example.com/path"), "example.com:443")
         self.assertEqual(AdminPanel._host_of("http://example.com:8080/p"), "example.com:8080")

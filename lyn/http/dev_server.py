@@ -42,6 +42,11 @@ class _LynHTTPServer(ThreadingHTTPServer):
             return self.max_connections
         return max(1, min(self.max_connections, soft // 2)) if soft > 0 else self.max_connections
 
+    def verify_request(self, request: Any, client_address: Any) -> bool:
+        """False drops the connection: one without an address (the system may give none for a connection that was
+        reset before it was accepted) comes from nobody knows where. Its request must not be carried out either."""
+        return bool(client_address and client_address[0])
+
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._slots.acquire(blocking=False):
             # A thread for every connection a client cares to open would exhaust the machine.
@@ -289,7 +294,7 @@ class DevServer:
                         path=self.path,
                         headers=hdrs,
                         body=body,
-                        remote_ip=self.client_address[0] if self.client_address else "",
+                        remote_ip=self.client_address[0],
                     )
                     if (
                         req.method == "GET"

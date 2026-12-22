@@ -81,7 +81,7 @@
       <h1>Sign in to __ADMIN_TITLE__</h1>
       <p class="sub">Enter your administrator credentials to access grouped endpoints and RPC actions.</p>
       <div id="login-error" class="err" role="alert"></div>
-      <form id="admin-login-form" autocomplete="on">
+      <form id="admin-login-form" method="post" autocomplete="on">
         <div class="field">
           <label for="admin-email">Email or Username</label>
           <input id="admin-email" name="email" type="text" autocomplete="username" placeholder="admin@example.com" required autofocus>
@@ -110,19 +110,22 @@
 </main>
 <script>
 const BASE = __BASE_JSON__;
+// Only a page of this site or an http(s) address may become a link or a location. One with a control character may not:
+// browsers leave tabs and newlines out, and what is left can be another site ("/<tab>/other.example")
+const pageUrl = u => /^(https?:\/\/|\/(?![\/\\]))[^\x00-\x1f\x7f]*$/i.test(String(u ?? '')) ? String(u) : '';
 // From the server: {studioUrl: string|null, devAccounts: [{id, name, email, role}]} (accounts only on localhost in dev)
 const LOGIN = __LOGIN_JSON__;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const EXT_SVG = '<svg class="ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
 const SHIELD_SVG = '<svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
-if (LOGIN.studioUrl) {
+if (pageUrl(LOGIN.studioUrl)) {
   document.getElementById('toggle-theme').insertAdjacentHTML('beforebegin', '<a class="pill" href="' + esc(LOGIN.studioUrl) + '"><span>Studio</span>' + EXT_SVG + '</a>\n    ');
 }
 if ((LOGIN.devAccounts || []).length) {
   const rows = LOGIN.devAccounts.map(acc => {
     const id = String(acc.id ?? '');
     const email = String(acc.email ?? '');
-    return '<button type="button" class="dev-acc" data-dev-id="' + esc(id) + '">'
+    return '<button type="button" class="dev-acc" data-dev-id="' + esc(JSON.stringify(acc.id ?? null)) + '">'
       + '<span class="dev-acc-info"><strong>' + esc(acc.name ?? (acc.email ?? ('#' + id))) + '</strong>'
       + (email !== '' ? '<span class="dev-acc-mail">' + esc(email) + '</span>' : '')
       + '</span>'
@@ -133,6 +136,8 @@ if ((LOGIN.devAccounts || []).length) {
     + '<div class="dev-head">' + SHIELD_SVG + '<span>Localhost Dev — Quick Admin Sign-In</span></div>'
     + '<div class="dev-list">' + rows + '</div>'
     + '</div>');
+} else if (LOGIN.openAtLocalhost === true) { // the developer, at a name such as myapp.test
+  document.getElementById('admin-login-form').insertAdjacentHTML('afterend', '\n      <div class="dev-box"><p class="sub" style="margin:0">Open this page at <code>localhost</code> to sign in without a password.</p></div>');
 }
 const SUN_SVG = '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>';
 const MOON_SVG = '<svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
@@ -185,7 +190,7 @@ document.getElementById('admin-login-form').onsubmit = async (e) => {
       errEl.classList.add('show');
       return;
     }
-    window.location.href = BASE;
+    window.location.href = pageUrl(BASE) || '/';
   } catch (err) {
     errEl.textContent = err.message || 'Network error while signing in.';
     errEl.classList.add('show');
@@ -204,7 +209,7 @@ document.querySelectorAll('[data-dev-id]').forEach(btn => {
       const res = await fetch(BASE + '/api/dev-login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Lyn-Admin': '1' },
-        body: JSON.stringify({ id: btn.dataset.devId })
+        body: JSON.stringify({ id: JSON.parse(btn.dataset.devId) })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.ok === false) {
@@ -212,7 +217,7 @@ document.querySelectorAll('[data-dev-id]').forEach(btn => {
         errEl.classList.add('show');
         return;
       }
-      window.location.href = BASE;
+      window.location.href = pageUrl(BASE) || '/';
     } catch (err) {
       errEl.textContent = err.message || 'Network error while signing in.';
       errEl.classList.add('show');

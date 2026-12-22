@@ -102,6 +102,10 @@ class LspServer:
         if method == "textDocument/didClose":
             uri = str((params.get("textDocument") or {}).get("uri", ""))
             self._documents.pop(uri, None)
+            # (what the editor shows for a closed file goes away with it)
+            self._write_message(
+                {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": []}}
+            )
             return None
         if method == "textDocument/documentSymbol":
             uri = str((params.get("textDocument") or {}).get("uri", ""))

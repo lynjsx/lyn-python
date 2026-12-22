@@ -117,3 +117,23 @@ def dashboard(request):
 `with Auth.request_scope():`.
 
 Because `RawHtml` implements `__html__()`, Django and Jinja2 templates render it safely without double-escaping.
+
+## Studio and the Admin Console under another server
+
+With hot reload on (`hot=True`), [Lyn Studio](studio-lsp-testing.md#lyn-studio-_lynstudio), `/_lyn/hmr` and an Admin
+Console without a password answer only a visitor at this computer. Another server decides what Lyn sees of the visitor:
+
+- A server may change or fold what a tunnel sent. Uvicorn with `--forwarded-allow-ips='*'` and Daphne with
+  `--proxy-headers` take the client's address from `X-Forwarded-For`, which a visitor can write too. Under WSGI,
+  `X_Forwarded_For` and `X-Forwarded-For` have one name, so on some servers (Gunicorn with
+  `--header-map dangerous`) one replaces or joins the other. So Lyn believes no address there: a request with any address
+  header is refused, even when it says `127.0.0.1`. You don't have to set anything for these, nor for Hypercorn,
+  Werkzeug, Flask and Django.
+- **Waitress needs a setting.** Since 3.0 it removes `X-Forwarded-For` and `Forwarded` by default, so Lyn can't tell a
+  tunnel's visitors from you. In development, start it with `waitress-serve --no-clear-untrusted-proxy-headers ...`
+  (`clear_untrusted_proxy_headers=False` in `serve()`), or use `lynpy serve`.
+- Over a Unix socket there is no address, so Studio doesn't answer.
+- An adapter of your own passes the address that connected and says that a server is in front:
+  `Request.build(..., remote_ip=peer or "", through_server=True)`.
+
+In production (`LYN_ENV=production`) all of these tools are off, except an Admin Console with an access rule.

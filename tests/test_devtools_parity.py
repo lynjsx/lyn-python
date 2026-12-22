@@ -19,11 +19,11 @@ from lyn.studio import Studio
 
 # sha256 of lyn-php's src/Dev/ui files: every port serves these exact bytes
 SHARED = {
-    "studio.html": "18136b00fac241a9c38bb8352c265a16e8da3c09d256f6bf4f479a3464d09d50",
-    "studio-graph.js": "71d0298774f8b8eef55f4b50b224fe12932a836da0423ee31b69691ea014965b",
-    "admin.html": "772b71a19cf9163d590966d125b33591aff79c19c3789fba5a34605f84ee336f",
-    "admin-login.html": "6ec58299edf61010c0d5f6d60b669fe87d29d733fedf72f6148bfcea0823a644",
-    "admin-forbidden.html": "f3c1a9a6bf00745ce78b66305f3e0f0d41d7d054f67c0551dfe97d77e8636311",
+    "studio.html": "1af507295f019ce5d2013dccbcea52c4df0565350ab44c1b7bfd67b395355c7c",
+    "studio-graph.js": "7fa92d536a4584e9d39c6a51505d993c2cf44e47338fc7f1133c532c4e035125",
+    "admin.html": "f9b534977f4673dbffa9e72bfd425f4fba7b3fb0e84acf7d586c30bf368269ec",
+    "admin-login.html": "5220f7b6c6574481085bf999c6433bf12d7172de22af5c00d9eecd8f4c4ddc14",
+    "admin-forbidden.html": "0bed1b8ecdfe8ff33415ce8d042afc007ca486075eadeed1a5bd02b8ab32e16a",
 }
 PLACEHOLDER = re.compile(r"__[A-Z][A-Z_]*__")
 STUDIO = {"X-Lyn-Studio": "1", "Host": "localhost"}

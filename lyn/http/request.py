@@ -155,6 +155,7 @@ class Request:
         self.query_string: str = query_string or ""
         self.headers: dict[str, str] = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
         self.body: bytes = body if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
+        # The address that connected, never one from a header; "" when the server doesn't know it
         self.remote_ip: str = remote_ip
         # Another server (WSGI, ASGI, Django's) gave it, so what it says of the visitor isn't sure (see lyn/_net.py)
         self.through_server: bool = through_server
@@ -260,7 +261,7 @@ class Request:
         qs_raw = scope.get("query_string") or b""
         qs = qs_raw.decode("latin-1") if isinstance(qs_raw, (bytes, bytearray)) else str(qs_raw)
         client = scope.get("client")
-        remote_ip = str(client[0]) if client else ""
+        remote_ip = str(client[0] or "") if client else ""
         return cls(
             method=str(scope.get("method", "GET")),
             path=str(scope.get("path", "/")),

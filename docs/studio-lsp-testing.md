@@ -21,7 +21,7 @@ Enabled automatically by `lynpy serve` (disable with `--no-hot`) or programmatic
 ### Production disablement & loopback security
 
 - **Always off in production:** when `LYN_ENV=production` or `APP_ENV=production` (or `Config.hot_reload` is `False`), `<meta name="lyn-hmr">` and `hmr.js` are omitted, `GET /_lyn/hmr` returns `404`, and static MPA pages ship **0 bytes of JavaScript**.
-- **Loopback-only guard:** `/_lyn/hmr` enforces the same loopback, `Host`, proxy, and same-origin checks as Lyn Studio (and strips any app-wide `Access-Control-*` headers), returning `404` to non-loopback or cross-site callers.
+- **Loopback-only guard:** `/_lyn/hmr` enforces the same visitor, `Host` and same-origin checks as [Lyn Studio](#lyn-studio-_lynstudio) (and strips any app-wide `Access-Control-*` headers), returning `404` to visitors elsewhere and to cross-site callers.
 
 ## Lyn Studio (`/_lyn/studio`)
 
@@ -29,13 +29,13 @@ Automatically enabled in development (`lynpy serve`) or via `Config.studio = Tru
 
 Studio answers only this machine. Any other request gets a 404, as if Studio were off:
 
-- The client must be loopback (`127.0.0.1` / `::1`).
-- And not a visitor of a tunnel or proxy that says who it connects for. ngrok, cloudflared and reverse proxies connect
-  from `127.0.0.1` for visitors anywhere, so Studio reads whom they name (`X-Forwarded-For`, `X-Real-IP`,
-  `CF-Connecting-IP`, `Forwarded`...) and refuses unless that is this computer too, even at a name in `studio_hosts`. It
-  also refuses when `X-Forwarded-Host` names another host than the one asked for, and when a header shows a proxy
-  (`X-Forwarded-Proto`, `Via`) that gives no address. Under another server (WSGI, ASGI, Django) any such address
-  header is refused.
+- The connection must come from this computer (`127.0.0.1` / `::1`).
+- And not for a visitor of a tunnel or proxy that says who it connects for. ngrok, cloudflared and reverse proxies
+  connect from `127.0.0.1` for visitors anywhere, so Studio reads whom they name (`X-Forwarded-For`, `X-Real-IP`,
+  `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `Forwarded`...) and refuses unless every one of those addresses is
+  this computer's too, even at a name in `studio_hosts`. It also refuses when `X-Forwarded-Host` names another host than
+  the one asked for, and when a header shows a proxy (`X-Forwarded-Proto`, `Via`) that gives no address. Under
+  [another server](wsgi-asgi-frameworks.md#studio-and-the-admin-console-under-another-server) any such address is refused.
 - The `Host` header must be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. That stops DNS rebinding,
   where a page on another site gets its name pointed at your machine. Add other names with
   `"studio_hosts": ["dev.internal"]` in `lyn.json`.
@@ -45,9 +45,12 @@ Studio answers only this machine. Any other request gets a 404, as if Studio wer
   preflight, which Studio never grants.
 
 **What passes on no address opens Studio to everyone it lets in**, because nothing tells its visitors from you. Never put
-these in front of a development server that others can reach: a raw TCP forward (`ssh -R`, `ngrok tcp`, a port forwarded
-in a router), or a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`. A proxy on your
-own computer needs these lines (Apache passes the address on by itself; add `ProxyPreserveHost On`):
+these in front of a development server that others can reach:
+
+- a raw TCP forward that ends at this computer: `ssh -R`, `ngrok tcp`, or a port forwarded in a router to one of these;
+- a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`.
+
+A proxy on your own computer needs these lines. (Apache passes the address on by itself; add `ProxyPreserveHost On`.)
 
 ```nginx
 proxy_set_header Host $host;

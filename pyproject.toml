@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lyn-python"
-version = "0.6.0"
+version = "0.7.1"
 description = "Zero-dependency full-stack JSX-in-Python (.lynpy) reactive web framework for WSGI, ASGI, FastAPI, Flask, Django, and standalone Python."
 readme = "README.md"
 license = { file = "LICENSE" }

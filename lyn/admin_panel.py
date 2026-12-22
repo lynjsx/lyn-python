@@ -254,11 +254,11 @@ class AdminPanel:
 
     @classmethod
     def encode_session(cls, user: dict[str, Any], *, ttl: int = 86_400, source: dict[str, Any] | None = None) -> str:
-        """`source` names the credential the login used (see `_credential`): the session ends when it changes."""
+        """`source` names the credential the login used (see `_credential`): the session ends when it changes. Without
+        one, the app itself vouched for the user (`authenticate`)."""
         now = time.time()
         data = {"user": user, "_exp": int(now) + int(ttl), "_iat": now, "_sid": secrets.token_hex(16)}
-        if source is not None:
-            data["src"] = source
+        data["src"] = source if source is not None else {"kind": "app"}
         raw = json.dumps(data, separators=(",", ":"), default=str).encode("utf-8")
         b64 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
         sig = hmac.new(Auth.derived_key("admin_session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
@@ -288,7 +288,7 @@ class AdminPanel:
             user = parsed.get("user")
             if not isinstance(user, dict) or Auth.is_cut_off(user.get("id"), parsed.get("_iat")):
                 return None
-            return user if parsed.get("src") is None else cls._recheck(user, parsed["src"], quick)
+            return cls._recheck(user, parsed.get("src"), quick)
         except LynError:
             raise
         except Exception:
@@ -330,7 +330,9 @@ class AdminPanel:
         """The session's user as of now, or None when the account is gone or its password has changed since. A role
         taken away in the database counts at the next request, not when the session ends a day later."""
         if not isinstance(source, dict):
-            return None
+            return None  # an older one that doesn't say how it was made: maybe without a password
+        if source.get("kind") == "app":
+            return user
         if source.get("kind") == "env":
             same = hmac.compare_digest(cls._env_credential()["mark"], str(source.get("mark")))
             return user if same and cls.has_env_credentials() else None
@@ -1610,10 +1612,13 @@ class AdminPanel:
                 status=403,
             )
 
+        source = self._db_credential(picked, dev=True)
+        if source is None:  # deleted this moment: never a session without the quick sign-in's mark
+            return Response.json({"ok": False, "error": "Admin account not found"}, status=403)
         Auth.login(picked)
         user = self._normalize_user(picked) or {"id": target_id, "role": "admin"}
         Auth.clear_cache()
-        token = self.encode_session(user, source=self._db_credential(picked, dev=True))
+        token = self.encode_session(user, source=source)
         cookie = self.session_cookie(token, secure=request.is_secure or Env.is_production())
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
 
@@ -1632,8 +1637,8 @@ class AdminPanel:
 
     @staticmethod
     def _asks_for_this_computer(request: Request) -> bool:
-        host = request.header("host").strip()  # (every browser and tunnel sends one)
-        return not host or is_local_host(host)
+        host = request.header("host")  # (every browser and tunnel sends one)
+        return not host.strip() or is_local_host(host)
 
     def _dev_admin_accounts(self, request: Request) -> list[dict[str, Any]]:
         if not self._is_local_dev_quick_login_allowed(request):
@@ -1692,8 +1697,8 @@ class AdminPanel:
             guarded = Env.is_production() or not self.project.config.hot_reload
         if guarded and not allowed:
             return None
-        raw = request.header("host").strip()
-        if not raw:
+        raw = request.header("host")
+        if not raw.strip():
             return None
         name = host_name(raw)
         if name is not None and name in allowed:
@@ -1702,7 +1707,7 @@ class AdminPanel:
             name == "localhost" or name.endswith(".localhost") or self._is_valid_ip(name)
         ):
             return None
-        shown = name or raw
+        shown = name or raw.strip()
         return Response.json(
             {
                 "ok": False,

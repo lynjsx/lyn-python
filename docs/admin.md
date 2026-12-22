@@ -309,12 +309,12 @@ In development, while nothing else protects the console (no `LYN_ADMIN_PASSWORD`
 It asks for no password, so it is only for you, at this computer:
 
 - The address in the browser has to be `localhost`, `*.localhost` or a loopback address (`127.0.0.1`, `[::1]`). A name in `LYN_ADMIN_HOSTS` or `allowed_hosts` doesn't count: whoever reaches the console by that name (a tunnel's visitor, or a website that points its own domain at your machine) would be signed in without a password.
-- Visitors of a tunnel or proxy that says who it connects for (ngrok and cloudflared do) don't get it, though it connects from `127.0.0.1` too: the address it passes on (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded`...) isn't this computer's, or `X-Forwarded-Host` names another host than the one asked for. Without `LYN_ADMIN_PASSWORD*` or another access rule, the same goes for the whole console.
+- Visitors of a tunnel or proxy that says who it connects for (ngrok and cloudflared do) don't get it, though it connects from `127.0.0.1` too: the address it passes on isn't this computer's. The same goes for the whole console while nothing protects it. The rule is [Lyn Studio's](studio-lsp-testing.md#lyn-studio-_lynstudio).
 - Its session works at this computer only, and ends once a password or another access rule is set.
 
-To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`, and the tunnel's name in `LYN_ADMIN_HOSTS`.
+To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`, and the tunnel's name in `LYN_ADMIN_HOSTS`: under `lynpy serve`, a password doesn't open the console at names you didn't list.
 
-**What passes on no address opens the console to everyone it lets in**, because nothing tells its visitors from you: raw TCP forwards (`ssh -R`, `ngrok tcp`, a port forwarded in a router), and a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`. Never put these in front of a development server that others can reach. [Lyn Studio](studio-lsp-testing.md#lyn-studio-_lynstudio) has the lines a proxy on your own computer needs.
+**What passes on no address opens the console to everyone it lets in**: `ssh -R`, `ngrok tcp`, or nginx with only `proxy_pass`. Lyn can't tell their visitors from you. [Lyn Studio](studio-lsp-testing.md#lyn-studio-_lynstudio) has the lines a proxy on your own computer needs.
 
 ### Production Configuration (Fail-Closed)
 
