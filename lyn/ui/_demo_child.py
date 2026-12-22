@@ -4,8 +4,7 @@
 
 A demo is somebody else's code. This process has none of the app's environment, a time and memory limit, and a folder
 of its own; `_confine` keeps the demo from opening other files, the network and other programs. (An audit hook is no
-sandbox against code written to break out of it, which is why Studio's page asks before it shows a demo of a
-repository other than Lyn's.) The answer is one line of JSON on the standard output: {"html"} or {"error"}.
+sandbox against code written to break out of it: a demo is still code you run, and it runs only when asked for.) The answer is one line of JSON on the standard output: {"html"} or {"error"}.
 """
 
 from __future__ import annotations

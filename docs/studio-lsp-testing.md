@@ -66,10 +66,11 @@ section of it. Where it differs from the contract, it is stricter:
   `404 Not Found` with no body, not the contract's `403` with a reason: a stranger learns nothing, not even that
   Studio runs here. The reason is logged on the `lyn.studio` logger. A request from Studio's own machine and
   site that is only missing the header, or uses the wrong method, gets the contract's `403` / `405` / `415`.
-- The UI kit's remote demo frame is served with `Content-Security-Policy: sandbox allow-scripts allow-forms`
+- The UI kit's remote demo frame is served with `Content-Security-Policy: sandbox allow-scripts`
   (no `allow-same-origin`), so code fetched from GitHub runs in an opaque origin and can't call Studio.
-- Queue jobs have string ids in lyn-python (`job_3f…`); Studio shows each as a stable number, which the page
-  sends back to retry or forget it. Lyn has one queue, `default`.
+- Queue jobs have string ids in lyn-python (`job_3f…`). Retry and forget take a job's own id. While the shared page
+  still turns ids into numbers before it sends them, the lists give each job a stable number, which is taken too.
+  Lyn has one queue, `default`.
 
 The tabs:
 
@@ -78,13 +79,13 @@ The tabs:
 - **Components**: the component graph (see [below](#the-components-tab-the-component-graph)).
 - **Auth**: impersonation (sign in as another user, with a banner to stop), the matrix of who may open what (`@auth`, `@permission`), the global middleware from `lyn.json` and the built-in middleware.
 - **Database**: every table and its rows (columns that look like a password, token or secret are masked), the SQL Runner, the migrations (run the pending ones, roll back the last batch) and the queue (work, retry, forget). The SQL Runner only runs what reads: a statement that writes is refused unless you tick **Allow write queries**, and even a read runs in a read-only transaction that is rolled back (`PRAGMA query_only` on SQLite, `READ ONLY` on PostgreSQL and MySQL). It shows the first 200 rows.
-- **UI Kit**: the built-in components (DataTable, Pagination, VirtualList, CrudPanel) with source and live demos,
-  the **Online Explorer** for component libraries on GitHub (default
+- **UI Kit**: the built-in components (DataTable, Pagination, VirtualList, CrudPanel),
+  the **Online Explorer** for component libraries on GitHub, with source, docs and live demos (default
   [lynjsx/python-components](https://github.com/lynjsx/python-components)), the CRUD generator (`lynpy make:crud`
-  from a table), bundle export and install, and the `lyn-ui.lock.json` status. See
+  from a table), and bundle export and install. See
   [Built-in & Shareable UI Components](ui-components.md#4-the-ui-kit-tab-in-lyn-studio).
 - **Profiler**: the last requests and server-function calls with status, time, the SQL they ran, the user (and who impersonated them).
-- **Diagnostics** (`lynpy check`): each file's problems, emitted JS size and runtime modules.
+- **Diagnostics** (`lynpy check`): each file's problems, with their line.
 - **Admin** in the topbar opens `/_lyn/admin`.
 
 ### The Components tab: the component graph
@@ -115,14 +116,16 @@ The tabs:
 
 1. Run `lynpy serve` in your app, and open `http://127.0.0.1:8080/_lyn/studio`.
 2. Click **UI Kit** in the top bar. The **Built-in UI Kit** lists four components.
-3. Click **Demo** on DataTable: a working table appears in a frame. Search, sort and tick rows in it.
-4. Click **+ Add to Project**. Studio writes `ui/components/DataTable.lynpy`, and every page can now use
+3. Click **+ Add to Project** on DataTable. Studio writes `ui/components/DataTable.lynpy`, and every page can now use
    `<DataTable ... />`.
-5. Click **Online Explorer** in the sidebar to see the same components, and community ones, from GitHub. Their
-   **+ Install** also records what you installed in `lyn-ui.lock.json`.
+4. Click **Online Explorer** in the sidebar to see the same components, and community ones, from GitHub. **Demo**
+   shows a working table in a frame: search, sort and tick rows in it. **+ Install** also records what you installed
+   in `lyn-ui.lock.json`.
 
-Demos run component code on your machine, in a throwaway project, and are shown in a sandboxed frame that can't
-reach Studio. Online demos only run when you click **Run demo**.
+Demos run component code on your machine, so each runs in a process of its own: without your app's environment
+variables, in a temporary folder, with no network, other programs or files outside that folder, for at most 10 seconds.
+Its page is shown in a sandboxed frame that can't reach Studio. A demo runs only when you click **Demo**. It is still
+somebody else's code: look at the source of one from a repository you don't know before you run it.
 
 ## Application Admin Console (`/_lyn/admin`)
 

@@ -326,20 +326,22 @@ your machine. Its **UI Kit** tab has:
 
 | Sidebar entry | What you can do |
 | --- | --- |
-| **Built-in UI Kit** | See the four components, read their **Source**, try a live **Demo**, and **+ Add to Project** (same as `lynpy ui:add`) |
-| **Online Explorer** | Browse components on GitHub (by default [lynjsx/python-components](https://github.com/lynjsx/python-components)), filter by category and tag, read Source, Docs and FAQ, run the Demo, and **+ Install** |
+| **Built-in UI Kit** | See the four components and **+ Add to Project** (same as `lynpy ui:add`) |
+| **Online Explorer** | Browse components on GitHub (by default [lynjsx/python-components](https://github.com/lynjsx/python-components)), filter by category and tag, read Source, Docs and FAQ, run the **Demo**, and **+ Install** |
+| **CRUD Generator** | A page that edits a table (same as `lynpy make:crud`) |
 | **Export Bundle** | Turn one of your `.lynpy` files into a `.lyn-ui.json` bundle to share: copy it or download it |
 | **Install Bundle** | Paste a bundle someone shared with you, and install it |
-| **Lock File** | See what you installed from GitHub, and whether any installed file has changed since |
 
 ### How demos are shown safely
 
 A demo runs the component's Python code on your machine, so Studio is careful about it:
 - Demos only render after a request that Studio's own page makes (other websites can't trigger one).
-- For online components, you click **Run demo** after reading the source. Only run demos from people you trust.
+- It runs when you click **Demo**. Read the **Source** first, and only run demos from people you trust.
+- It runs in a process of its own: without your app's environment variables (its `.env` is in there), in a temporary
+  folder, with no network, other programs or files outside that folder, for at most 10 seconds. (That keeps a demo
+  from reaching things by the usual ways; it is no sandbox against code written to break out of Python.)
 - The demo opens in a sandboxed frame: its JavaScript runs, but cannot reach Studio or your app's server
   functions. (So demos that call server functions won't work in Studio; that's expected.)
-- Each demo link works for 10 minutes.
 
 ---
 
@@ -385,8 +387,9 @@ Redirects are followed only within the same host, and a component is never writt
 
 Commit this file with your app. It tells your team exactly which version of each component is installed. If the
 same file is installed again from the same commit and the download doesn't match `sourceSha256`, Studio refuses to
-install it, because the content of a commit never changes. **UI Kit → Lock File** lists installed files that are
-missing or were edited since. Editing your copy is fine; the list just reminds you that it differs.
+install it, because the content of a commit never changes. `RemoteRegistry.verify_lock("lyn-ui.lock.json")` lists the
+installed files that are missing or were edited since. Editing your copy is fine; the list just reminds you that it
+differs.
 
 ---
 

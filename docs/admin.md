@@ -293,7 +293,7 @@ When an `Admin.TABLE` and an `Admin.IMPORT` share the same `group`, the table to
 
 ## 7. Built-in Login, Localhost Picker & Production Security
 
-`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (counted in `Cache` when that is a shared store; `10` attempts / `60s` from one address, `30` / 15 minutes on one account from all addresses), signed purpose-separated HttpOnly cookies, and a Sign Out button in the topbar.
+`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (counted in `Cache` when that is a shared store; `10` attempts / `60s` from one address, `20` / `300s` on one account from addresses that haven't signed in to it in the last 30 days), signed purpose-separated HttpOnly cookies, and a Sign Out button in the topbar.
 
 Credentials are verified automatically in this priority order:
 1. **Custom verifier**: `app.admin(authenticate=lambda email, password, req: ...)`
@@ -304,7 +304,7 @@ A session lasts 24 hours and follows its login: for a database account, the row 
 
 ### Localhost Quick Admin Sign-In (Development Only)
 
-When running on localhost (`127.0.0.1` / `::1`) in development (`APP_ENV != "production"`), the login screen automatically displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `("admin", "super", "superadmin", "super_admin", "owner")` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, and the endpoint is **strictly disabled in production**. It needs a local address in the browser too: `localhost`, `*.localhost`, an IP address, or a name in `allowed_hosts`. Any other name could be a website that points its own domain at your machine.
+In development, while nothing else protects the console (no `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH`, `ability`, `guard` or `authenticate`), the login screen displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `("admin", "super", "superadmin", "super_admin", "owner")` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, and the endpoint is **strictly disabled in production**. It works on your own machine only: the browser connects from a loopback address, the console is open as `localhost`, `*.localhost` or a loopback IP address, and no proxy or tunnel is in between. A name in `allowed_hosts` isn't enough: whoever reaches the console by that name (a tunnel's visitor, or a website that points its own domain at your machine) would be signed in without a password.
 
 ### Production Configuration (Fail-Closed)
 
