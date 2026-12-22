@@ -8,7 +8,6 @@ Online Explorer, bundle export/install).
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import platform
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ._net import host_name, is_local_host, is_local_visitor
 from .env import Env
 from .http.request import Request
 from .http.response import Response
@@ -32,9 +32,6 @@ SECRET_ENV_RE = re.compile(
     r"(?:SECRET|TOKEN|PASS|PWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|URL|URI|SALT|SIGNATURE|CERT|COOKIE|SESSION)",
     re.IGNORECASE,
 )
-LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-# Headers a reverse proxy adds: Studio is never served through one, even one on this machine.
-PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
 # The component graph view: one file every Lyn port carries, byte for byte
 GRAPH_JS = (Path(__file__).parent / "studio-graph.js").read_text(encoding="utf-8")
 ENV_PREFIXES = ("LYN_", "PYTHON", "FLASK_", "DJANGO_", "FASTAPI_", "UVICORN_", "PORT", "HOST")
@@ -154,31 +151,18 @@ class Studio:
         self._ui = UiStudioApi(project)
 
     def allows(self, req: Request) -> bool:
-        """Studio answers only this machine: a loopback client, a loopback (or listed) Host, and no proxy.
+        """Studio answers only this machine: a visitor at this computer (see is_local_visitor), and a loopback (or
+        listed) Host.
 
-        The Host check stops DNS rebinding (a page on evil.example whose name now points at 127.0.0.1);
-        the proxy check stops a reverse proxy on this machine from passing on requests from anywhere.
+        The Host check stops DNS rebinding: a page on evil.example whose name now points at 127.0.0.1.
         """
         cfg = self._project.config
-        try:
-            ip = ipaddress.ip_address(str(req.remote_ip).split("%", 1)[0])
-            mapped = getattr(ip, "ipv4_mapped", None)
-            loopback = ip.is_loopback or bool(mapped is not None and mapped.is_loopback)
-        except ValueError:
-            loopback = False
-        if not loopback:
-            return False
-        if any(req.header(h) for h in PROXY_HEADERS):
+        if not is_local_visitor(req):
             return False
         host = req.header("host").strip().lower()
         if not host:
             return True
-        if host.startswith("["):
-            hostname = host[1 : host.find("]")] if "]" in host else host
-        else:
-            hostname = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
-        allowed = LOOPBACK_HOSTS | {h.strip().lower() for h in cfg.studio_hosts}
-        if not (hostname in allowed or hostname.endswith(".localhost")):
+        if not is_local_host(host) and host_name(host) not in {h.strip().lower() for h in cfg.studio_hosts}:
             return False
         # Another site's page (a cross-site Origin or Sec-Fetch-Site) never reaches Studio, even with a loopback Host.
         site = req.header("sec-fetch-site").strip().lower()

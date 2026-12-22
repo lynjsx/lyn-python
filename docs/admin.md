@@ -304,7 +304,17 @@ A session lasts 24 hours and follows its login: for a database account, the row 
 
 ### Localhost Quick Admin Sign-In (Development Only)
 
-When running on localhost (`127.0.0.1` / `::1`) in development (`APP_ENV != "production"`), the login screen automatically displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `("admin", "super", "superadmin", "super_admin", "owner")` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, and the endpoint is **strictly disabled in production**. It needs a local address in the browser too: `localhost`, `*.localhost`, an IP address, or a name in `allowed_hosts`. Any other name could be a website that points its own domain at your machine.
+In development, while nothing else protects the console (no `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH`, `ability`, `guard` or `authenticate`), the login screen displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `("admin", "super", "superadmin", "super_admin", "owner")` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, and the endpoint is **strictly disabled in production**.
+
+It asks for no password, so it is only for you, at this computer:
+
+- The address in the browser has to be `localhost`, `*.localhost` or a loopback address (`127.0.0.1`, `[::1]`). A name in `LYN_ADMIN_HOSTS` or `allowed_hosts` doesn't count: whoever reaches the console by that name (a tunnel's visitor, or a website that points its own domain at your machine) would be signed in without a password.
+- Visitors of a tunnel or proxy that says who it connects for (ngrok and cloudflared do) don't get it, though it connects from `127.0.0.1` too: the address it passes on isn't this computer's. The same goes for the whole console while nothing protects it. The rule is [Lyn Studio's](studio-lsp-testing.md#lyn-studio-_lynstudio).
+- Its session works at this computer only, and ends once a password or another access rule is set.
+
+To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`, and the tunnel's name in `LYN_ADMIN_HOSTS`: under `lynpy serve`, a password doesn't open the console at names you didn't list.
+
+**What passes on no address opens the console to everyone it lets in**: `ssh -R`, `ngrok tcp`, or nginx with only `proxy_pass`. Lyn can't tell their visitors from you. [Lyn Studio](studio-lsp-testing.md#lyn-studio-_lynstudio) has the lines a proxy on your own computer needs.
 
 ### Production Configuration (Fail-Closed)
 
