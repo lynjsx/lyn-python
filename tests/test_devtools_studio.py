@@ -700,6 +700,18 @@ class MigrationsTest(StudioCase):
         out = together(*[lambda: Migrator(Connection(path=path)).rollback(folder)] * 2)
         self.assertEqual(sorted(n for o in out for n in o), ["001_notes", "002_more"], out)
 
+    def test_another_process_came_first(self) -> None:
+        """Between the list of what ran and the transaction of one migration another process may have done or undone it."""
+        for rel, text in self.FILES.items():
+            self.write(rel, text)
+        db, folder = Connection(path=os.path.join(self.root, "app.sqlite")), os.path.join(self.root, "database", "migrations")
+        with patch.object(Migrator, "_applied", lambda _self, _name: True):
+            self.assertEqual((Migrator(db).run_dir(folder), db.tables()), ([], ["_lyn_migrations"]))
+        self.assertEqual(Migrator(db).run_dir(folder), ["001_notes", "002_more"])
+        with patch.object(Migrator, "_applied", lambda _self, _name: False):
+            self.assertEqual((Migrator(db).rollback(folder), len(db.tables())), ([], 3))
+        self.assertEqual(Migrator(db).rollback(folder), ["002_more", "001_notes"])
+
     def test_a_server_holds_its_own_lock(self) -> None:
         said: list[str] = []
         answer: dict[str, Any] = {"got": 1}

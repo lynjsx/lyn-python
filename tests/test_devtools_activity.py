@@ -483,6 +483,13 @@ class SchedulesTest(ActivityCase):
             self.write("go", "")
             self.until(lambda: not answers())
 
+    def test_an_answer_file_that_is_gone_already(self) -> None:
+        """Another process of the app cleans up what is left too."""
+        path = self.write("answer.json", "{}")
+        for _ in range(2):
+            task_runs._remove(path)
+            self.assertFalse(os.path.exists(path))
+
     def test_a_process_that_can_not_be_started(self) -> None:
         for where, error in (("python", lambda: "/no/such/python"), ("private_temp", self.raises(PermissionError("somebody else's")))):
             with patch.object(task_runs, where, error):
