@@ -8,6 +8,7 @@ import json
 import os
 import time
 from typing import Any
+from unittest.mock import patch
 
 from devtools_base import PASSWORD, DevtoolsCase, call, cookies, data
 from lyn import App, Auth, Cache, Db
@@ -234,6 +235,9 @@ class PasswordSignInTest(Base):
 
     def test_a_shared_cache_keeps_the_limits_for_all_processes(self) -> None:
         Cache.use(FileStore(self.folder()))
+        key = patch.object(Cache, "_limit_key", lambda key, per: f"{key}:{per}")  # (a window that doesn't end during the test)
+        key.start()
+        self.addCleanup(key.stop)
         app = self.console(("Root", "admin"), ability="admin")
         Auth.define_gate("admin", lambda u: u["role"] == "admin")
         self.assertEqual(self.sign_in(app, peer="198.51.100.1").status, 200)
