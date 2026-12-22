@@ -288,7 +288,10 @@ class SchedulesTest(ActivityCase):
         self.st = self.keeping(self.tasks_app)
 
     def tearDown(self) -> None:
-        self.write("go", "")  # no task outlives its test
+        self.write("go", "")  # no task outlives its test: it writes in the folder that goes now
+        for thread in threading.enumerate():
+            if thread.name == "lyn-task-run":  # (waits for the end of a task's process)
+                thread.join(20)
 
     def notes(self) -> list[str]:
         path = os.path.join(self.root, "notes")
