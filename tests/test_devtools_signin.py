@@ -361,6 +361,8 @@ class AccessControlTest(Base):
             ("POST", "rbac/roles", {"name": "Mine", "permissions": ["tickets.read|users.delete"]}),
             ("POST", "rbac/roles", {"id": self.owner["id"], "name": "Mine", "permissions": []}),
             ("DELETE", "rbac/roles", {"id": self.owner["id"]}),
+            ("DELETE", "rbac/roles", {"id": 999}),
+            ("DELETE", "rbac/groups", {"id": 999}),
             ("POST", "rbac/groups", {"name": "Mine", "roleIds": [self.owner["id"]], "memberIds": [2]}),
             ("POST", "rbac/groups", {"id": group["id"], "name": "Mine", "memberIds": [2]}),
             ("DELETE", "rbac/groups", {"id": group["id"]}),

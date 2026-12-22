@@ -173,14 +173,19 @@ def select(conn: Any, sql: str) -> list[dict[str, Any]]:
         if conn.in_transaction() or conn.dialect not in ("postgres", "mysql"):
             return conn.query(sql)
         cur = conn.native.cursor()
+        explicit = conn._driver_autocommit()
         try:
             if conn.dialect == "mysql":
                 cur.execute("START TRANSACTION READ ONLY")
-            elif conn._driver_autocommit():
+            elif explicit:
                 cur.execute("BEGIN READ ONLY")
             else:
                 cur.execute("SET TRANSACTION READ ONLY")  # the first statement of the transaction the driver opened
             cur.execute(sql)
             return conn._rows(cur)
         finally:
-            conn.native.rollback()
+            if explicit:
+                # psycopg2's rollback() does nothing in autocommit mode: the app's connection would stay read-only
+                conn.native.cursor().execute("ROLLBACK")
+            else:
+                conn.native.rollback()

@@ -3,7 +3,7 @@
     python -I -B _demo_child.py <folder that holds the lyn package> <the demo's own folder>
 
 A demo is somebody else's code. This process has none of the app's environment, a time and memory limit, and a folder
-of its own; `_confine` keeps the demo from opening other files, the network and other programs. (An audit hook is no
+of its own; the hook of `_confine` keeps the demo from opening other files, the network and other programs. (An audit hook is no
 sandbox against code written to break out of it: a demo is still code you run, and it runs only when asked for.) The answer is one line of JSON on the standard output: {"html"} or {"error"}.
 """
 
@@ -14,7 +14,7 @@ import json
 import os
 import re
 import sys
-from typing import Any
+from typing import Any, Callable
 
 SECONDS = 10
 _REFUSED = (
@@ -41,9 +41,9 @@ def _limits() -> None:
             pass
 
 
-def _confine(own: str, package: str) -> None:
-    """From here on this process reads its own folder, Python's libraries and Lyn, writes its own folder only, and
-    neither talks to the network nor starts programs."""
+def _confine(own: str, package: str) -> Callable[[str, tuple[Any, ...]], None]:
+    """The audit hook under which this process reads its own folder, Python's libraries and Lyn, writes its own folder
+    only, and neither talks to the network nor starts programs."""
     here = os.path.realpath(own)
     readable = [here, os.path.realpath(package), *(os.path.realpath(p) for p in {sys.prefix, sys.base_prefix, sys.exec_prefix})]
     readable += [os.path.realpath(p) for p in sys.path if p and os.path.basename(os.path.normpath(p)) != "lyn"]
@@ -68,7 +68,7 @@ def _confine(own: str, package: str) -> None:
         elif event in _NEW_FILES and any(isinstance(a, (str, bytes, os.PathLike)) and not inside(a, [here]) for a in args[:2]):
             raise PermissionError("A demo can't change files outside its folder")
 
-    sys.addaudithook(hook)
+    return hook
 
 
 def _render(folder: str) -> str:
@@ -96,7 +96,7 @@ def main(root: str, folder: str) -> None:
     sys.path.insert(0, root)
     import lyn.http.app  # noqa: F401 (before the folder of an app that vendors lyn stops being readable)
 
-    _confine(folder, os.path.join(root, "lyn"))
+    sys.addaudithook(_confine(folder, os.path.join(root, "lyn")))  # stays for good
     try:
         out = {"html": _render(folder)}
     except BaseException as exc:

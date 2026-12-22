@@ -48,10 +48,7 @@ def _decorators(node: Any) -> list[str]:
         name = head.id if isinstance(head, ast.Name) else head.attr if isinstance(head, ast.Attribute) else ""
         if name in _NOT_RULES:
             continue
-        try:
-            out.append("@" + ast.unparse(dec))
-        except Exception:
-            out.append("@" + (name or "?"))
+        out.append("@" + ast.unparse(dec))
     return out
 
 

@@ -278,12 +278,14 @@ class SqlGuardTest(StudioCase):
                 driver = Driver()
                 driver.autocommit = autocommit
                 conn = Connection(native=driver, dialect=dialect, paramstyle="format")
+                # A driver in autocommit mode ignores rollback(): the statement itself has to end the transaction
+                end = "ROLLBACK" if autocommit else "rollback"
                 self.assertEqual(sql_guard.select(conn, "SELECT 1"), [{"n": 1}])
-                self.assertEqual(said, [begin, "SELECT 1", "rollback"])
+                self.assertEqual(said, [begin, "SELECT 1", end])
                 said.clear()
                 with self.assertRaises(RuntimeError):
                     sql_guard.select(conn, "SELECT boom")
-                self.assertEqual(said[-1], "rollback")
+                self.assertEqual(said[-1], end)
 
 
 class ImpersonationTest(StudioCase):
