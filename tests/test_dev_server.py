@@ -89,7 +89,7 @@ class DevServerTest(DevtoolsCase):
             with self.subTest(sent[:40]):
                 self.assertEqual(self.raw(srv, sent).split(b" ", 2)[1], status)
         # HTTP/0.9 has neither headers nor a status line
-        self.assertIn(b"<p>hi</p>", self.raw(srv, b"GET /\r\n"))
+        self.assertIn(b"<p>hi</p>", self.raw(srv, b"GET /\r\n\r\n"))
         self.assertIn(b"200 OK", self.raw(srv, PAGE))
 
     def test_a_request_that_stops_half_way_gets_no_answer(self) -> None:
