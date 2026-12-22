@@ -34,23 +34,21 @@ import uuid
 from typing import Any, Callable
 from urllib.parse import quote, unquote, urlsplit
 
+from ._masking import message
+from .activity_store import ActivityStore
+from ._sql_columns import ANY, placeholder_columns
 from ._net import host_name, is_local_visitor, is_loopback, remote_header
-from .env import Env
+from .env import MASK, Env
 from .http.request import Request
 from .http.response import Response
 from .port_info import read_ui_file
 
-SECRET_ENV_RE = re.compile(
-    r"(?:SECRET|TOKEN|PASS|PWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|URL|URI|SALT|SIGNATURE|CERT|COOKIE|SESSION)",
-    re.IGNORECASE,
-)
 SECRET_COLUMN_RE = re.compile(r"passw|secret|token|api_?key|salt|otp", re.IGNORECASE)
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 ENV_PREFIXES = ("LYN_", "PYTHON", "FLASK_", "DJANGO_", "FASTAPI_", "UVICORN_", "PORT", "HOST")
 HOSTS_ENV = "LYN_STUDIO_HOSTS"
 HEADER = "x-lyn-studio"
 PREFIX = "/_lyn/studio"
-MASK = "••••••••"
 log = logging.getLogger("lyn.studio")
 
 
@@ -331,44 +329,17 @@ class RequestProfiler:
 
     def _redact_query(self, q: dict[str, Any], found: set[str]) -> dict[str, Any]:
         bindings = list(q.get("bindings") or [])
-        columns = self._placeholder_columns(str(q.get("sql") or ""))
+        columns = placeholder_columns(str(q.get("sql") or ""))
+        if len(columns) != len(bindings):
+            columns = [ANY] * len(bindings)  # it wasn't read as the database reads it
         out = []
-        for i, value in enumerate(bindings):
-            column = columns[i] if i < len(columns) else None
+        for value, column in zip(bindings, columns):
+            is_text = isinstance(value, (str, bytes, bytearray, memoryview))
             sensitive = (column is not None and self.is_sensitive_key(column)) or (
-                isinstance(value, str) and (value in found or bool(self._HASH_RE.match(value)))
+                is_text and (column == ANY or value in found or (isinstance(value, str) and bool(self._HASH_RE.match(value))))
             )
             out.append(MASK if sensitive else json_safe(value))
         return {**q, "bindings": out}
-
-    @staticmethod
-    def _placeholder_columns(sql: str) -> list[str | None]:
-        """The column each positional `?` of `sql` is compared with or inserted into, in order (None when unknown)."""
-        plain = re.sub(r"'(?:[^']|'')*'", "''", sql)
-        insert_cols: list[str] = []
-        m = re.match(r"^\s*INSERT\s+INTO\s+\S+\s*\(([^)]*)\)\s*VALUES", plain, re.IGNORECASE)
-        if m:
-            insert_cols = [c.strip(" \t\n\"`[]") for c in m.group(1).split(",")]
-        values_at = plain.upper().find("VALUES") if insert_cols else -1
-        cols: list[str | None] = []
-        for at in [i for i, c in enumerate(plain) if c == "?"]:
-            before = plain[:at]
-            column: str | None = None
-            if values_at >= 0 and at > values_at and not re.search(
-                r"\b(ON\s+(DUPLICATE|CONFLICT)|RETURNING)\b", before[values_at:], re.IGNORECASE
-            ):
-                row = before[before.rfind("(") :]
-                n = row.count("?")
-                column = insert_cols[n] if n < len(insert_cols) else None
-            else:
-                c = re.search(
-                    r"([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?\s*(=|<>|!=|<=|>=|<|>|\bLIKE|\bIN\s*\((?:\s*\?\s*,)*)\s*$",
-                    before[-80:],
-                    re.IGNORECASE,
-                )
-                column = c.group(1) if c else None
-            cols.append(column)
-        return cols
 
     @classmethod
     def _preview(cls, raw: bytes, ctype: str) -> Any:
@@ -574,6 +545,7 @@ class Studio:
         refused = self.refuse_request(req)
         if refused is not None:
             return refused
+        ActivityStore(self._project.config.cache_path).renew()  # Studio is in use: mails and runs are kept for it
         base = self._project.config.studio_path.rstrip("/")
         sub = req.path[len(base) :] if req.path.startswith(base) else req.path
         if sub in ("", "/"):
@@ -623,6 +595,14 @@ class Studio:
             "queue/work": (M, api.queue_work),
             "queue/retry": (M, api.queue_retry),
             "queue/forget": (M, api.queue_forget),
+            "db/connections": (R, api.db_connections),
+            "live": (C, api.live),
+            "live/send": (M, api.live_send),
+            "schedules": (R, api.schedules),
+            "schedules/run": (M, api.schedules_run),
+            "mail": (C, api.mail),
+            "mail/message": (C, api.mail_message),
+            "mail/clear": (M, api.mail_clear),
             "cache": (R, api.cache),
             "cache/forget": (M, api.cache_forget),
             "cache/flush": (M, api.cache_flush),
@@ -662,13 +642,13 @@ class Studio:
                 raise StudioError("Send a JSON object", 400)
             out = fn(req)
         except StudioError as exc:
-            return _err(str(exc), exc.status)
+            return _err(message(exc), exc.status)
         except Exception as exc:
             from .errors import RpcError
 
             if isinstance(exc, RpcError):
-                return _err(str(exc), exc.status)
-            return _err(f"{type(exc).__name__}: {exc}" if not str(exc) else str(exc), 500)
+                return _err(message(exc), exc.status)
+            return _err(message(exc) or type(exc).__name__, 500)
         if isinstance(out, Response):
             out.headers.setdefault("cache-control", "no-store")
             return out

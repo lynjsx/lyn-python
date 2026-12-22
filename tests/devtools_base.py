@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import patch
 
 from lyn import App, Auth, Cache, Config, Db, LiveHub, Mail, Middleware, OAuth, Project, Queue, Schedule, Service, Storage
+from lyn.activity_store import ActivityStore
 from lyn.admin import Admin
 from lyn.admin_panel import AdminPanel
 from lyn.env import Env
@@ -51,6 +52,7 @@ class DevtoolsCase(unittest.TestCase):
     def reset() -> None:
         for part in (Db, Auth, Queue, Cache, Admin, Permissions, LiveHub, Mail, Middleware, OAuth, Schedule, Service, Storage):
             part.reset()
+        ActivityStore.keep_in(None)
         Env.reset_loaded()
         AdminPanel.reset_login_limiter()
 
@@ -65,6 +67,11 @@ class DevtoolsCase(unittest.TestCase):
         with open(path, "wb") as fh:
             fh.write(text if isinstance(text, bytes) else text.encode("utf-8"))
         return path
+
+    @staticmethod
+    def read(path: str) -> str:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
 
     def app(self, lyn_json: Any = None, *, files: dict[str, str] | None = None, hot: bool = True) -> App:
         """An app in self.root, as `lynpy serve` runs it."""
@@ -90,8 +97,9 @@ class DevtoolsCase(unittest.TestCase):
 
 
 def measure_demos(test: unittest.TestCase) -> None:
-    """Under coverage.py, measures the processes demos run in too. They get none of this one's environment and write only
-    in their own folder, so the measuring is asked for there, and what it wrote is taken out before the folder goes."""
+    """Under coverage.py, measures the processes demos run in too. They get none of this one's environment and can't write,
+    so here they run without the system's sandbox and may write in their own folder; what the measuring wrote there is
+    taken out before the folder goes. (Without coverage.py, as in most of CI's jobs, demos run as they do for people.)"""
     from lyn.ui import studio
 
     module = sys.modules.get("coverage")
@@ -106,12 +114,17 @@ def measure_demos(test: unittest.TestCase) -> None:
         config.data_file = os.path.join(folder, ".coverage")
         return {**env(folder), "COVERAGE_PROCESS_CONFIG": config.serialize()}
 
+    def command(folder: str) -> list[str]:
+        ui = os.path.dirname(studio.__file__)
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import _demo_child as c; sys.path.pop(0); c.main(*sys.argv[2:], writes=True)"
+        return [sys.executable, "-I", "-B", "-c", code, ui, os.path.dirname(os.path.dirname(ui)), folder]
+
     def remove(folder: str, **options: Any) -> None:
         for file in glob.glob(os.path.join(glob.escape(folder), ".coverage.*")):
             shutil.move(file, kept)
         rmtree(folder, **options)
 
-    for change in (patch.object(studio, "_demo_env", demo_env), patch.object(studio.shutil, "rmtree", remove)):
+    for change in (patch.object(studio, "_demo_env", demo_env), patch.object(studio, "_demo_command", command), patch.object(studio.shutil, "rmtree", remove)):
         change.start()
         test.addCleanup(change.stop)
 

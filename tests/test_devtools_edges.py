@@ -97,17 +97,22 @@ class DemoRulesTest(DevtoolsCase):
         own, package = self.folder(), os.path.dirname(os.path.abspath(studio_module.__file__))
         outside = self.write("secret", "x")
         hook = _demo_child._confine(own, package)
+        writes = (
+            ("open", (os.path.join(own, "a"), "w", 0)), ("open", (os.path.join(own, "a").encode(), None, os.O_RDWR | os.O_CREAT)), ("open", (os.path.join(own, "a"), "r+", 0)),
+        )  # fmt: skip
         for event, args in (
-            ("open", (os.path.join(own, "a"), "w", 0)), ("open", (os.path.join(own, "a").encode(), None, os.O_RDWR | os.O_CREAT)), ("open", (os.path.join(package, "studio.py"), "r", 0)),
-            ("open", (3, "r", 0)), ("open", (os.devnull, "r", 0)), ("os.listdir", (own,)), ("os.scandir", (package,)), ("os.mkdir", (os.path.join(own, "b"), 511, -1)),
-            ("os.rename", (os.path.join(own, "a"), os.path.join(own, "b"), -1, -1)), ("sqlite3.connect", (os.path.join(own, "x.sqlite"),)), ("compile", (None, "x")), ("import", ("json",)),
+            ("open", (os.path.join(own, "a"), "r", 0)), ("open", (os.path.join(package, "studio.py"), "r", 0)), ("open", (3, "w", 0)), ("open", (os.devnull, "r", 0)),
+            ("os.listdir", (own,)), ("os.scandir", (package,)), ("compile", (None, "x")), ("import", ("json",)),
         ):  # fmt: skip
             hook(event, args)
+        for event, args in writes:
+            _demo_child._confine(own, package, writes=True)(event, args)  # (only the tests that measure Lyn's code)
         for event, args in (
+            *writes,
             ("open", (outside, "r", 0)), ("open", (outside, None, os.O_RDONLY)), ("open", (os.path.join(package, "studio.py"), "a", 0)), ("open", (os.path.join(package, "studio.py"), None, os.O_WRONLY)),
-            ("open", (os.path.join(own, "..", os.path.basename(own) + "x"), "r", 0)), ("open", (own + "x", "w", 0)), ("os.listdir", (self.root,)), ("os.scandir", ("/",)), ("os.mkdir", (os.path.join(self.root, "b"), 511, -1)),
-            ("os.rename", (os.path.join(own, "a"), os.path.join(self.root, "b"), -1, -1)), ("sqlite3.connect", (outside,)), ("socket.connect", (None, ("127.0.0.1", 80))), ("socket.getaddrinfo", ("x", 80)),
-            ("subprocess.Popen", ("id", [], None, None)), ("os.system", ("id",)), ("os.spawnv", (0, "x")), ("os.fork", ()), ("os.kill", (1, 9)), ("ctypes.dlopen", ("x",)),
+            ("open", (os.path.join(own, "..", os.path.basename(own) + "x"), "r", 0)), ("open", (own + "x", "w", 0)), ("os.listdir", (self.root,)), ("os.scandir", ("/",)), ("os.mkdir", (os.path.join(own, "b"), 511, -1)),
+            ("os.rename", (os.path.join(own, "a"), os.path.join(own, "b"), -1, -1)), ("os.remove", (os.path.join(own, "a"), -1)), ("sqlite3.connect", (os.path.join(own, "x.sqlite"),)), ("socket.connect", (None, ("127.0.0.1", 80))), ("socket.getaddrinfo", ("x", 80)),
+            ("subprocess.Popen", ("id", [], None, None)), ("os.system", ("id",)), ("os.spawnv", (0, "x")), ("os.fork", ()), ("os.kill", (1, 9)), ("ctypes.dlopen", ("x",)), ("ctypes.dlsym", (None, "x")),
         ):  # fmt: skip
             with self.subTest(event, args=args), self.assertRaises(PermissionError):
                 hook(event, args)

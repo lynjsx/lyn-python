@@ -18,9 +18,9 @@ import sys
 import tempfile
 import threading
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Iterable, Iterator
 
-from ..runtime.browser_runtime import BrowserRuntime
+from ..runtime.browser_runtime import DIST_DIR, BrowserRuntime
 from .kit import EXTENSION, UiError, UiKit
 
 DEMOS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demos")
@@ -44,7 +44,32 @@ def builtin_demo_source(name: str) -> str | None:
 def _demo_command(folder: str) -> list[str]:
     package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     child = os.path.join(package, "ui", "_demo_child.py")
-    return [sys.executable, "-I", "-B", child, os.path.dirname(package), folder]
+    return [*_mac_sandbox(folder), sys.executable, "-I", "-B", child, os.path.dirname(package), folder]
+
+
+def _mac_sandbox(folder: str, platform: str = sys.platform, program: str = "/usr/bin/sandbox-exec") -> list[str]:
+    """The start of the command that puts a demo in macOS's own sandbox; elsewhere nothing."""
+    if platform != "darwin" or not os.access(program, os.X_OK):
+        return []
+    package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    python = {os.path.realpath(p) for p in (sys.executable, os.path.join(sys.base_prefix, "Resources/Python.app/Contents/MacOS/Python"))}
+    read = ["/System", "/usr", "/opt", "/Library/Apple", "/private/etc/localtime", "/private/var/db/timezone", "/dev", "/nix/store"]
+    read += [os.path.realpath(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, package, DIST_DIR)]
+
+    def each(kind: str, paths: Iterable[str]) -> str:
+        return " ".join(f'({kind} "' + p.replace("\\", "\\\\").replace('"', '\\"') + '")' for p in sorted(set(paths)) if p != os.sep)
+
+    return [program, "-p", f"""(version 1)
+        (allow default)
+        (deny network*)
+        (deny process-fork)
+        (deny process-exec*)
+        (allow process-exec* {each("literal", python)})
+        (deny file-write*)
+        (allow file-write* (literal "/dev/null"))
+        (deny file-read-data)
+        (allow file-read-data (literal "/") {each("literal", [os.path.dirname(os.path.realpath(package))])} {each("subpath", [*read, folder])})
+        (deny file-map-executable {each("subpath", [folder])})"""]
 
 
 def _demo_env(folder: str) -> dict[str, str]:

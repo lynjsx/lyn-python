@@ -397,6 +397,10 @@ class QueueManager:
                     removed += self._remove(rec["id"])
         return removed
 
+    def store_is_there(self) -> tuple[bool, bool]:
+        """For Studio: whether the jobs' store is connected, and whether it is made. (Asking makes nothing.)"""
+        return True, True
+
     def records(self) -> list[dict[str, Any]]:
         """Every job the store has, oldest first (copies): what Lyn Studio's Queue view shows."""
         with self._guard:
@@ -551,6 +555,13 @@ class DatabaseQueueManager(QueueManager):
         # The database keeps the steps apart. (A lock held while waiting for the connection, which a thread in a
         # transaction has when it dispatches a job, would stop both.)
         self._guard = nullcontext()  # type: ignore[assignment]
+
+    def store_is_there(self) -> tuple[bool, bool]:
+        from .db import Db
+
+        if not Db.has_connection(self._connection):
+            return False, False
+        return True, Db.connection(self._connection).has_table(self.TABLE)
 
     def _table(self) -> Any:
         from .db import Db

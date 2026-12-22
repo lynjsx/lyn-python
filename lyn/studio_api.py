@@ -6,35 +6,37 @@ POST and same origin) before it gets here; these methods only do the work and gi
 from __future__ import annotations
 
 import ast
-import functools
-import hashlib
 import json
+import logging
 import os
 import re
 import time
 from typing import Any
 
-from . import table_reader
+from . import _masking, table_reader, task_runs
+from ._masking import SECRET_ENV_RE, message
+from .activity_store import ActivityStore
 from .auth import Auth
 from .cache import Cache
 from .db import Db
-from .env import Env
-from .http.request import Request
-from .http.response import Response
+from .env import MASK, Env
+from .http.request import Request, json_depth_ok, parse_json
+from .http.response import Response, without_controls
 from .migrations import Migrator
-from .port_info import STUDIO_FEATURES, framework, read_ui_file, studio_text
+from .port_info import STUDIO_FEATURES, framework, studio_text
 from .queue import Queue
-from .studio import (
-    ENV_PREFIXES,
-    MASK,
-    SECRET_ENV_RE,
-    RequestProfiler,
-    StudioError,
-    json_safe,
-    shown_row,
-)
+from .runtime.live_hub import LiveHub
+from .runtime.live_transports import DatabaseTransport, RedisTransport
+from .studio import ENV_PREFIXES, RequestProfiler, StudioError, json_safe, shown_row
+
+log = logging.getLogger("lyn.studio")
 
 MAX_SQL_ROWS = 200
+LIVE_EVENTS = 50
+LIVE_CHANNELS = 200
+LIVE_CHANNELS_AMONG = 1000  # the newest events whose channels are listed
+LIVE_PAYLOAD_SHOWN = 8 * 1024
+LIVE_PAYLOAD_SENT = 64 * 1024
 # Decorators that aren't rules for who may call: the route is shown in its own column
 _NOT_RULES = ("route", "admin")
 _HEX_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -54,23 +56,6 @@ def _decorators(node: Any) -> list[str]:
 
 def _is_optional(param: Any) -> bool:
     return param.default_code is not None or param.kind not in ("req", "keyreq")
-
-
-def _job_number(job_id: Any) -> int:
-    """A stable number made from a job's id, for a page that sends ids back as numbers (see _page_id)."""
-    return int(hashlib.sha256(str(job_id).encode("utf-8")).hexdigest()[:12], 16)
-
-
-@functools.lru_cache(maxsize=1)
-def _page_makes_numbers() -> bool:
-    return "Number(this.dataset.id)" in read_ui_file("studio.html")
-
-
-def _page_id(job_id: Any) -> str | int:
-    """A job's id as the page gets it. lyn-python's ids are text (`job_<hex>`), and the contract allows that. But the
-    shared page's first version turns an id into a number before it sends it back to retry or forget the job: with
-    that one a stable number stands in, and as soon as the page returns ids unchanged it gets the real ones."""
-    return _job_number(job_id) if _page_makes_numbers() else str(job_id)
 
 
 class _Fields:
@@ -136,9 +121,17 @@ class StudioApi:
     def _boot(self) -> None:
         self._project.boot()
 
+    def _connection_name(self, asked: str) -> str:
+        """The connection an action is for: the default one when none is named, else one of the app's, spelled the
+        same."""
+        self._boot()
+        if asked and asked not in Db.connection_names():
+            raise StudioError(f'No connection is called "{_masking.cut(asked, 100)}"', 404)
+        return asked or "default"
+
     @staticmethod
-    def _need_db() -> None:
-        if not Db.has_connection():
+    def _need_db(name: str = "default") -> None:
+        if not Db.has_connection(name):
             raise StudioError("Database is not connected", 400)
 
     def _components_dir(self) -> str:
@@ -249,7 +242,7 @@ class StudioApi:
         pages = [
             {
                 "method": "GET",
-                "path": r.pattern,
+                "path": without_controls(r.pattern),
                 "component": r.comp_def.name,
                 "layouts": [name for _, name in r.layouts],
                 "attributes": _decorators(r.comp_def.ast_node),
@@ -402,29 +395,41 @@ class StudioApi:
 
     # --- database -----------------------------------------------------------------------------------------------
 
-    def db_tables(self, req: Request) -> dict[str, Any]:
+    def db_connections(self, req: Request) -> dict[str, Any]:
+        """The connections the app registered, by name. Opens none."""
         self._boot()
-        if not Db.has_connection():
+        drivers = Db.drivers()
+        names = sorted(drivers, key=lambda name: name != "default")  # (the others stay in their order)
+        return {
+            "default": "default" if "default" in drivers else None,
+            "connections": [{"name": name, "driver": drivers[name]} for name in names],
+        }
+
+    def db_tables(self, req: Request) -> dict[str, Any]:
+        connection = self._connection_name(req.query.get("connection", ""))
+        if not Db.has_connection(connection):
             return {"connected": False, "tables": []}
         try:
-            conn = Db.connection()
+            conn = Db.connection(connection)
             names = conn.tables()
         except Exception as exc:
             # A database that can't be reached: the page says it isn't connected, and why
-            return {"connected": False, "tables": [], "error": str(exc)}
+            return {"connected": False, "tables": [], "error": message(exc)}
         tables: list[dict[str, Any]] = []
         for name in names:
             try:
-                tables.append({"name": name, "rows": table_reader.count(conn, name), "columns": table_reader.columns(conn, name)})
+                # Only the app's main database is counted: another one may be a warehouse with billions of rows
+                rows = table_reader.count(conn, name) if connection == "default" else None
+                tables.append({"name": name, "rows": rows, "columns": table_reader.columns(conn, name)})
             except Exception as exc:
                 # One that can't be read (a virtual table without its module) doesn't take the others with it
-                tables.append({"name": name, "rows": None, "columns": [], "error": str(exc)})
+                tables.append({"name": name, "rows": None, "columns": [], "error": message(exc)})
         return {"connected": True, "driver": conn.dialect, "tables": tables}
 
     def db_rows(self, req: Request) -> dict[str, Any]:
-        self._boot()
-        self._need_db()
-        conn = Db.connection()
+        connection = self._connection_name(req.query.get("connection", ""))
+        self._need_db(connection)
+        conn = Db.connection(connection)
         table = str(req.query.get("table", ""))
         if not table or table not in conn.tables():
             raise StudioError("Unknown table", 404)
@@ -452,13 +457,13 @@ class StudioApi:
     def db_query(self, req: Request) -> dict[str, Any]:
         from . import sql_guard
 
-        self._boot()
-        self._need_db()
         data = _Fields(req)
+        connection = self._connection_name(data.text("connection"))
+        self._need_db(connection)
         sql, allow_write = data.text("sql").strip(), data.flag("allowWrite")
         if not sql:
             raise StudioError("SQL query is required", 400)
-        conn = Db.connection()
+        conn = Db.connection(connection)
         problem = sql_guard.problem(sql, conn.dialect)
         if problem is not None and not allow_write:
             raise StudioError(f'Not run, because {problem}. To run it anyway, enable "Allow write queries"', 403)
@@ -473,29 +478,32 @@ class StudioApi:
 
     # --- migrations ---------------------------------------------------------------------------------------------
 
-    def _migration_rows(self) -> list[dict[str, Any]]:
+    def _migration_rows(self, connection: str) -> list[dict[str, Any]]:
         return [
             {"migration": r["name"], "status": "ran" if r.get("applied_at") else "pending", "batch": r.get("batch"), "ran_at": r.get("applied_at")}
-            for r in Migrator().status(self._cfg.migrations_path)
+            for r in Migrator(Db.connection(connection)).status(self._cfg.migrations_path)
         ]
 
     def migrations(self, req: Request) -> dict[str, Any]:
-        self._boot()
-        if not Db.has_connection():
+        connection = self._connection_name(req.query.get("connection", ""))
+        if not Db.has_connection(connection):
             return {"connected": False, "migrations": []}
-        return {"connected": True, "directory": self._cfg.migrations_path, "migrations": self._migration_rows()}
+        rows = self._migration_rows(connection)
+        return {"connected": True, "directory": self._cfg.migrations_path, "runnable": True, "migrations": rows}
 
     def migrations_run(self, req: Request) -> dict[str, Any]:
-        self._boot()
-        self._need_db()
-        applied = Migrator().run_dir(self._cfg.migrations_path)
-        return {"ok": True, "applied": applied, "migrations": self._migration_rows()}
+        connection = self._connection_name(_Fields(req).text("connection"))
+        self._need_db(connection)
+        with Db.as_default(connection):  # what a migration doesn't name a connection for must not reach the app's main one
+            applied = Migrator(Db.connection(connection)).run_dir(self._cfg.migrations_path)
+        return {"ok": True, "applied": applied, "migrations": self._migration_rows(connection)}
 
     def migrations_rollback(self, req: Request) -> dict[str, Any]:
-        self._boot()
-        self._need_db()
-        undone = Migrator().rollback(self._cfg.migrations_path, steps=1)
-        return {"ok": True, "rolledBack": undone, "migrations": self._migration_rows()}
+        connection = self._connection_name(_Fields(req).text("connection"))
+        self._need_db(connection)
+        with Db.as_default(connection):
+            undone = Migrator(Db.connection(connection)).rollback(self._cfg.migrations_path, steps=1)
+        return {"ok": True, "rolledBack": undone, "migrations": self._migration_rows(connection)}
 
     # --- queue --------------------------------------------------------------------------------------------------
 
@@ -513,18 +521,25 @@ class StudioApi:
         }
 
     @staticmethod
+    def _masked(text: Any) -> str | None:
+        return None if text is None else _masking.secrets(str(text))
+
+    @staticmethod
     def _ts(value: Any) -> int | None:
         return int(value) if isinstance(value, (int, float)) else None
 
     def queue(self, req: Request) -> dict[str, Any]:
         self._boot()
         manager = Queue.manager()
-        records = manager.records()
+        connected, made = manager.store_is_there()
+        if not connected:
+            return {"connected": False, "initialized": False, "stats": None, "jobs": [], "failed": [], "progress": []}
+        records = manager.records() if made else []
         active = [r for r in records if r["status"] in ("queued", "running")][:50]
         failed = [r for r in records if r["status"] == "failed"][-50:]
         jobs = [
             {
-                "id": _page_id(r["id"]),
+                "id": r["id"],
                 "jobId": r["id"],
                 "queue": "default",
                 "name": r["name"],
@@ -536,20 +551,20 @@ class StudioApi:
                 "reservedAt": self._ts(r.get("lease_until")) if r["status"] == "running" else None,
                 "reservedBy": None,
                 "uniqueKey": r.get("unique_key"),
-                "lastError": r.get("error"),
+                "lastError": self._masked(r.get("error")),
                 "createdAt": self._ts(r.get("created_at")),
             }
             for r in active
         ]
         dead = [
             {
-                "id": _page_id(r["id"]),
+                "id": r["id"],
                 "jobId": r["id"],
                 "queue": "default",
                 "name": r["name"],
                 "payload": json.dumps(json_safe(r.get("payload")), ensure_ascii=False),
                 "exception_class": r.get("error_class") or "",
-                "error_message": r.get("error") or "",
+                "error_message": self._masked(r.get("error")) or "",
                 "trace": None,  # it goes to the log
                 "attempts": r.get("attempts", 0),
                 "failed_at": self._ts(manager.updated_at(r)),
@@ -563,21 +578,21 @@ class StudioApi:
                 "name": r["name"],
                 "status": r["status"],
                 "progress": r.get("percent", 0),
-                "message": r.get("message") or "",
+                "message": self._masked(r.get("message")) or "",  # (of a failed job: its error)
                 "result": json_safe(r.get("result")),
-                "error": r.get("error"),
+                "error": self._masked(r.get("error")),
                 "updatedAt": self._ts(manager.updated_at(r)),
             }
             for r in list(reversed(records))[:25]
         ]
-        return {"connected": True, "initialized": True, "stats": self._queue_stats(records), "jobs": jobs, "failed": dead, "progress": progress}
+        return {"connected": True, "initialized": made, "stats": self._queue_stats(records), "jobs": jobs, "failed": dead, "progress": progress}
 
     def _job_id(self, data: _Fields) -> str:
         want = data.id()
         if not want:
             raise StudioError("Specify a failed job id or all=true", 400)
         for r in Queue.manager().records():
-            if want == str(r["id"]) or want == _job_number(r["id"]):
+            if str(want) == str(r["id"]):
                 return str(r["id"])
         raise StudioError("No such job", 404)
 
@@ -620,7 +635,7 @@ class StudioApi:
             try:
                 out["entries"] = listing(200)
             except Exception as exc:
-                out["error"] = str(exc)
+                out["error"] = message(exc)
         return out
 
     def cache_forget(self, req: Request) -> dict[str, Any]:
@@ -634,6 +649,112 @@ class StudioApi:
         self._boot()
         return {"ok": bool(Cache.flush())}
 
+    # --- activity -----------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _transport() -> tuple[str, bool]:
+        """What the live events go through (never where it is), and whether the app's other processes see them."""
+        transport = LiveHub._transport
+        if transport is None:
+            return "memory", False
+        name = {DatabaseTransport: "database", RedisTransport: "redis"}.get(type(transport), type(transport).__name__)
+        shared = getattr(transport, "shared", None)
+        return name, bool(shared()) if callable(shared) else False
+
+    def live(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        name, shared, events, error = "custom", False, None, None
+        among: list[str] = []
+        try:
+            name, shared = self._transport()
+            if LiveHub._transport is not None and not hasattr(LiveHub._transport, "listing"):
+                error = f"{name} has no listing(), so its events can't be shown"
+            else:
+                newest, among = LiveHub.listing(LIVE_EVENTS, LIVE_CHANNELS_AMONG)
+                events = [
+                    {
+                        "id": e["id"],
+                        "channel": _masking.valid(e["channel"]),
+                        "event": None,  # events have no names here
+                        "payload": _masking.start(e["payload"], LIVE_PAYLOAD_SHOWN)[0],
+                        "createdAt": e["ts"],
+                    }
+                    for e in newest
+                ]
+        except Exception as exc:
+            error = message(exc) or type(exc).__name__
+        # Streams wait in one queue for all channels, so nobody knows how many follow one
+        channels = [{"name": c, "pattern": "*" in c, "subscribers": None} for c in dict.fromkeys([*LiveHub.channel_patterns(), *among])]
+        return {
+            "transport": name,
+            "scope": "shared" if shared else "process",
+            "history": "all",
+            "payloads": True,
+            "error": error,
+            "channels": channels[:LIVE_CHANNELS],
+            "events": events,
+        }
+
+    def live_send(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        data = _Fields(req)
+        channel, text = data.text("channel").strip(), data.text("payload")
+        if not channel:
+            raise StudioError("A channel is required", 400)
+        if "*" in channel:
+            raise StudioError(f'"{_masking.cut(channel, 100)}" stands for many channels: write the name of one', 422)
+        if len(text) > LIVE_PAYLOAD_SENT or len(text.encode("utf-8", "replace")) > LIVE_PAYLOAD_SENT:
+            raise StudioError('"payload" is longer than 64 KiB', 422)
+        try:
+            payload = parse_json(text) if text.strip(" \t\r\n") else None
+            if not json_depth_ok(payload):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise StudioError('"payload" isn\'t valid JSON', 422) from None
+        try:
+            LiveHub.notify(channel, payload)
+        except Exception:
+            log.exception("an event that Studio was to send wasn't published")
+            raise StudioError("The event wasn't published: the server's log says why", 500) from None
+        return {"ok": True, "registered": LiveHub.has_channel(channel)}
+
+    @property
+    def _activity(self) -> ActivityStore:
+        return ActivityStore(self._cfg.cache_path)
+
+    def schedules(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        return {"scope": "shared", "tasks": task_runs.listing(self._activity)}
+
+    def schedules_run(self, req: Request) -> dict[str, Any]:
+        self._boot()
+        wanted = _Fields(req).id()
+        if wanted is None:
+            raise StudioError("An id is required", 400)
+        if task_runs.find(str(wanted)) is None:
+            raise StudioError("No task has this id", 404)
+        # A worker of a WSGI or ASGI server may be the only one, and its server may end one that takes long
+        return task_runs.run_now(self._cfg.root, str(wanted), task_runs.WAIT_IN_WORKER if req.through_server else task_runs.WAIT)
+
+    _MAIL_LIST = ("sentAt", "to", "recipients", "subject", "transport", "status", "error")
+
+    def mail(self, req: Request) -> dict[str, Any]:
+        mails = self._activity.mails()
+        return {"scope": "shared", "messages": [{"id": i, **{k: m[k] for k in self._MAIL_LIST}} for i, m in mails.items()]}
+
+    def mail_message(self, req: Request) -> dict[str, Any]:
+        wanted = str(req.query.get("id", "")).strip()
+        if not wanted:
+            raise StudioError("An id is required", 400)
+        found = self._activity.mails().get(wanted)
+        if found is None:
+            raise StudioError("This mail is no longer kept", 404)
+        return {"id": wanted, **found}
+
+    def mail_clear(self, req: Request) -> dict[str, Any]:
+        self._activity.clear_mails()
+        return {"ok": True}
+
     # --- profiler & diagnostics ---------------------------------------------------------------------------------
 
     def profiler(self, req: Request) -> dict[str, Any]:
@@ -645,9 +766,14 @@ class StudioApi:
 
     def diagnostics(self, req: Request) -> dict[str, Any]:
         problems = [
-            {"message": e.raw_message, "file": self._rel(e.file), "line": e.line, "column": e.col} for e in self._project.check()
+            {"message": message(e.raw_message), "file": self._rel(e.file), "line": e.line, "column": e.col} for e in self._project.check()
         ]
-        return {"files": len(self._project._discover_files()), "problems": problems}
+        files = [self._rel(f) for f in self._project._discover_files()]
+        errors = dict.fromkeys(files, 0)
+        for p in problems:
+            errors[p["file"]] = errors.get(p["file"], 0) + 1  # (one that isn't checked by itself too: the bootstrap file)
+        checked = [{"file": f, "errors": n, "warnings": 0} for f, n in sorted(errors.items(), key=lambda e: (-e[1], e[0]))]
+        return {"files": len(files), "checked": checked, "problems": problems}
 
     # --- UI & generator -----------------------------------------------------------------------------------------
 

@@ -2,7 +2,8 @@
 hears the others' events: web workers, `lynpy queue:work`, cron scripts.
 
 A transport has `publish(channel, payload, ts) -> id`, `cursor()`, `since(after, channels, upto=None, limit=...)` (all
-channels when None) and `recent(limit)`; ids only ever grow.
+channels when None) and `recent(limit)`; ids only ever grow. Studio's Live Hub also asks for `listing(events, among)`: the
+newest `events` events, each payload as the start of its JSON text, and the channels of the newest `among`.
 """
 
 from __future__ import annotations
@@ -21,6 +22,25 @@ def _decode(text: Any) -> Any:
         return None if text in (None, "") else json.loads(text)
     except (TypeError, ValueError):
         return None
+
+
+# More of an event's payload than this isn't read for Studio, which shows less
+LISTED_TEXT = 9 * 1024
+
+
+def listed_text(payload: Any) -> str:
+    """The start of a payload's JSON text, for Studio."""
+    return json_dumps(payload, ensure_ascii=False)[:LISTED_TEXT]
+
+
+def _listed_row(text: Any) -> str:
+    """The same of a text as the table has it: with its letters instead of `\\u00e9`, unless it was cut."""
+    if text is None or len(str(text)) >= LISTED_TEXT:
+        return "null" if text is None else str(text)
+    try:
+        return listed_text(json.loads(text))
+    except (TypeError, ValueError):
+        return str(text)
 
 
 class DatabaseTransport:
@@ -83,6 +103,31 @@ class DatabaseTransport:
     def recent(self, limit: int) -> list[Event]:
         return [self._event(r) for r in self._conn().table(self.TABLE).order_by("id", "desc").limit(limit).get()]
 
+    def shared(self) -> bool:
+        """Whether other processes see the same events: not in a SQLite database that is in this one's memory."""
+        from ..db import Db
+
+        conn = Db.connection(self._name)
+        return conn.native is not None or conn.path != ":memory:"
+
+    def listing(self, events: int, among: int) -> tuple[list[Event], list[str]]:
+        """Makes nothing: without the table there are no events."""
+        from ..db import Db
+
+        conn = Db.connection(self._name)
+        if not conn.has_table(self.TABLE):
+            return [], []
+        table = conn.quote_ident(self.TABLE)
+        rows = conn.query(
+            f"SELECT id, channel, SUBSTR(payload, 1, {LISTED_TEXT}) AS payload, created_at FROM {table} ORDER BY id DESC LIMIT {int(events)}"
+        )
+        names = conn.query(f"SELECT channel FROM {table} ORDER BY id DESC LIMIT {int(among)}")
+        found = [
+            {"id": int(r["id"]), "channel": str(r["channel"]), "payload": _listed_row(r["payload"]), "ts": int(r["created_at"])}
+            for r in rows
+        ]
+        return found, [str(r["channel"]) for r in names]
+
     @staticmethod
     def _event(row: dict[str, Any]) -> Event:
         return {"id": int(row["id"]), "channel": str(row["channel"]), "payload": _decode(row["payload"]), "ts": int(row["created_at"])}
@@ -120,6 +165,13 @@ class RedisTransport:
 
     def recent(self, limit: int) -> list[Event]:
         return [self._event(r) for r in self._store.command("ZREVRANGE", self._events_key, "0", str(int(limit) - 1)) or []]
+
+    def shared(self) -> bool:
+        return True
+
+    def listing(self, events: int, among: int) -> tuple[list[Event], list[str]]:
+        found = self.recent(among)
+        return [{**e, "payload": listed_text(e["payload"])} for e in found[:events]], [e["channel"] for e in found]
 
     @staticmethod
     def _event(text: str) -> Event:

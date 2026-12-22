@@ -515,7 +515,7 @@ class Project:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             return Connection(path=path, wal=True, foreign_keys=True)
 
-        Db.register(open_default)
+        Db.register(open_default, dialect="sqlite")
 
     def _reread_bootstrap_setting(self) -> None:
         """Takes up a changed `bootstrap` key from lyn.json (the first look only notes the file's stamp)."""

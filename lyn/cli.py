@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
+from . import task_runs
+from .activity_store import ActivityStore
 from .compiler.file_compiler import FileCompiler
 from .config import Config, ConfigError
 from .db import Db, DbError
@@ -75,7 +77,7 @@ class Cli:
         "queue:status": {"json": False},
         "queue:failed": {"json": False},
         "queue:retry": {"all": False},
-        "schedule:run": {},
+        "schedule:run": {"studio": True},
         "schedule:work": {},
         "schedule:list": {},
         "ui:list": {"json": False},
@@ -216,6 +218,11 @@ class Cli:
             print(str(exc), file=sys.stderr)
             print("Fix it and run lynpy serve again (lynpy check lists every problem).", file=sys.stderr)
             return 1
+        ActivityStore.keep_in(app.project.config.cache_path)
+        if app.project.config.studio_enabled():
+            activity = ActivityStore(app.project.config.cache_path)
+            activity.renew()
+            activity.prune_mails()
         if split_role:
             print(f"Lyn split service role: {split_role}")
         stop_on_signals()
@@ -393,9 +400,16 @@ class Cli:
 
     # --- queue and schedule ------------------------------------------------------
 
+    @staticmethod
+    def _worker(target: str) -> Project:
+        """The app, in a process that sends its mails and runs its tasks: in development, Studio's list has them."""
+        project = Project.from_config(target)
+        ActivityStore.keep_in(project.config.cache_path)
+        return project
+
     def _cmd_queue_work(self) -> int:
         target, _, opts = self._target()
-        Project.from_config(target)
+        self._worker(target)
         if opts.get("once"):
             print(f"Processed {len(Queue.work_all())} job(s).")
             return 0
@@ -454,15 +468,18 @@ class Cli:
         return 0
 
     def _cmd_schedule_run(self) -> int:
-        target, _, _opts = self._target()
-        Project.from_config(target)
+        target, _, opts = self._target()
+        self._worker(target)
+        if "studio" in opts:  # Studio's Run now: one task, and the file its id is in
+            task_runs.child(target, str(opts["studio"]))
+            return 0
         ran = Schedule.run_due()
         print("No scheduled tasks due." if not ran else f"Ran scheduled task(s): {', '.join(ran)}")
         return 0
 
     def _cmd_schedule_work(self) -> int:
         target, _, _opts = self._target()
-        Project.from_config(target)
+        self._worker(target)
         print(f"Lyn Python scheduler started: {len(Schedule.tasks())} task(s), checked every minute (Ctrl+C to stop)...", flush=True)
         with self._stopping() as stopping:
             Schedule.work(stop=stopping.is_set, sleep=stopping.wait)

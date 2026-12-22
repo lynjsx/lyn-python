@@ -447,8 +447,6 @@ class ImpersonationTest(StudioCase):
 
 
 class QueueTest(StudioCase):
-    PAGE_TODAY = 'queueRetry(Number(this.dataset.id))'
-
     def store(self, kind: str) -> None:
         if kind == "folder":
             Queue.use_directory(self.folder())
@@ -515,34 +513,17 @@ class QueueTest(StudioCase):
             self.assertEqual((manager.records()[0]["status"], manager.updated_at(manager.records()[0])), ("completed", 1060))
 
     def test_ids_go_back_as_they_came(self) -> None:
-        """Today's shared page turns an id into a number before it sends it back; the corrected one doesn't."""
-        for numbers in (True, False):
-            for kind in ("memory", "database"):
-                with self.subTest(kind, numbers=numbers), patch.object(studio_api, "_page_makes_numbers", lambda: numbers):
-                    self.reset()
-                    self.store(kind)
-                    first, second = self.fail_one(), self.fail_one()
-                    st = self.studio()
-                    shown = {f["jobId"]: f["id"] for f in st.get("queue")["failed"]}
-                    self.assertEqual(shown[first] == first, not numbers)
-                    if numbers:
-                        self.assertTrue(all(0 < n < 2**53 for n in shown.values()))
-                    status, out = st.post("queue/retry", {"id": shown[first]})
-                    self.assertEqual((status, out["retried"], out["jobId"], out["stats"]["failed"], out["stats"]["pending"]), (200, 1, first, 1, 1))
-                    self.assertEqual(st.post("queue/forget", {"id": shown[second]})[1]["removed"], 1)
-                    self.assertEqual(st.post("queue/forget", {"id": shown[second]})[0], 404)
-
-    def test_the_real_id_is_taken_with_either_page(self) -> None:
-        job = self.fail_one()
-        self.assertEqual(self.studio().post("queue/retry", {"id": job})[1]["retried"], 1)
-
-    def test_the_page_decides_which_ids_it_gets(self) -> None:
-        for page, numbers in ((self.PAGE_TODAY.replace("queueRetry", "x"), True), ("queueRetry(this.dataset.id)", False)):
-            studio_api._page_makes_numbers.cache_clear()
-            with patch.object(studio_api, "read_ui_file", lambda name: page):
-                self.assertEqual(studio_api._page_makes_numbers(), numbers)
-                self.assertEqual(isinstance(studio_api._page_id("job_ab"), int), numbers)
-        studio_api._page_makes_numbers.cache_clear()
+        for kind in ("memory", "database"):
+            with self.subTest(kind):
+                self.reset()
+                self.store(kind)
+                first, second = self.fail_one(), self.fail_one()
+                st = self.studio()
+                self.assertEqual({f["id"] for f in st.get("queue")["failed"]}, {first, second})
+                status, out = st.post("queue/retry", {"id": first})
+                self.assertEqual((status, out["retried"], out["jobId"], out["stats"]["failed"], out["stats"]["pending"]), (200, 1, first, 1, 1))
+                self.assertEqual(st.post("queue/forget", {"id": second})[1]["removed"], 1)
+                self.assertEqual(st.post("queue/forget", {"id": second})[0], 404)
 
     def test_ids_that_are_none(self) -> None:
         self.fail_one()
@@ -864,7 +845,7 @@ class RoutesTest(StudioCase):
 
         st = Studio(App(Project(Config.load_file(self.root))).hot())
         self.assertEqual(st.get("routes"), {"pages": [], "endpoints": [], "serverFunctions": []})
-        self.assertEqual(st.get("diagnostics"), {"files": 0, "problems": []})
+        self.assertEqual(st.get("diagnostics"), {"files": 0, "checked": [], "problems": []})
         self.assertEqual((st.get("overview")["pagesCount"], st.get("ui/catalog")["files"]), (0, []))
         Db.connect(":memory:")
         self.assertIn("no pages folder", st.post("ui/crud", {"model": "Task", "fields": "title"})[1]["error"])

@@ -119,6 +119,7 @@ class StudioContractTest(unittest.TestCase):
         "migrations/run", "migrations/rollback", "queue", "queue/work", "queue/retry", "queue/forget", "cache",
         "cache/forget", "cache/flush", "profiler", "profiler/clear", "diagnostics", "ui/catalog", "ui/remote",
         "ui/remote/preview", "ui/remote/demo", "ui/remote/install", "ui/add", "ui/crud", "ui/export", "ui/install",
+        "db/connections", "live", "live/send", "schedules", "schedules/run", "mail", "mail/message", "mail/clear",
     )  # fmt: skip
 
     def setUp(self) -> None:
@@ -145,7 +146,8 @@ class StudioContractTest(unittest.TestCase):
         data = self.http.get("/_lyn/studio/api/overview", headers=STUDIO).assert_ok().json
         self.assertEqual((data["framework"]["id"], data["framework"]["fileExt"]), ("lyn-python", ".lynpy"))
         self.assertEqual(data["features"], STUDIO_FEATURES)
-        self.assertEqual(len(STUDIO_FEATURES), 24)
+        self.assertEqual(len(STUDIO_FEATURES), 29)
+        self.assertEqual([f for f in STUDIO_FEATURES if "workflows" in f or "traces" in f], [])
         for key in ("envEmpty", "cacheEmpty", "servicesEmpty"):
             self.assertIn(key, data["text"])
 
@@ -178,7 +180,7 @@ class StudioContractTest(unittest.TestCase):
 
     def test_calls_that_fetch_code_and_the_demo_frame(self) -> None:
         calls = [n for n, k in self.kinds().items() if k == Studio.CALL]
-        self.assertEqual(sorted(calls), ["ui/remote", "ui/remote/preview"])
+        self.assertEqual(sorted(calls), ["live", "mail", "mail/message", "ui/remote", "ui/remote/preview"])
         for name in calls:
             with self.subTest(name):
                 self.assertEqual(self.http.get(f"/_lyn/studio/api/{name}", headers={"Host": "localhost"}).status, 403)

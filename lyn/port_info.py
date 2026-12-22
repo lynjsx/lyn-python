@@ -17,16 +17,18 @@ from .version import VERSION
 DEVUI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "devui")
 ADMIN_DOCS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "admin-docs.json")
 
-# Every Studio section (tab.section); the page hides the ones a port leaves out. lyn-python has them all.
+# The Studio sections (tab.section) there are here; the page hides the others. lyn-python has them all, but for durable
+# workflows and tracing, which it doesn't have at all. (Mails are kept in development only, and so is Studio on.)
 STUDIO_FEATURES = [
     "overview.summary", "overview.env", "overview.cache",
     "routes.pages", "routes.endpoints", "routes.rpc", "routes.services", "routes.playground",
     "graph",
     "auth.impersonation", "auth.matrix", "auth.global", "auth.builtin",
-    "db.tables", "db.sql", "db.migrations", "db.queue",
+    "db.tables", "db.sql", "db.migrations", "db.queue", "db.connections",
+    "activity.live", "activity.schedules", "activity.mail",
     "ui.catalog", "ui.remote", "ui.crud", "ui.export", "ui.install",
     "profiler",
-    "diagnostics",
+    "diagnostics", "diagnostics.files",
 ]  # fmt: skip
 
 # Every Admin Console feature; the page hides the tabs of the ones a port leaves out
@@ -72,6 +74,24 @@ def studio_text() -> dict[str, str]:
         ),
         "queueEmpty": "No active or delayed jobs. Dispatch one with <code>Queue.dispatch(\"job_name\", {...})</code>.",
         "queueProgressEmpty": "No tracked progress yet. Call <code>job.progress(pct, message)</code> inside a job handler.",
+        "liveEmpty": (
+            "No channels. Pages may follow one after <code>Live.channel(\"orders\", lambda user: user is not None)</code> in "
+            "app/bootstrap.py."
+        ),
+        "liveEventsEmpty": "No events yet. The app sends one with <code>Live.notify(\"orders\", {\"id\": 1})</code>.",
+        "schedulesEmpty": (
+            "No scheduled tasks. Add one with <code>Schedule.daily_at(\"clean-up\", \"03:00\", clean_up)</code> in "
+            "app/bootstrap.py."
+        ),
+        "schedulesNote": (
+            "Due tasks run while <code>lynpy schedule:work</code> runs, or when cron calls <code>lynpy schedule:run</code> every "
+            "minute. The dev server doesn't start them. The lock of <code>without_overlapping</code> is in the app's Cache store: "
+            "one in memory (the default) doesn't reach other processes, and Run now is one."
+        ),
+        "mailEmpty": (
+            "No mails yet. Studio lists here what the app sends with <code>Mail.deliver(to=..., subject=..., html=...)</code>, "
+            "in development only, for 24 hours."
+        ),
         "crudAuthLabel": "Protect with <code>@auth</code>",
         "bundlePlaceholder": '{"schema":"lyn-ui/v1","language":"python","name":"MyCard","source":"def MyCard(title: str): ..."}',
     }

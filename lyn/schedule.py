@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable
 
+from .activity_store import ActivityStore
+
 log = logging.getLogger("lyn")
 
 # Vixie cron looks for a clock change in the 3 hours before the minute it checks
@@ -139,13 +141,15 @@ class Schedule:
 
     @classmethod
     def next_runs(cls, task: ScheduledTask, count: int = 1, after: datetime | None = None) -> list[datetime]:
-        """When a task runs next, looking at most a year ahead."""
+        """When a task runs next, looking at most four years ahead (29 February)."""
         start = (after or datetime.now()).astimezone(task.timezone)
         at = start.replace(second=0, microsecond=0).timestamp()
         zone = task.timezone
         out: list[datetime] = []
         fields = task.expression.split()
-        for day in range(367):
+        if not all(any(cls._field_matches(expr, v) for v in range(n)) for expr, n in zip(fields, (60, 24))):
+            return out  # minute 75: never
+        for day in range(4 * 366):
             # A day none of whose minutes can match is passed over at once (the day before and after too: the zone)
             noon = start + timedelta(days=day)
             if not any(cls._day_matches(fields, noon + timedelta(days=d)) for d in (-1, 0, 1)):
@@ -267,23 +271,51 @@ class Schedule:
     def run_due(cls, dt: datetime | None = None) -> list[str]:
         """Runs the due tasks and returns the names of those that worked. One that raises is logged, and the others
         still run."""
+        now = dt or datetime.now()
+        return [t.name for t in cls.due_tasks(now) if cls.run_task(t, now)["status"] == "ran"]
+
+    @classmethod
+    def run_task(cls, task: ScheduledTask, now: datetime, *, locked: Callable[[], Any] | None = None) -> dict[str, Any]:
+        """Runs a task, due or not, unless the lock of `without_overlapping` is taken: `{"status": "ran", "failed" or
+        "skipped", "durationMs", "error"}`. `locked` is called once that lock is this run's."""
         from .cache import Cache
 
-        now = dt or datetime.now()
-        ran: list[str] = []
-        for t in cls.due_tasks(now):
-            lock = f"lyn:schedule:{t.name}"
-            if t.without_overlapping and not Cache.add(lock, 1, ttl=t.lock_minutes * 60):
-                continue
+        lock = cls.lock_name(task) if task.without_overlapping else None
+        try:
+            if lock is not None and not Cache.add(lock, 1, ttl=task.lock_minutes * 60):
+                return {"status": "skipped", "durationMs": None, "error": None}
+        except Exception as exc:  # (Redis is down: the tasks without a lock still run)
+            log.exception("the scheduled task %s wasn't run: its lock can't be taken", task.name)
+            return {"status": "failed", "durationMs": None, "error": str(exc)}
+        kept = run = None
+        try:
+            if lock is not None and locked is not None:
+                locked()
+            kept = ActivityStore.keeping()  # Studio's list, in development
+            keys = [] if kept is None else kept.task_keys(cls._tasks)
+            at = next((i for i, t in enumerate(cls._tasks) if t is task), None)
+            run = None if kept is None or at is None else kept.run_started(keys[at])
+            started = time.perf_counter()
+            status, error = "ran", None
             try:
-                t.fn(t.local(now)) if _takes_time(t.fn) else t.fn()
-                ran.append(t.name)
-            except Exception:
-                log.exception("the scheduled task %s failed", t.name)
-            finally:
-                if t.without_overlapping:
-                    Cache.forget(lock)
-        return ran
+                task.fn(task.local(now)) if _takes_time(task.fn) else task.fn()
+            except Exception as exc:
+                log.exception("the scheduled task %s failed", task.name)
+                status, error = "failed", exc
+            ms = round((time.perf_counter() - started) * 1000, 2)
+            if kept is not None:
+                kept.run_ended(run, status, ms, error, keys)
+                run = None
+            return {"status": status, "durationMs": ms, "error": None if error is None else str(error)}
+        finally:
+            if kept is not None:
+                kept.run_lost(run)  # sys.exit() in the task: this process may well end now
+            if lock is not None:
+                Cache.forget(lock)
+
+    @staticmethod
+    def lock_name(task: ScheduledTask) -> str:
+        return f"lyn:schedule:{task.name}"
 
     @classmethod
     def reset(cls) -> None:

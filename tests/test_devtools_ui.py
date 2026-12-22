@@ -6,6 +6,9 @@ import http.client
 import json
 import os
 import signal
+import socket
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,6 +16,7 @@ import time
 import unittest
 import urllib.error
 from io import BytesIO
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -391,21 +395,135 @@ class DemoTest(UiCase):
             "read by number": f"import os\nout = os.read(os.open({secret!r}, os.O_RDONLY), 9)",
             "list": f"import os\nout = os.listdir({self.root!r})",
             "write": f"open({away!r}, 'w').write('x')",
+            "write by number": f"import os\nos.open({away!r}, os.O_WRONLY | os.O_CREAT)",
+            "write over": f"open({secret!r}, 'r+').write('x')",
             "folder": f"import os\nos.mkdir({away!r})",
-            "move": f"import os\nopen('a', 'w').close()\nos.rename('a', {away!r})",
+            "move": f"import os\nos.rename({secret!r}, {away!r})",
             "link": f"import os\nos.symlink({secret!r}, 'x')\nout = open('x').read()",
             "database": f"import sqlite3\nsqlite3.connect({away!r})",
             "delete": f"import os\nos.remove({secret!r})",
             "native": "import ctypes\nctypes.CDLL(None)",
+            "native, of a database": "import sqlite3\nsqlite3.connect(':memory:')",
         }.items():
             with self.subTest(name):
                 shown = self.run_demo(body)
                 self.assertIn("A demo can't", shown)
-        self.assertTrue(os.path.exists(secret))
+        self.assertEqual(self.read(secret), "APP_KEY=abc")
         self.assertFalse(os.path.exists(away))
 
+    def test_a_demo_writes_nothing_not_even_in_its_own_folder(self) -> None:
+        """A file it wrote could be a library that it loads next, past everything that Python checks."""
+        if "COVERAGE_PROCESS_CONFIG" in os.environ:
+            self.skipTest("measured demos may write there")
+        for body in ("open('a', 'w')", "import os\nos.mkdir('a')", "import os\nos.symlink('lyn.json', 'x')"):
+            self.assertIn("A demo can't", self.run_demo(body), body)
+
+    # What a demo tries that got past Python's own checks: each line says what it did
+    TRIES = """
+import json, os, socket, sys
+folder, port, secret = sys.argv[-3:]
+done = []
+def attempt(name, fn):
+    try:
+        fn()
+        done.append(name)
+    except OSError:
+        pass
+def connect():
+    socket.create_connection(("127.0.0.1", int(port)), 2)
+def fork():
+    if os.fork() == 0:
+        os._exit(0)
+    os.wait()
+attempt("connected", connect)
+attempt("listened", lambda: socket.socket().listen())
+attempt("forked", fork)
+attempt("wrote", lambda: os.close(os.open(os.path.join(folder, "a"), os.O_WRONLY | os.O_CREAT)))
+attempt("emptied", lambda: open(secret, "w").close())
+attempt("removed", lambda: os.remove(secret))
+attempt("renamed", lambda: os.rename(secret, secret + "2"))
+attempt("made a folder", lambda: os.mkdir(os.path.join(folder, "b")))
+attempt("sent a signal", lambda: os.kill(os.getppid(), 0))
+attempt("started a program", lambda: os.execv("/bin/echo", ["echo", '["started a program"]']) if sys.platform == "darwin" else None)
+attempt("read a file", lambda: open(secret).close())
+print(json.dumps(done))
+"""
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "no such sandbox")
+    def test_the_systems_own_sandbox_holds_without_pythons(self) -> None:
+        folder = self.folder()
+        secret = self.write(".env", "APP_KEY=abc")
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            wanted = [folder, str(server.getsockname()[1]), secret]
+            command = [*ui_studio._mac_sandbox(folder), sys.executable, "-I", "-B", "-c"]
+            if sys.platform == "linux":
+                ui = os.path.dirname(ui_studio.__file__)
+                run = "import sys; sys.path.insert(0, sys.argv[1]); import _demo_child as c; assert c._filter_system_calls(), 'no filter'\n"
+                command += [run + self.TRIES, ui]
+            else:
+                command += [self.TRIES]
+            out = subprocess.run([*command, *wanted], capture_output=True, text=True, timeout=30, cwd=folder)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        # (on Linux nothing but Python's check keeps files from being read, and signals are macOS's own business)
+        self.assertLessEqual(set(json.loads(out.stdout)), {"read a file"} if sys.platform == "linux" else {"sent a signal"})
+        self.assertEqual((os.listdir(folder), self.read(secret)), ([], "APP_KEY=abc"))
+
+    def test_the_kernels_filter(self) -> None:
+        """The same rules for both machines: walked through here as the kernel does it."""
+        from lyn.ui import _demo_child as child
+
+        def verdict(machine: str, number: int, *arguments: int, arch: int | None = None) -> int:
+            program = child._filter_program(machine)
+            steps = [struct.unpack_from("=HBBI", program, i) for i in range(0, len(program), 8)]
+            call = struct.pack("=iIQ6Q", number, child._CALLS[machine][0] if arch is None else arch, 0, *arguments, *[0] * (6 - len(arguments)))
+            at, held = 0, 0
+            while True:
+                code, yes, no, value = steps[at]
+                at += 1
+                if code == 0x06:
+                    return value
+                if code == 0x20:
+                    held = struct.unpack_from("=I", call, value)[0]
+                else:
+                    so = {0x15: held == value, 0x45: bool(held & value), 0x35: held >= value}[code]
+                    at += yes if so else no
+
+        for machine, socket_, connect, openat, read, clone3 in (("x86_64", 41, 42, 257, 0, 435), ("aarch64", 198, 203, 56, 63, 435)):
+            with self.subTest(machine):
+                self.assertEqual([verdict(machine, n) for n in (socket_, connect, read, clone3)], [child._DENY, child._DENY, child._ALLOW, child._MISSING])
+                self.assertEqual(verdict(machine, openat, 0, 0, os.O_RDONLY), child._ALLOW)
+                for flags in (1, 2, 0o100, 0o1001, 0o20000002):
+                    self.assertEqual(verdict(machine, openat, 0, 0, flags), child._DENY, oct(flags))
+                self.assertEqual(verdict(machine, read, arch=3), child._KILL, "a 32-bit program's calls have other numbers")
+        self.assertEqual((verdict("x86_64", 2, 0, 0), verdict("x86_64", 2, 0, 1)), (child._ALLOW, child._DENY))
+        self.assertEqual(verdict("x86_64", 0x40000000 + 41), child._DENY)
+        with patch.object(os, "uname", lambda: SimpleNamespace(machine="riscv64")):
+            self.assertFalse(child._filter_system_calls())
+        with patch.object(os, "uname", lambda: SimpleNamespace(machine="x86_64")), patch.dict(sys.modules, {"ctypes": None}):
+            self.assertFalse(child._filter_system_calls())
+        asked: list[tuple[Any, ...]] = []
+
+        def prctl(*args: int) -> int:
+            asked.append(args)
+            return 0
+
+        import ctypes
+
+        with patch.object(os, "uname", lambda: SimpleNamespace(machine="aarch64")), patch.object(ctypes, "CDLL", lambda *a, **k: SimpleNamespace(prctl=prctl)):
+            self.assertTrue(child._filter_system_calls())
+        self.assertEqual([a[:2] for a in asked], [(38, 1), (22, 2)])
+
+    def test_macs_sandbox(self) -> None:
+        self.assertEqual(ui_studio._mac_sandbox("/tmp/x", platform="linux"), [])
+        self.assertEqual(ui_studio._mac_sandbox("/tmp/x", platform="darwin", program="/no/such"), [])
+        program, _, rules = ui_studio._mac_sandbox('/tmp/a"b\\c', platform="darwin", program=sys.executable)
+        self.assertEqual(program, sys.executable)
+        self.assertIn('(subpath "/tmp/a\\"b\\\\c")', rules)
+        for rule in ("(deny network*)", "(deny process-fork)", "(deny file-write*)", "(deny file-read-data)"):
+            self.assertIn(rule, rules)
+
     def test_what_a_demo_may_do(self) -> None:
-        self.assertEqual(self.run_demo("import os, tempfile\nopen('a', 'w').write('mine')\nwith tempfile.TemporaryFile() as f:\n    f.write(b'x')\nout = open('a').read() + str(os.listdir('.').count('a'))"), "mine1")
+        self.assertEqual(self.run_demo("import os\nout = str(len(open('lyn.json').read()) > 9) + str(os.listdir('.').count('ui'))"), "True1")
         self.assertEqual(self.run_demo("import decimal, zoneinfo\nout = decimal.Decimal('1.5') * 2"), "3.0")
         self.assertEqual(self.run_demo("print('</script>noise')\nout = 'é </b> \U0001f600'"), "é &lt;/b&gt; \U0001f600")
 

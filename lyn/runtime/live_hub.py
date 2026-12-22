@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .live_transports import DatabaseTransport, RedisTransport
+from .live_transports import DatabaseTransport, RedisTransport, listed_text
 
 log = logging.getLogger("lyn")
 
@@ -173,6 +173,16 @@ class LiveHub:
             return list(cls._transport.recent(limit))
         with cls._lock:
             return [e.to_dict() for e in reversed(cls._events[-limit:])]
+
+    @classmethod
+    def listing(cls, events: int, among: int) -> tuple[list[dict[str, Any]], list[str]]:
+        """For Studio's Live Hub: the newest `events` events, on every channel, with the start of each payload's JSON
+        text; and the channels of the newest `among`."""
+        if cls._transport is not None:
+            return cls._transport.listing(events, among)
+        with cls._lock:
+            newest = cls._events[: -among - 1 : -1]
+        return [{**e.to_dict(), "payload": listed_text(e.payload)} for e in newest[:events]], [e.channel for e in newest]
 
     @classmethod
     def events_since(cls, since_id: int | str, channels: list[str], user: Any = None) -> dict[str, Any]:

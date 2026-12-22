@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import quote, urlsplit
 
+from ..http.response import shown_address
 from .kit import BUNDLE_EXTENSION, EXTENSION, UiError, UiKit
 
 DEFAULT_REPO = "lynjsx/python-components"
@@ -178,7 +179,7 @@ class RemoteRegistry:
             "docs": asset("docs", cls.is_asset_file),
             "faq": asset("faq", cls.is_asset_file),
             "image": image,
-            "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{image}" if image else None,
+            "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{quote(image)}" if image else None,
             "kind": "bundle" if file.endswith(BUNDLE_EXTENSION) else "lyn",
         }
 
@@ -226,7 +227,7 @@ class RemoteRegistry:
                     "website": f"https://github.com/{owner}",
                     "contributedAt": "",
                     "tags": list(dict.fromkeys(tags)),
-                    "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{g['image']}" if g["image"] else None,
+                    "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{quote(g['image'])}" if g["image"] else None,
                     "kind": "bundle" if bundle else "lyn",
                 }
             )
@@ -532,9 +533,7 @@ class RemoteRegistry:
     @staticmethod
     def sanitize_http_url(url: str) -> str | None:
         url = str(url).strip()
-        if not re.match(r"^https?://[^\s/$.?#][^\s]*$", url, re.IGNORECASE):
-            return None
-        return url
+        return shown_address(url) if re.match(r"https?://[^\s/$.?#]", url, re.IGNORECASE) else None
 
     @staticmethod
     def _base_name(file: str) -> str:

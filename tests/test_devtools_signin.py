@@ -372,8 +372,6 @@ class AccessControlTest(Base):
             ("POST", "rbac/roles", {"name": "Mine", "permissions": ["tickets.read|users.delete"]}),
             ("POST", "rbac/roles", {"id": self.owner["id"], "name": "Mine", "permissions": []}),
             ("DELETE", "rbac/roles", {"id": self.owner["id"]}),
-            ("DELETE", "rbac/roles", {"id": 999}),
-            ("DELETE", "rbac/groups", {"id": 999}),
             ("POST", "rbac/groups", {"name": "Mine", "roleIds": [self.owner["id"]], "memberIds": [2]}),
             ("POST", "rbac/groups", {"id": group["id"], "name": "Mine", "memberIds": [2]}),
             ("DELETE", "rbac/groups", {"id": group["id"]}),
@@ -381,6 +379,13 @@ class AccessControlTest(Base):
         ):
             with self.subTest(body):
                 self.assertEqual(self.api(self.site, self.mia, method, action, body)[0], 403)
+        for method, action, body, said in (
+            ("DELETE", "rbac/roles", {"id": 999}, "Role #999 not found."),
+            ("DELETE", "rbac/groups", {"id": 999}, "User group #999 not found."),
+            ("POST", "rbac/groups", {"name": "Mine", "roleIds": [999]}, "Role #999 not found."),
+        ):
+            status, out = self.api(self.site, self.mia, method, action, body)
+            self.assertEqual((status, out["error"]), (422, said))
         status, made = self.api(self.site, self.mia, "POST", "rbac/roles", {"name": "Readers", "permissions": ["tickets.read"]})
         self.assertEqual((status, made["role"]["permissions"]), (200, ["tickets.read"]))
 

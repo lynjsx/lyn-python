@@ -13,6 +13,7 @@ to User Groups, and add users to User Groups directly from `/_lyn/admin` (or via
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -88,6 +89,22 @@ def permission(
 
 def _now_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _whole(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """A change of roles or groups happens as a whole or not at all, with the checks before it: two saves at once leave
+    the last one, and a refused one nothing."""
+
+    @functools.wraps(fn)
+    def run(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        cls.ensure_tables()  # (before: MySQL ends a transaction for it)
+        try:
+            with Db.connection().transaction(immediate=True):
+                return fn(cls, *args, **kwargs)
+        finally:
+            cls.clear_cache()
+
+    return run
 
 
 class Permissions:
@@ -594,6 +611,7 @@ class Permissions:
         return None
 
     @classmethod
+    @_whole
     def create_role(
         cls,
         name: str,
@@ -603,7 +621,6 @@ class Permissions:
         *,
         is_system: bool = False,
     ) -> dict[str, Any]:
-        cls.ensure_tables()
         clean_name = str(name).strip()
         if not clean_name:
             raise ValueError("Role name is required.")
@@ -624,7 +641,6 @@ class Permissions:
         )
         if permissions:
             cls.set_role_permissions(role_id, permissions)
-        cls.clear_cache()
         return cls.get_role(role_id) or {
             "id": role_id,
             "slug": clean_slug,
@@ -634,6 +650,7 @@ class Permissions:
         }
 
     @classmethod
+    @_whole
     def update_role(
         cls,
         role_id: int,
@@ -642,7 +659,6 @@ class Permissions:
         permissions: list[str] | None = None,
         slug: str | None = None,
     ) -> dict[str, Any]:
-        cls.ensure_tables()
         rid = int(role_id)
         existing = Db.table(cls.TABLE_ROLES).where("id", rid).first()
         if existing is None:
@@ -664,30 +680,34 @@ class Permissions:
         Db.table(cls.TABLE_ROLES).where("id", rid).update(update)
         if permissions is not None:
             cls.set_role_permissions(rid, permissions)
-        cls.clear_cache()
         return cls.get_role(rid) or {}
 
     @classmethod
+    def _need_roles(cls, ids: list[int]) -> None:
+        """ValueError for a role that doesn't exist: the one that gets its id later would be given out unseen."""
+        for rid in ids:
+            if Db.table(cls.TABLE_ROLES).where("id", rid).lock_for_update().first() is None:
+                raise ValueError(f"Role #{rid} not found.")
+
+    @classmethod
+    @_whole
     def set_role_permissions(cls, role_id: int, permission_keys: list[str]) -> list[str]:
-        cls.ensure_tables()
         rid = int(role_id)
+        cls._need_roles([rid])
         clean = cls._normalize_list(list(permission_keys))
-        with Db.connection().transaction():  # (two saves at once: the last one, whole)
-            Db.table(cls.TABLE_ROLE_PERMISSIONS).where("role_id", rid).delete()
-            for k in clean:
-                Db.table(cls.TABLE_ROLE_PERMISSIONS).insert({"role_id": rid, "permission_key": k})
-        cls.clear_cache()
+        Db.table(cls.TABLE_ROLE_PERMISSIONS).where("role_id", rid).delete()
+        for k in clean:
+            Db.table(cls.TABLE_ROLE_PERMISSIONS).insert({"role_id": rid, "permission_key": k})
         return clean
 
     @classmethod
+    @_whole
     def delete_role(cls, role_id: int) -> bool:
-        cls.ensure_tables()
         rid = int(role_id)
         Db.table(cls.TABLE_ROLE_PERMISSIONS).where("role_id", rid).delete()
         Db.table(cls.TABLE_GROUP_ROLES).where("role_id", rid).delete()
         Db.table(cls.TABLE_USER_ROLES).where("role_id", rid).delete()
         deleted = Db.table(cls.TABLE_ROLES).where("id", rid).delete()
-        cls.clear_cache()
         return deleted > 0
 
     @classmethod
@@ -751,6 +771,7 @@ class Permissions:
         return None
 
     @classmethod
+    @_whole
     def create_user_group(
         cls,
         name: str,
@@ -759,7 +780,6 @@ class Permissions:
         role_ids: list[int | str] | None = None,
         member_ids: list[int | str] | None = None,
     ) -> dict[str, Any]:
-        cls.ensure_tables()
         clean_name = str(name).strip()
         if not clean_name:
             raise ValueError("User group name is required.")
@@ -781,10 +801,10 @@ class Permissions:
             cls.set_group_roles(gid, role_ids)
         if member_ids:
             cls.set_group_members(gid, member_ids)
-        cls.clear_cache()
         return cls.get_user_group(gid) or {"id": gid, "slug": clean_slug, "name": clean_name}
 
     @classmethod
+    @_whole
     def update_user_group(
         cls,
         group_id: int,
@@ -794,7 +814,6 @@ class Permissions:
         member_ids: list[int | str] | None = None,
         slug: str | None = None,
     ) -> dict[str, Any]:
-        cls.ensure_tables()
         gid = int(group_id)
         existing = Db.table(cls.TABLE_GROUPS).where("id", gid).first()
         if existing is None:
@@ -818,12 +837,11 @@ class Permissions:
             cls.set_group_roles(gid, role_ids)
         if member_ids is not None:
             cls.set_group_members(gid, member_ids)
-        cls.clear_cache()
         return cls.get_user_group(gid) or {}
 
     @classmethod
+    @_whole
     def set_group_roles(cls, group_id: int, role_ids: list[int | str]) -> list[int]:
-        cls.ensure_tables()
         gid = int(group_id)
         clean: list[int] = []
         for r in role_ids:
@@ -833,32 +851,29 @@ class Permissions:
                 continue
             if rv > 0 and rv not in clean:
                 clean.append(rv)
-        with Db.connection().transaction():  # (two saves at once: the last one, whole)
-            Db.table(cls.TABLE_GROUP_ROLES).where("group_id", gid).delete()
-            for rid in clean:
-                Db.table(cls.TABLE_GROUP_ROLES).insert({"group_id": gid, "role_id": rid})
-        cls.clear_cache()
+        cls._need_roles(clean)
+        Db.table(cls.TABLE_GROUP_ROLES).where("group_id", gid).delete()
+        for rid in clean:
+            Db.table(cls.TABLE_GROUP_ROLES).insert({"group_id": gid, "role_id": rid})
         return clean
 
     @classmethod
+    @_whole
     def set_group_members(cls, group_id: int, member_ids: list[int | str]) -> list[str]:
-        cls.ensure_tables()
         gid = int(group_id)
         clean: list[str] = []
         for m in member_ids:
             val = str(m).strip()
             if val and val not in clean:
                 clean.append(val)
-        with Db.connection().transaction():  # (two saves at once: the last one, whole)
-            Db.table(cls.TABLE_GROUP_MEMBERS).where("group_id", gid).delete()
-            for uid in clean:
-                Db.table(cls.TABLE_GROUP_MEMBERS).insert({"group_id": gid, "user_id": uid})
-        cls.clear_cache()
+        Db.table(cls.TABLE_GROUP_MEMBERS).where("group_id", gid).delete()
+        for uid in clean:
+            Db.table(cls.TABLE_GROUP_MEMBERS).insert({"group_id": gid, "user_id": uid})
         return clean
 
     @classmethod
+    @_whole
     def set_user_roles(cls, user_id: int | str, role_ids: list[int | str]) -> list[int]:
-        cls.ensure_tables()
         uid_str = str(user_id).strip()
         clean: list[int] = []
         for r in role_ids:
@@ -868,21 +883,19 @@ class Permissions:
                 continue
             if rv > 0 and rv not in clean:
                 clean.append(rv)
-        with Db.connection().transaction():  # (two saves at once: the last one, whole)
-            Db.table(cls.TABLE_USER_ROLES).where("user_id", uid_str).delete()
-            for rid in clean:
-                Db.table(cls.TABLE_USER_ROLES).insert({"user_id": uid_str, "role_id": rid})
-        cls.clear_cache()
+        cls._need_roles(clean)
+        Db.table(cls.TABLE_USER_ROLES).where("user_id", uid_str).delete()
+        for rid in clean:
+            Db.table(cls.TABLE_USER_ROLES).insert({"user_id": uid_str, "role_id": rid})
         return clean
 
     @classmethod
+    @_whole
     def delete_user_group(cls, group_id: int) -> bool:
-        cls.ensure_tables()
         gid = int(group_id)
         Db.table(cls.TABLE_GROUP_ROLES).where("group_id", gid).delete()
         Db.table(cls.TABLE_GROUP_MEMBERS).where("group_id", gid).delete()
         deleted = Db.table(cls.TABLE_GROUPS).where("id", gid).delete()
-        cls.clear_cache()
         return deleted > 0
 
     @classmethod

@@ -11,6 +11,7 @@ import re
 import smtplib
 import ssl
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr
@@ -18,6 +19,7 @@ from typing import Any, TextIO
 from urllib.parse import quote, urlencode
 
 from . import _http
+from .activity_store import ActivityStore
 from .env import Env
 from .queue import JobContext, Queue, builtin_job
 
@@ -52,6 +54,9 @@ class Message:
     html: str | None = None
     text: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
+
+    # (not a field) The headers of the message a driver built from this one, for Studio's list: made again, they would be others
+    handed_over = None
 
 
 class ArrayDriver:
@@ -121,6 +126,7 @@ class SmtpDriver:
             em.set_content(msg.html, subtype="html")
         else:
             em.set_content(msg.text or "")
+        msg.handed_over = [(k, str(v)) for k, v in em.items()]
 
         wants_auth = bool(self._username and self._password)
         encrypted = self._use_ssl or self._use_tls
@@ -225,6 +231,7 @@ class Mail:
 
     default_from: str | None = None
     _driver: Any = None
+    _faked = False
 
     @staticmethod
     def address(name: str | None, email: str) -> str:
@@ -247,11 +254,13 @@ class Mail:
     @classmethod
     def use(cls, drv: Any) -> None:
         cls._driver = drv
+        cls._faked = False
 
     @classmethod
     def fake(cls) -> ArrayDriver:
         drv = ArrayDriver()
         cls._driver = drv
+        cls._faked = True
         return drv
 
     @classmethod
@@ -266,8 +275,29 @@ class Mail:
         headers: dict[str, str] | None = None,
     ) -> Message:
         msg = cls._message(to=to, subject=subject, html=html, text=text, from_addr=from_addr, headers=headers)
-        cls.driver().deliver(msg)
+        drv = cls.driver()
+        kept = None if cls._faked else ActivityStore.keeping()  # Studio's list, in development
+        if kept is None:
+            drv.deliver(msg)
+            return msg
+        at = time.time()
+        try:
+            answer = drv.deliver(msg)
+        except Exception as exc:
+            kept.add_mail(msg, cls._transport(drv), "failed", at, exc)
+            raise
+        if answer is False:
+            kept.add_mail(msg, cls._transport(drv), "failed", at, "")
+        else:
+            kept.add_mail(msg, cls._transport(drv), "logged" if isinstance(drv, (ArrayDriver, LogDriver)) else "sent", at)
         return msg
+
+    @staticmethod
+    def _transport(drv: Any) -> str:
+        """What a driver is called in Studio: never its host, user or key."""
+        if type(drv) is HttpApiDriver:
+            return drv.provider
+        return {ArrayDriver: "memory", LogDriver: "log", SmtpDriver: "smtp"}.get(type(drv), type(drv).__name__)
 
     @classmethod
     def queue(
@@ -345,6 +375,7 @@ class Mail:
     @classmethod
     def reset(cls) -> None:
         cls._driver = None
+        cls._faked = False
         cls.default_from = None
 
 

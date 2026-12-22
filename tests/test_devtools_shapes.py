@@ -8,21 +8,26 @@ import os
 import re
 import sqlite3
 import unittest
+from datetime import datetime
 from typing import Any
+from unittest.mock import patch
 
 from devtools_base import DevtoolsCase, Studio, call, cookies, data
 from test_devtools_ui import FILE, SHA, GitHub
-from lyn import App, Cache, Db, Queue
+from lyn import App, Cache, Db, LiveHub, Mail, Queue, Schedule, activity_store
+from lyn.activity_store import ActivityStore
 from lyn.admin import Admin
 from lyn.ui.registry import RemoteRegistry
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN = re.compile(r'"[^"]*"|<\w+>|\w+\??|[{}\[\]|:,]|\S')
+NOT_HERE = ("workflows", "traces")
 NAMES = ("string", "number", "bool", "null", "any", "true")
 # Fields only some ports have something to say in
 OTHER_PORTS = {
     "overview.phpVersion", "schema.phpVersion", "schema.items[].params[].phpType", "routes.endpoints[].params[].byRef",
-    "routes.endpoints[].params[].nullable", "routes.endpoints[].params[].variadic",
+    "routes.endpoints[].params[].nullable", "routes.endpoints[].params[].variadic", "diagnostics.problems[].severity",
+    *(f"mail/message.attachments[].{f}" for f in ("name", "type", "bytes")),  # (its mails have none)
 }  # fmt: skip
 # and what this one says besides: the page shows neither
 OURS = {"ui/export.bundle.language", "queue.jobs[].jobId", "queue.failed[].jobId", "overview.env[].fromFile", "overview.pythonVersion", "schema.pythonVersion", "schema.items[].params[].pyType", "routes.pages[].file", "routes.pages[].line",
@@ -260,6 +265,8 @@ class ShapesTest(DevtoolsCase):
         self.addCleanup(RemoteRegistry.reset)
         RemoteRegistry.set_fetcher(kit)
         app = self.full_app()
+        with patch.object(activity_store, "in_tests", lambda: False):
+            ActivityStore.keep_in(app.project.config.cache_path)
         st = Studio(app)
 
         def ask(action: str, body: Any = None) -> Any:
@@ -325,11 +332,22 @@ class ShapesTest(DevtoolsCase):
         call(app, "POST", "/api/cards/5?token=x", {"x-lyn-rpc": "1"}, {"to": "b"})
         call(app, "POST", "/_lyn/rpc", {"x-lyn-rpc": "1", "origin": "http://localhost:8080"}, {"fn": "rename", "args": [1]})
         ask("profiler")
+        LiveHub.channel("orders")
+        ask("live/send", {"channel": "orders", "payload": "1"})
+        ask("live")
+        Schedule.cron("tidy", "0 3 * * *", lambda: None)
+        ask("schedules/run", {"id": "0:tidy"})  # (its own process doesn't know it)
+        Schedule.run_task(Schedule.tasks()[0], datetime.now())
+        self.assertTrue(ask("schedules")["tasks"][0]["lastRun"])
+        Mail.deliver(to="a@x.io", subject="Hi", text="x", headers={"X-Kind": "hello"})
+        ask("mail/message?id=" + ask("mail")["messages"][0]["id"])
+        ask("mail/clear", {})
+        ask("db/connections")
         self.write("ui/pages/bad.lynpy", "def Bad():\n    return <p></b>\n")
         ask("diagnostics")
         ask("graph")
         self.seen.add("db/tables.tables[].error")  # test_a_table_that_cannot_be_read
-        self.all_seen([a for a in self.shapes if not a.startswith(("schema", "rbac"))])
+        self.all_seen([a for a in self.shapes if not a.startswith(("schema", "rbac", *NOT_HERE))])
 
     def test_the_admin_console(self) -> None:
         app = self.full_app()
@@ -370,7 +388,7 @@ class ShapesTest(DevtoolsCase):
         app = App.from_config(self.root, hot=True)
         os.makedirs(os.path.join(self.root, "ui"), exist_ok=True)
         st = Studio(app)
-        actions = ("overview", "routes", "graph", "services", "middlewares", "impersonation", "db/tables", "migrations", "queue", "cache", "profiler", "ui/catalog", "diagnostics")
+        actions = ("overview", "routes", "graph", "services", "middlewares", "impersonation", "db/tables", "migrations", "queue", "cache", "profiler", "ui/catalog", "diagnostics", "live", "schedules", "mail", "db/connections")
         for action in actions:
             with self.subTest(action):
                 self.fits(action, st.get(action))
@@ -378,7 +396,7 @@ class ShapesTest(DevtoolsCase):
             with self.subTest(action):
                 self.fits(action, data(call(app, "GET", f"/_lyn/admin/api/{action}", {"x-lyn-admin": "1"})))
         Db.connect(":memory:")  # a database with nothing in it
-        for action in ("overview", "db/tables", "migrations", "queue", "impersonation"):
+        for action in ("overview", "db/tables", "db/connections", "migrations", "queue", "impersonation"):
             with self.subTest(action, database=True):
                 self.fits(action, st.get(action))
 

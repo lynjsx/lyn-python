@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from devtools_base import PASSWORD, DevtoolsCase, call, cookies, data
 from test_devtools_studio import StudioCase
-from lyn import App, Auth, Cache, Config, Db, Env, Middleware, Project, Queue
+from lyn import App, Auth, Cache, Config, Db, Env, LiveHub, Mail, Middleware, Project, Queue, Schedule
 from lyn.port_info import admin_docs, admin_text, fill, json_for_script, read_ui_file, studio_text
 from lyn.service import Service
 from lyn.ui.kit import UiKit
@@ -187,14 +187,14 @@ class SamplesTest(StudioCase):
         self.addCleanup(Queue.reset)
         app = self.app()
         ran = []
-        names = {"Env": Env, "Cache": Cache, "Db": Db, "Auth": Auth, "Service": Service, "Queue": Queue, "app": app, "key": "k", "fn": lambda: "slow", "seconds": 5}
+        names = {"Env": Env, "Cache": Cache, "Db": Db, "Auth": Auth, "Service": Service, "Queue": Queue, "app": app, "Live": LiveHub, "Schedule": Schedule, "clean_up": lambda: None, "Mail": Mail, "key": "k", "fn": lambda: "slow", "seconds": 5}
         os.makedirs(os.path.join(self.root, "database"))
         before = os.getcwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, before)
         for piece in sorted(code):
             if "..." in piece or piece.startswith(("@", '"', "job.")) or "(" not in piece:
-                piece = piece.replace("table=...", 'table="people"').replace("{...}", '{"to": "a@x.io"}').replace("http://...", "http://127.0.0.1:9").replace("app.use(...)", "app.use(Auth.security_headers_middleware())")
+                piece = piece.replace("table=...", 'table="people"').replace("{...}", '{"to": "a@x.io"}').replace("http://...", "http://127.0.0.1:9").replace("to=..., subject=..., html=...", 'to="a@x.io", subject="Hi", html="<p>x</p>"').replace("app.use(...)", "app.use(Auth.security_headers_middleware())")
             if piece.startswith(("@", '"')) or "(" not in piece:
                 continue
             if piece.startswith("job."):
@@ -207,7 +207,7 @@ class SamplesTest(StudioCase):
             else:
                 eval(piece, names)
             ran.append(piece.split("(")[0])
-        self.assertEqual(sorted(ran), ["Auth.configure", "Cache.remember", "Db.connect", "Env.load", "Queue.dispatch", "Service.register", "app.use", "job.progress"])
+        self.assertEqual(sorted(ran), ["Auth.configure", "Cache.remember", "Db.connect", "Env.load", "Live.channel", "Live.notify", "Mail.deliver", "Queue.dispatch", "Schedule.daily_at", "Service.register", "app.use", "job.progress"])
         self.assertIn("app/bootstrap.py", text["dbNotConnected"])
         path = UiKit.install(text["bundlePlaceholder"].replace("...", "return <p>{title}</p>"), self.folder())
         self.assertEqual(os.path.basename(path), "MyCard.lynpy")

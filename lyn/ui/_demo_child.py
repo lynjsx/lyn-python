@@ -2,9 +2,16 @@
 
     python -I -B _demo_child.py <folder that holds the lyn package> <the demo's own folder>
 
-A demo is somebody else's code. This process has none of the app's environment, a time and memory limit, and a folder
-of its own; the hook of `_confine` keeps the demo from opening other files, the network and other programs. (An audit hook is no
-sandbox against code written to break out of it: a demo is still code you run, and it runs only when asked for.) The answer is one line of JSON on the standard output: {"html"} or {"error"}.
+A demo is somebody else's code. This process has none of the app's environment, limits on time and memory, and can't write
+a file any more when the demo's code runs. What else keeps it in depends on the system:
+
+- macOS: the system's sandbox (lyn/ui/studio.py): no network, no other programs, no files but Python's, Lyn's and its own;
+- Linux: a filter of the kernel (`_filter_system_calls`): no network, no other processes, no writing, renaming or removing.
+  (What this process is replaced with has the filter too.) Not where the kernel or a container has no such filters;
+- everywhere: the audit hook of `_confine`, which also keeps other files from being read. A hook is Python's own check, and
+  code written to break out of it can. On Windows, and for reading files on Linux, it is all there is.
+
+The answer is one line of JSON on the standard output: {"html"} or {"error"}.
 """
 
 from __future__ import annotations
@@ -13,25 +20,27 @@ import html
 import json
 import os
 import re
+import struct
 import sys
 from typing import Any, Callable
 
 SECONDS = 10
 _REFUSED = (
-    "socket.connect", "socket.bind", "socket.getaddrinfo", "socket.sendto", "subprocess.Popen", "os.system", "os.exec",
-    "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty", "os.kill", "os.killpg", "os.startfile", "pty.spawn",
-    "ctypes.dlopen", "ctypes.dlsym", "ctypes.cdata", "webbrowser.open", "os.putenv",
+    "socket.connect", "socket.bind", "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.sendto",
+    "socket.sendmsg", "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty", "os.kill",
+    "os.killpg", "os.startfile", "pty.spawn", "webbrowser.open", "os.putenv", "os.mkdir", "os.remove", "os.rename", "os.rmdir",
+    "os.link", "os.symlink", "os.chmod", "os.chown", "os.truncate", "os.utime", "os.setxattr", "os.mkfifo", "shutil.rmtree",
+    "shutil.move", "shutil.copyfile", "sqlite3.connect", "sqlite3.enable_load_extension", "sqlite3.load_extension", "mmap.__new__",
 )  # fmt: skip
-_NEW_FILES = ("os.mkdir", "os.remove", "os.rename", "os.rmdir", "os.link", "os.symlink", "os.chmod", "os.chown", "os.truncate",
-              "shutil.rmtree", "shutil.move", "sqlite3.connect")  # fmt: skip
 
 
-def _limits() -> None:
+def _limits(file_bytes: int = 0) -> None:
     try:
         import resource
     except ImportError:  # Windows
         return
-    wanted = [(resource.RLIMIT_CPU, SECONDS), (resource.RLIMIT_FSIZE, 16 << 20), (resource.RLIMIT_CORE, 0)]
+    # No byte can be written to a file, but the answer goes through a pipe
+    wanted = [(resource.RLIMIT_CPU, SECONDS), (resource.RLIMIT_FSIZE, file_bytes), (resource.RLIMIT_CORE, 0)]
     if sys.platform.startswith("linux"):
         wanted.append((resource.RLIMIT_AS, 1 << 30))
     for what, most in wanted:
@@ -41,9 +50,67 @@ def _limits() -> None:
             pass
 
 
-def _confine(own: str, package: str, *more: str) -> Callable[[str, tuple[Any, ...]], None]:
+# --- Linux: system calls a render never needs, by their numbers -------------------------------------------------------
+
+# machine: (its name for the kernel, the number of open or None, that of openat, the refused ones: sockets, new processes,
+# signals, changes of files and of their names, and what reaches into other processes or makes code out of data)
+_CALLS: dict[str, tuple[int, int | None, int, tuple[int, ...]]] = {
+    "x86_64": (0xC000003E, 2, 257, (
+        41, 42, 44, 46, 49, 50, 53, 56, 57, 58, 62, 76, 82, 83, 84, 85, 86, 87, 88, 90, 91, 92, 93, 94, 101, 132, 133, 165, 188,
+        189, 200, 234, 235, 258, 259, 260, 263, 264, 265, 266, 268, 272, 280, 298, 308, 310, 311, 316, 319, 321, 322, 323, 424, 425,
+        434, 438, 452,
+    )),
+    "aarch64": (0xC00000B7, None, 56, (
+        5, 6, 33, 34, 35, 36, 37, 38, 40, 45, 52, 53, 54, 55, 88, 97, 117, 129, 130, 131, 198, 199, 200, 201, 203, 206, 211, 220,
+        241, 268, 270, 271, 276, 279, 280, 281, 282, 424, 425, 434, 438, 452,
+    )),
+}  # fmt: skip
+_NOT_THERE = (435, 437)  # clone3, openat2: what they are to do is where a filter can't look, so there are none
+_ALLOW, _DENY, _MISSING, _KILL = 0x7FFF0000, 0x00050000 | 1, 0x00050000 | 38, 0x80000000
+_TO_WRITE = 0o1 | 0o2 | 0o100 | 0o1000 | 0o20000000  # O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_TMPFILE
+
+
+def _filter_program(machine: str) -> bytes:
+    """The filter as the kernel takes it: (code, jump if so, jump if not, value) for each step."""
+    audit, open_, openat, refused = _CALLS[machine]
+    load, equal, any_bit, at_least, answer = 0x20, 0x15, 0x45, 0x35, 0x06
+    steps = [(load, 0, 0, 4), (equal, 1, 0, audit), (answer, 0, 0, _KILL), (load, 0, 0, 0)]
+    if machine == "x86_64":
+        steps += [(at_least, 0, 1, 0x40000000), (answer, 0, 0, _DENY)]  # the same calls by other numbers (x32)
+    for number in refused:
+        steps += [(equal, 0, 1, number), (answer, 0, 0, _DENY)]
+    for number in _NOT_THERE:
+        steps += [(equal, 0, 1, number), (answer, 0, 0, _MISSING)]
+    for call, argument in ((open_, 1), (openat, 2)):
+        if call is not None:
+            steps += [(equal, 0, 4, call), (load, 0, 0, 16 + 8 * argument), (any_bit, 0, 1, _TO_WRITE), (answer, 0, 0, _DENY),
+                      (answer, 0, 0, _ALLOW)]  # fmt: skip
+    return b"".join(struct.pack("=HBBI", *step) for step in [*steps, (answer, 0, 0, _ALLOW)])
+
+
+def _filter_system_calls() -> bool:
+    """Gives this process, and what it becomes with exec, the filter for good. False where there is none: another
+    machine, or a kernel or container that doesn't let it."""
+    machine = os.uname().machine
+    if machine not in _CALLS or sys.maxsize < 2**32:
+        return False
+    try:
+        import ctypes
+
+        program = _filter_program(machine)
+        steps = ctypes.create_string_buffer(program, len(program))
+        header = ctypes.create_string_buffer(struct.pack("@HP", len(program) // 8, ctypes.addressof(steps)))
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+        prctl.argtypes, prctl.restype = [ctypes.c_int, *[ctypes.c_ulong] * 4], ctypes.c_int
+        no_new_rights, filter_calls = (38, 1, 0, 0, 0), (22, 2, ctypes.addressof(header), 0, 0)
+        return prctl(*no_new_rights) == 0 and prctl(*filter_calls) == 0
+    except (ImportError, OSError, AttributeError):
+        return False
+
+
+def _confine(own: str, package: str, *more: str, writes: bool = False) -> Callable[[str, tuple[Any, ...]], None]:
     """The audit hook under which this process reads its own folder, Python's libraries, Lyn and the folders in `more`,
-    writes its own folder only, and neither talks to the network nor starts programs."""
+    writes nothing (`writes`: its own folder), and neither talks to the network nor starts programs."""
     here = os.path.realpath(own)
     readable = [here, os.path.realpath(package), *(os.path.realpath(p) for p in {sys.prefix, sys.base_prefix, sys.exec_prefix})]
     readable += [os.path.realpath(p) for p in sys.path if p and os.path.basename(os.path.normpath(p)) != "lyn"]
@@ -57,17 +124,15 @@ def _confine(own: str, package: str, *more: str) -> Callable[[str, tuple[Any, ..
         return any(real == f or real.startswith(f.rstrip(os.sep) + os.sep) for f in folders)
 
     def hook(event: str, args: tuple[Any, ...]) -> None:
-        if event in _REFUSED or event.startswith("os.spawn"):
+        if event in _REFUSED or event.startswith(("os.spawn", "ctypes.")):
             raise PermissionError(f"A demo can't use {event}")
         if event == "open":
             path, mode, flags = args
-            writes = bool(set(str(mode or "")) & set("wax+")) if mode else bool((flags or 0) & (os.O_WRONLY | os.O_RDWR | os.O_CREAT))
-            if not inside(path, [here] if writes else readable):
-                raise PermissionError(f"A demo can't open {os.path.basename(os.fsdecode(path))}")
+            to_write = bool(set(str(mode or "")) & set("wax+")) if mode else bool((flags or 0) & (os.O_WRONLY | os.O_RDWR | os.O_CREAT))
+            if not inside(path, readable) or (to_write and not isinstance(path, int) and not (writes and inside(path, [here]))):
+                raise PermissionError(f"A demo can't open {os.path.basename(os.fsdecode(path))}{' to write' if to_write else ''}")
         elif event in ("os.listdir", "os.scandir") and not inside(args[0], readable):
             raise PermissionError("A demo can't list other folders")
-        elif event in _NEW_FILES and any(isinstance(a, (str, bytes, os.PathLike)) and not inside(a, [here]) for a in args[:2]):
-            raise PermissionError("A demo can't change files outside its folder")
 
     return hook
 
@@ -87,18 +152,17 @@ def _render(folder: str) -> str:
     return res.body_string
 
 
-def main(root: str, folder: str) -> None:
-    # What the demo prints must not get into the answer
+def main(root: str, folder: str, *, writes: bool = False) -> None:
+    """`writes`: the demo may write in its own folder (for the tests that measure what of Lyn a demo runs)."""
+    # What the demo prints must not get into the answer. (The standard error is /dev/null, open already.)
     answer = os.dup(1)
-    null = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(null, 1)
-    os.dup2(null, 2)
-    _limits()
+    os.dup2(2, 1)
+    _limits((16 << 20) if writes else 0)
     sys.path.insert(0, root)
     import lyn.http.app  # noqa: F401 (before the folder of an app that vendors lyn stops being readable)
     from lyn.runtime.browser_runtime import DIST_DIR  # in a checkout of Lyn it isn't in the package's folder
 
-    sys.addaudithook(_confine(folder, os.path.join(root, "lyn"), DIST_DIR))  # stays for good
+    sys.addaudithook(_confine(folder, os.path.join(root, "lyn"), DIST_DIR, writes=writes))  # stays for good
     try:
         out = {"html": _render(folder)}
     except BaseException as exc:
@@ -109,4 +173,8 @@ def main(root: str, folder: str) -> None:
 
 
 if __name__ == "__main__":
+    if sys.platform.startswith("linux") and len(sys.argv) == 3:
+        # The filter needs ctypes, which reaches everything in a process, so it is set in one that then becomes another
+        _filter_system_calls()
+        os.execv(sys.executable, [sys.executable, "-I", "-B", *sys.argv, "filtered"])
     main(sys.argv[1], sys.argv[2])

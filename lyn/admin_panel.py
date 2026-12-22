@@ -41,7 +41,7 @@ from .db import Db
 from .env import Env
 from .errors import AuthError, LynError, RateLimitError, RpcError, ValidationError
 from .http.request import Request
-from .http.response import Response
+from .http.response import Response, shown_address, without_controls
 from .http.uploaded_file import UploadedFile
 from .permissions import Permissions
 from .port_info import ADMIN_FEATURES, admin_docs, admin_text, fill, framework, json_for_script, read_ui_file
@@ -183,7 +183,7 @@ class _RbacAccess:
             return
         role = Permissions.get_role(role_id)
         if role is None:
-            raise AuthError(f"Role #{role_id} not found", 403)
+            raise ValueError(f"Role #{role_id} not found.")
         self.require(role["permissions"])
 
     def require_group(self, group_id: int) -> None:
@@ -191,7 +191,7 @@ class _RbacAccess:
             return
         group = Permissions.get_user_group(group_id)
         if group is None:
-            raise AuthError(f"User group #{group_id} not found", 403)
+            raise ValueError(f"User group #{group_id} not found.")
         self.require(group["effectivePermissions"])
 
 
@@ -236,6 +236,8 @@ class AdminPanel:
         self.allow_loopback_dev = bool(allow_loopback_dev)
         self.allowed_hosts = [str(h) for h in (allowed_hosts or ())]
         clean = "/" + str(prefix or self.PREFIX).strip("/")
+        if shown_address(clean) is None:
+            raise ValueError(f"The Admin Console's prefix must be a path of this site, like {self.PREFIX}, not {prefix!r}")
         self.prefix = self.PREFIX if clean == "/" else clean
         self.rpc_path = str(rpc_path or "/_lyn/rpc")
         self.studio_url = studio_url
@@ -710,10 +712,9 @@ class AdminPanel:
         params = self._extract_params(fn_obj, fn_def, admin_meta.fields, placeholders, endpoint)
         has_upload = any(p["input"] == "file" for p in params)
         has_required = any(p["required"] and (p["default"] is None or p["default"] == "") for p in params)
-        auto_load = (
-            admin_meta.auto_load
-            if admin_meta.auto_load is not None
-            else (Admin.default_auto_load(admin_meta.type) and not has_required)
+        # Only what is read is loaded by itself, and again by Refresh: never a form that was sent by hand
+        auto_load = Admin.default_auto_load(admin_meta.type) and (
+            admin_meta.auto_load if admin_meta.auto_load is not None else not has_required
         )
 
         # Extract ability: explicit @admin(ability=...) > @auth(ability) > first enforced @permission(key)
@@ -741,7 +742,8 @@ class AdminPanel:
         }.get(admin_meta.type, "Execute")
 
         method = endpoint.methods[0] if (endpoint is not None and endpoint.methods) else "POST"
-        path = endpoint.pattern if endpoint is not None else None
+        # (`/users/:id` is written /users/{id} for the page)
+        path = re.sub(r"(?<=/):(\w+)(?=/|$)", r"{\1}", without_controls(endpoint.pattern)) if endpoint is not None else None
 
         attrs_desc: list[str] = []
         if admin_meta and not admin_meta.hidden:
@@ -1138,7 +1140,7 @@ class AdminPanel:
                 "title": self.title,
                 "prefix": self.prefix,
                 "rpcPath": self.rpc_path,
-                "studioUrl": studio_val,
+                "studioUrl": shown_address(studio_val),
                 "mode": "guarded" if guarded else "dev-loopback",
                 "loggedIn": user is not None,
                 "loginAvailable": self._has_auth_backend(),
@@ -1920,7 +1922,7 @@ class AdminPanel:
                     "role": str(acc["role"]) if acc.get("role") is not None else None,
                 }
             )
-        login = {"studioUrl": studio_val if isinstance(studio_val, str) and studio_val else None, "devAccounts": accounts}
+        login = {"studioUrl": shown_address(studio_val), "devAccounts": accounts}
         if request is not None and not self._asks_for_this_computer(request) and self._is_developer(request) and self._has_db_users_table():
             login["openAtLocalhost"] = True  # at a name such as myapp.test: the page says where the quick sign-in is
         return fill(read_ui_file("admin-login.html"), {**self._page_vars(), "__LOGIN_JSON__": json_for_script(login)})

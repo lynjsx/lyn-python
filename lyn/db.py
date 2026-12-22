@@ -38,6 +38,8 @@ log = logging.getLogger("lyn.db")
 # The queries of the request being handled, for Lyn Studio's profiler: a list while one records, else None
 _query_log: ContextVar[list[dict[str, Any]] | None] = ContextVar("lyn_query_log", default=None)
 MAX_LOGGED_QUERIES = 200
+# The connection that stands in for the default one (Db.as_default)
+_default_is: ContextVar[str | None] = ContextVar("lyn_default_connection", default=None)
 
 
 def record_queries() -> Any:
@@ -536,11 +538,17 @@ class Db:
 
     _factories: dict[str, Callable[[], Connection]] = {}
     _connections: dict[str, Connection] = {}
+    _dialects: dict[str, str] = {}
 
     @classmethod
-    def register(cls, factory: Callable[[], Connection], *, name: str = "default") -> None:
+    def register(cls, factory: Callable[[], Connection], *, name: str = "default", dialect: str | None = None) -> None:
+        """A connection that is made when it is first asked for. `dialect` ("sqlite", "postgres", "mysql"): what Studio
+        says it is until then."""
         cls._factories[str(name)] = factory
         cls._connections.pop(str(name), None)
+        cls._dialects.pop(str(name), None)
+        if dialect is not None:
+            cls._dialects[str(name)] = _dialects.dialect_name(dialect)
 
     @classmethod
     def connect(
@@ -559,7 +567,7 @@ class Db:
 
     @classmethod
     def connection(cls, name: str = "default") -> Connection:
-        key = str(name)
+        key = cls._real(name)
         if key in cls._connections:
             return cls._connections[key]
         if key in cls._factories:
@@ -573,8 +581,31 @@ class Db:
         return list(dict.fromkeys([*cls._connections, *cls._factories]))
 
     @classmethod
+    def drivers(cls) -> dict[str, str | None]:
+        """The dialect of each connection, as registered; None where nobody has said it. Opens none."""
+        found = {name: conn.dialect for name, conn in cls._connections.items()}
+        return {name: found.get(name, cls._dialects.get(name)) for name in cls.connection_names()}
+
+    @staticmethod
+    def _real(name: str) -> str:
+        """The connection that a name stands for now (see as_default)."""
+        stand_in = _default_is.get()
+        return stand_in if stand_in is not None and str(name) == "default" else str(name)
+
+    @classmethod
+    @contextmanager
+    def as_default(cls, name: str) -> Iterator[None]:
+        """In this block (and this thread or task alone) the connection `name` is the default one: what names no
+        connection goes there."""
+        token = _default_is.set(cls._real(name))
+        try:
+            yield
+        finally:
+            _default_is.reset(token)
+
+    @classmethod
     def has_connection(cls, name: str = "default") -> bool:
-        key = str(name)
+        key = cls._real(name)
         return key in cls._connections or key in cls._factories
 
     @classmethod
@@ -598,8 +629,7 @@ class Db:
     @classmethod
     def in_transaction(cls, name: str = "default") -> bool:
         """Whether a transaction is open on the connection (see Connection.in_transaction)."""
-        key = str(name)
-        conn = cls._connections.get(key)
+        conn = cls._connections.get(cls._real(name))
         return conn is not None and conn.in_transaction()
 
     @classmethod
@@ -624,3 +654,4 @@ class Db:
                 pass
         cls._factories = {}
         cls._connections = {}
+        cls._dialects = {}

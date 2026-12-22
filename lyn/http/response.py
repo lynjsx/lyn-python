@@ -8,11 +8,13 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from typing import Any, Callable, Iterable, Iterator
+from urllib.parse import quote
 
 from .._json import dumps as json_dumps
 
 # CR, LF and NUL end a header line: a value holding one could add headers or split the response.
 _BAD_HEADER_RE = re.compile(r"[\r\n\x00]")
+_CONTROLS = "".join(map(chr, range(0x20)))
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _STREAM_END = object()
 # Streams wait for data in threads of their own. In the event loop's default pool (about CPU count + 4 threads, the
@@ -41,9 +43,10 @@ def _utf8(text: str) -> bytes:
 def is_external_url(location: Any) -> bool:
     """True when a redirect target names a host (`https://x`, `//x`, `/\\x`) or a scheme (`javascript:`).
 
-    Browsers drop tabs and newlines and treat `\\` like `/`, so `/\\evil.example` and `/<TAB>/evil.example` count too.
+    Browsers drop tabs and newlines, and any control character before an address, and treat `\\` like `/`, so
+    `/\\evil.example` and `/<TAB>/evil.example` count too.
     """
-    raw = re.sub(r"[\t\n\r]", "", str(location)).lstrip("\x00 \x0b\x0c").replace("\\", "/")
+    raw = re.sub(r"[\t\n\r]", "", str(location)).lstrip(_CONTROLS + " ").replace("\\", "/")
     if raw.startswith("//"):
         return True
     return bool(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw))
@@ -52,6 +55,22 @@ def is_external_url(location: Any) -> bool:
 def safe_location(location: Any) -> str:
     """A redirect target with CR, LF and NUL percent-encoded, so it can't add headers."""
     return _BAD_HEADER_RE.sub(lambda m: "%{:02X}".format(ord(m.group(0))), str(location))
+
+
+def without_controls(path: str) -> str:
+    """A path whose control characters are written as %09 and the like, as in a request for it."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda m: quote(m.group(0)), path)
+
+
+def shown_address(address: Any) -> str | None:
+    """`address` when the dev tools' pages may link to it: a path of this site, or an http(s) address, without control
+    characters. Else None."""
+    text = str(address or "")
+    if re.search(r"[\x00-\x20\x7f-\x9f]", text):
+        return None
+    if text.startswith("/"):
+        return None if is_external_url(text) else text
+    return text if re.match(r"https?://[^\s/\\]", text, re.IGNORECASE) else None
 
 
 def status_phrase(code: int) -> str:

@@ -18,6 +18,7 @@ from urllib.parse import quote, urlsplit
 
 from .._json import dumps as json_dumps
 from .._net import parse_ip, rate_limit_address
+from ..activity_store import ActivityStore
 from ..auth import Auth
 from ..config import Config
 from ..db import record_queries, recorded_queries, stop_recording
@@ -175,6 +176,7 @@ class App:
         self.project = project
         self._middlewares: list[Callable[[Request, Callable[[Request], Response]], Response]] = []
         self._profiler = RequestProfiler()
+        self._serving = False
         self._studio = Studio(project, self._profiler)
         self._admin: Any = None
         self._live_slots = _Slots()
@@ -279,12 +281,21 @@ class App:
 
     # WSGI 1.0 entry point
     def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        self.serving()
         try:
             req = Request.from_wsgi(environ, max_body_bytes=self.project.config.max_body_bytes)
         except PayloadTooLarge as exc:
             return self._error_json(exc).to_wsgi(start_response)
         res = self._dispatch_with_middleware(req)
         return res.to_wsgi(start_response)
+
+    def serving(self) -> None:
+        """This process answers for a server (WSGI, ASGI, Django). Where Studio is on, which is in development, its list has
+        the mails the process sends from now on."""
+        if not self._serving:
+            self._serving = True
+            if self.project.config.studio_enabled():
+                ActivityStore.keep_in(self.project.config.cache_path)
 
     # ASGI 3.0 entry point
     async def asgi(self, scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]) -> None:
@@ -302,6 +313,7 @@ class App:
         if scope_type != "http":
             return
 
+        self.serving()
         limit = self.project.config.max_body_bytes
         for k, v in scope.get("headers") or []:
             if bytes(k).lower() == b"content-length":

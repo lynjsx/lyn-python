@@ -47,6 +47,7 @@ class DjangoAdapter:
         return res.status, headers, res.body_bytes
 
     def _handle(self, django_request: Any) -> Response:
+        self.lyn_app.serving()
         return self.lyn_app.handle(self.lyn_request(django_request, body=getattr(django_request, "body", b"") or b""))
 
     @staticmethod
