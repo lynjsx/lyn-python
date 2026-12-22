@@ -1,0 +1,138 @@
+"""What the tests of Studio, the Admin Console and lyn.json share: a throwaway app, and requests as a browser sends them."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import tempfile
+import unittest
+from typing import Any
+
+from lyn import App, Auth, Cache, Config, Db, Project, Queue
+from lyn.admin import Admin
+from lyn.admin_panel import AdminPanel
+from lyn.env import Env
+from lyn.http.request import Request
+from lyn.http.response import Response
+from lyn.permissions import Permissions
+
+SECRET = "devtools-test-secret-32-bytes-or-more!!"
+PASSWORD = "correct horse battery"
+VARIABLES = (
+    "LYN_ENV", "APP_ENV", "LYN_ADMIN_PASSWORD", "LYN_ADMIN_PASSWORD_HASH", "LYN_ADMIN_EMAIL", "LYN_ADMIN_USER",
+    "LYN_ADMIN_HOSTS", "LYN_STUDIO_HOSTS", "LYN_TRUSTED_PROXIES", "APP_KEY", "LYN_APP_SECRET",
+)  # fmt: skip
+
+
+class DevtoolsCase(unittest.TestCase):
+    """Each test starts with no database, users, jobs, cache or LYN_ variables, and leaves none."""
+
+    def setUp(self) -> None:
+        kept = {k: os.environ.pop(k, None) for k in VARIABLES}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in kept.items()])
+        self.reset()
+        self.addCleanup(self.reset)
+        Auth.set_secret(SECRET)
+        # Refusals and failing jobs are logged, which is what the tests cause
+        for name in ("lyn", "lyn.studio", "lyn.config"):
+            log = logging.getLogger(name)
+            before = log.level
+            log.setLevel(logging.CRITICAL)
+            self.addCleanup(log.setLevel, before)
+        self.root = self.folder()
+
+    @staticmethod
+    def reset() -> None:
+        Db.reset()
+        Auth.reset()
+        Queue.reset()
+        Cache.reset()
+        Admin.reset()
+        Permissions.reset()
+        Env.reset_loaded()
+        AdminPanel.reset_login_limiter()
+
+    def folder(self) -> str:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return os.path.realpath(tmp.name)
+
+    def write(self, rel: str, text: str | bytes, root: str | None = None) -> str:
+        path = os.path.join(root or self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(text if isinstance(text, bytes) else text.encode("utf-8"))
+        return path
+
+    def app(self, lyn_json: Any = None, *, files: dict[str, str] | None = None, hot: bool = True) -> App:
+        """An app in self.root, as `lynpy serve` runs it."""
+        for rel, text in {"ui/pages/index.lynpy": "def Index():\n    return <p>hi</p>\n", **(files or {})}.items():
+            self.write(rel, text)
+        if lyn_json is not None:
+            self.write("lyn.json", lyn_json if isinstance(lyn_json, str) else json.dumps(lyn_json))
+        app = App(Project(Config.load_file(self.root)))
+        return app.hot() if hot else app
+
+    def users(self, *people: tuple[str, str], connect: bool = True) -> None:
+        """A users table with (name, role) rows, each with PASSWORD, and an API token nobody may see."""
+        if connect:
+            Db.connect(":memory:")
+        Db.connection().execute(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, password TEXT, role TEXT, api_token TEXT)"
+        )
+        stored = Auth.hash_password(PASSWORD, iterations=1000)
+        for name, role in people:
+            Db.table("users").insert(
+                {"name": name, "email": f"{name.lower()}@x.io", "password": stored, "role": role, "api_token": f"tok-{name}-9f8e7d"}
+            )
+
+
+def call(app: App, method: str, path: str, headers: dict[str, str] | None = None, body: Any = None, peer: str = "127.0.0.1") -> Response:
+    raw = body if isinstance(body, bytes) else b"" if body is None else json.dumps(body).encode("utf-8")
+    hdrs = {"host": "localhost:8080", **(headers or {})}
+    if raw:
+        hdrs.setdefault("content-type", "application/json")
+    return app.handle(Request.build(method=method, path=path, headers=hdrs, body=raw, remote_ip=peer))
+
+
+def data(res: Response) -> Any:
+    return json.loads(res.body_string)
+
+
+def cookies(res: Response, before: str = "") -> str:
+    """The Cookie header a browser sends after `res`."""
+    jar = dict(p.split("=", 1) for p in before.split("; ") if "=" in p)
+    lines = [*res.cookies, *([res.headers["set-cookie"]] if "set-cookie" in res.headers else [])]
+    for line in lines:
+        name, _, value = line.split(";", 1)[0].partition("=")
+        if value:
+            jar[name] = value
+        else:
+            jar.pop(name, None)
+    return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+
+class Studio:
+    """Studio's page in a browser on this machine."""
+
+    HEADERS = {"x-lyn-studio": "1", "origin": "http://localhost:8080", "sec-fetch-site": "same-origin"}
+
+    def __init__(self, app: App) -> None:
+        self.app = app
+        self.cookie = ""
+
+    def ask(self, method: str, action: str, body: Any = None, **headers: str) -> Response:
+        sent = {**self.HEADERS, **headers}
+        if self.cookie:
+            sent.setdefault("cookie", self.cookie)
+        res = call(self.app, method, f"/_lyn/studio/api/{action}", sent, body)
+        self.cookie = cookies(res, self.cookie)
+        return res
+
+    def get(self, action: str) -> Any:
+        return data(self.ask("GET", action))
+
+    def post(self, action: str, body: Any = None) -> tuple[int, Any]:
+        res = self.ask("POST", action, {} if body is None else body)
+        return res.status, data(res)

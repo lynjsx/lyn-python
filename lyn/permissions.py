@@ -607,7 +607,7 @@ class Permissions:
         clean_name = str(name).strip()
         if not clean_name:
             raise ValueError("Role name is required.")
-        clean_slug = cls._slugify(slug if slug and str(slug).strip() else clean_name)
+        clean_slug = cls._new_slug(cls.TABLE_ROLES, slug, clean_name)
         if Db.table(cls.TABLE_ROLES).where("slug", clean_slug).first() is not None:
             raise ValueError(f"Role slug '{clean_slug}' already exists.")
 
@@ -672,9 +672,10 @@ class Permissions:
         cls.ensure_tables()
         rid = int(role_id)
         clean = cls._normalize_list(list(permission_keys))
-        Db.table(cls.TABLE_ROLE_PERMISSIONS).where("role_id", rid).delete()
-        for k in clean:
-            Db.table(cls.TABLE_ROLE_PERMISSIONS).insert({"role_id": rid, "permission_key": k})
+        with Db.connection().transaction():  # (two saves at once: the last one, whole)
+            Db.table(cls.TABLE_ROLE_PERMISSIONS).where("role_id", rid).delete()
+            for k in clean:
+                Db.table(cls.TABLE_ROLE_PERMISSIONS).insert({"role_id": rid, "permission_key": k})
         cls.clear_cache()
         return clean
 
@@ -762,7 +763,7 @@ class Permissions:
         clean_name = str(name).strip()
         if not clean_name:
             raise ValueError("User group name is required.")
-        clean_slug = cls._slugify(slug if slug and str(slug).strip() else clean_name)
+        clean_slug = cls._new_slug(cls.TABLE_GROUPS, slug, clean_name)
         if Db.table(cls.TABLE_GROUPS).where("slug", clean_slug).first() is not None:
             raise ValueError(f"User group slug '{clean_slug}' already exists.")
 
@@ -832,9 +833,10 @@ class Permissions:
                 continue
             if rv > 0 and rv not in clean:
                 clean.append(rv)
-        Db.table(cls.TABLE_GROUP_ROLES).where("group_id", gid).delete()
-        for rid in clean:
-            Db.table(cls.TABLE_GROUP_ROLES).insert({"group_id": gid, "role_id": rid})
+        with Db.connection().transaction():  # (two saves at once: the last one, whole)
+            Db.table(cls.TABLE_GROUP_ROLES).where("group_id", gid).delete()
+            for rid in clean:
+                Db.table(cls.TABLE_GROUP_ROLES).insert({"group_id": gid, "role_id": rid})
         cls.clear_cache()
         return clean
 
@@ -847,9 +849,10 @@ class Permissions:
             val = str(m).strip()
             if val and val not in clean:
                 clean.append(val)
-        Db.table(cls.TABLE_GROUP_MEMBERS).where("group_id", gid).delete()
-        for uid in clean:
-            Db.table(cls.TABLE_GROUP_MEMBERS).insert({"group_id": gid, "user_id": uid})
+        with Db.connection().transaction():  # (two saves at once: the last one, whole)
+            Db.table(cls.TABLE_GROUP_MEMBERS).where("group_id", gid).delete()
+            for uid in clean:
+                Db.table(cls.TABLE_GROUP_MEMBERS).insert({"group_id": gid, "user_id": uid})
         cls.clear_cache()
         return clean
 
@@ -865,9 +868,10 @@ class Permissions:
                 continue
             if rv > 0 and rv not in clean:
                 clean.append(rv)
-        Db.table(cls.TABLE_USER_ROLES).where("user_id", uid_str).delete()
-        for rid in clean:
-            Db.table(cls.TABLE_USER_ROLES).insert({"user_id": uid_str, "role_id": rid})
+        with Db.connection().transaction():  # (two saves at once: the last one, whole)
+            Db.table(cls.TABLE_USER_ROLES).where("user_id", uid_str).delete()
+            for rid in clean:
+                Db.table(cls.TABLE_USER_ROLES).insert({"user_id": uid_str, "role_id": rid})
         cls.clear_cache()
         return clean
 
@@ -883,17 +887,9 @@ class Permissions:
 
     @classmethod
     def inspect_user(cls, user_id: int | str) -> dict[str, Any]:
-        """Inspects a user's User Groups, effective Roles (with source), and Effective Permissions."""
-        user: dict[str, Any] | None = None
-        if Db.has_connection() and Db.has_table(Auth.table_name()):
-            row = Db.table(Auth.table_name()).where(Auth.id_column(), user_id).first()
-            if row is not None:
-                user = dict(row)
-                user.pop(Auth.password_column(), None)
-                user.pop("password", None)
-                user.pop("password_hash", None)
-        if user is None:
-            user = {Auth.id_column(): user_id}
+        """Inspects a user's User Groups, effective Roles (with source), and Effective Permissions. (An id without a
+        row in the users table is inspected too: an app may keep its users elsewhere and give them groups here.)"""
+        user = Auth.account(user_id) or {Auth.id_column(): user_id}
 
         uid_str = str(user_id)
         groups: list[dict[str, Any]] = []
@@ -1045,6 +1041,19 @@ class Permissions:
         clean = re.sub(r"([a-z])([A-Z])", r"\1 \2", word)
         clean = clean.replace("_", " ").replace("-", " ")
         return " ".join(w.capitalize() for w in clean.split())
+
+    @classmethod
+    def _new_slug(cls, table: str, slug: str | None, name: str) -> str:
+        """The slug asked for, or one from the name. Names without a Latin letter or digit all give "custom": those
+        after the first are numbered, so that a second role in Japanese can be made."""
+        found = cls._slugify(slug if slug and str(slug).strip() else name)
+        if slug or found != "custom" or "custom" in name.lower():
+            return found
+        number = 1
+        while Db.table(table).where("slug", found).first() is not None:
+            number += 1
+            found = f"custom_{number}"
+        return found
 
     @staticmethod
     def _slugify(text: str) -> str:

@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from .compiler.file_compiler import FileCompiler
-from .config import Config
+from .config import Config, ConfigError
 from .db import Db, DbError
 from .env import Env
 from .errors import CompileError, LynError
@@ -98,7 +98,7 @@ class Cli:
         self._cmd = cmd
         try:
             return getattr(self, "_cmd_" + cmd.replace(":", "_"))()
-        except (UsageError, UiError, ScaffoldError, ServiceError, DbError) as exc:
+        except (UsageError, UiError, ScaffoldError, ServiceError, DbError, ConfigError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         except CompileError as exc:

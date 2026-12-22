@@ -758,6 +758,10 @@ class HardeningRound2Test(unittest.TestCase):
         evil = {**ADMIN_HDRS, "host": "evil.example", "origin": "http://evil.example", "sec-fetch-site": "same-origin"}
         self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", evil, json.dumps({"id": 1})).status, 403)
         self.assertNotIn("root@x.io", call(app, "GET", "/_lyn/admin/login", {"host": "evil.example"}).body_string)
+        # A configured password is the way in then, on localhost too
+        self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", ADMIN_HDRS, json.dumps({"id": 1})).status, 403)
+        del os.environ["LYN_ADMIN_PASSWORD"]
+        self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", evil, json.dumps({"id": 1})).status, 403)
         self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", ADMIN_HDRS, json.dumps({"id": 1})).status, 200)
 
     def test_h53_login_in_a_host_app_view_is_for_that_request(self) -> None:

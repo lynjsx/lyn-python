@@ -12,6 +12,8 @@ import re
 import unicodedata
 from typing import Any
 
+from .table_reader import any_text
+
 WORDS = frozenset(
     (
         "INSERT UPDATE DELETE MERGE UPSERT CREATE DROP ALTER TRUNCATE RENAME ATTACH DETACH VACUUM REINDEX"
@@ -158,20 +160,16 @@ def _tokens(sql: str, dialect: str) -> list[Token] | str:
 def select(conn: Any, sql: str) -> list[dict[str, Any]]:
     """Runs a statement problem() accepted on a lyn Connection, read-only, in a transaction that is rolled back."""
     with conn._lock:
-        if conn.native is None:
-            raw = conn._ensure_sqlite()
-            raw.execute("PRAGMA query_only = ON")
-            try:
-                return conn.query(sql)
-            finally:
-                raw.execute("PRAGMA query_only = OFF")
         if conn.dialect == "sqlite":
-            cur = conn.native.cursor()
-            cur.execute("PRAGMA query_only = ON")
+            raw = conn._ensure_sqlite() if conn.native is None else conn.native
+            was = tuple(raw.cursor().execute("PRAGMA query_only").fetchone() or (0,))[0]
+            raw.cursor().execute("PRAGMA query_only = ON")
             try:
-                return conn.query(sql)
+                with any_text(conn):
+                    return conn.query(sql)
             finally:
-                conn.native.cursor().execute("PRAGMA query_only = OFF")
+                # The app's own connection: it must be able to write again, whatever happened
+                raw.cursor().execute(f"PRAGMA query_only = {1 if was else 0}")
         if conn.in_transaction() or conn.dialect not in ("postgres", "mysql"):
             return conn.query(sql)
         cur = conn.native.cursor()

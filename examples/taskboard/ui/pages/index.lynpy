@@ -1,4 +1,4 @@
-from bootstrap import TaskBoardStore
+from taskboard_store import TaskBoardStore
 
 
 def list_tasks():

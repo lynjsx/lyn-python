@@ -5,7 +5,7 @@ import io
 import platform
 from datetime import datetime, timezone
 
-from bootstrap import TaskBoardStore
+from taskboard_store import TaskBoardStore
 from lyn.auth import Auth
 from lyn.db import Db
 from lyn.errors import RpcError

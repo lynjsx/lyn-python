@@ -347,6 +347,7 @@ class App:
         profiled = cfg.studio_enabled() and not req.path.startswith(cfg.studio_path) and req.path != "/_lyn/hmr"
         # Studio's profiler: the SQL this request runs, with timings
         recording = record_queries() if profiled else None
+        queries: list[dict[str, Any]] = []
         user: Any = None
         impersonating = False
         try:
@@ -364,14 +365,16 @@ class App:
             if res.cookies:
                 # The answer signs somebody in (or out): no shared cache may hand it to the next visitor
                 res.headers["cache-control"] = "no-store"
-            if profiled:
+            if recording is not None:
+                queries = recorded_queries()
+                stop_recording(recording)  # before Auth.user(), whose queries aren't the request's
+                recording = None
                 try:
                     user, impersonating = Auth.user(), Auth.is_impersonating()
                 except Exception:
                     user = None
         finally:
             Auth.end_request(auth_scope)
-            queries = recorded_queries() if recording is not None else []
             if recording is not None:
                 stop_recording(recording)
         self._add_security_headers(req, res)
@@ -402,14 +405,12 @@ class App:
             return {"kind": "rpc", "pattern": cfg.rpc_path, "handler": fn, "params": {}}
         if self._admin is not None and self._admin.handles(req.path):
             return {"kind": "admin", "pattern": self._admin.prefix, "handler": "AdminPanel", "params": {}}
-        for r in self.project.endpoint_routes:
-            m = r.regex.match(req.path)
-            if m and req.method in r.methods:
-                return {"kind": "endpoint", "pattern": r.pattern, "handler": r.fn_def.name, "params": m.groupdict()}
-        for r in self.project.page_routes:
-            m = r.regex.match(req.path)
-            if m:
-                return {"kind": "page", "pattern": r.pattern, "handler": r.comp_def.name, "params": m.groupdict()}
+        endpoint = self.project.match_endpoint(req.method, req.path)
+        if endpoint is not None:
+            return {"kind": "endpoint", "pattern": endpoint[0].pattern, "handler": endpoint[0].fn_def.name, "params": endpoint[1]}
+        page = self.project.match_page(req.path)
+        if page is not None:
+            return {"kind": "page", "pattern": page[0].pattern, "handler": page[0].comp_def.name, "params": page[1]}
         return None
 
     @staticmethod

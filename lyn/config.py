@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Any, Callable
 
 from .env import Env
+from .errors import LynError
 
 # Headers added to every framework response that doesn't set its own. Set a name to None (or "") in
 # `Config.security_headers` / lyn.json "security_headers" to leave that header out.
@@ -19,9 +21,109 @@ DEFAULT_SECURITY_HEADERS: dict[str, str | None] = {
 DEFAULT_HSTS = "max-age=31536000"
 
 
+log = logging.getLogger("lyn.config")
+_reported: set[str] = set()
+
+
+class ConfigError(LynError, ValueError):
+    """lyn.json can't be read at all."""
+
+
+class _WrongType(Exception):
+    """The message says what the value must be."""
+
+
+def _read_text(value: Any) -> str:
+    if not isinstance(value, str) or "\x00" in value:
+        raise _WrongType("text")
+    return value.strip() or value
+
+
+def _read_pages(value: Any) -> str | bool | None:
+    if value is None or value is False or isinstance(value, str):
+        return value
+    raise _WrongType("a folder's name, or false for no pages")
+
+
+def _read_flag(value: Any) -> bool:
+    if value is None or value == "" or value in (0, 1):
+        return bool(value)
+    raise _WrongType("true or false")
+
+
+def _read_count(value: Any) -> int:
+    number = int(value) if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) < 19 else value
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise _WrongType("a number above 0")
+    return number
+
+
+def _read_port(value: Any) -> int:
+    try:
+        port = _read_count(value)
+    except _WrongType:
+        port = 0
+    if not 0 < port < 65536:
+        raise _WrongType("a port number (1 to 65535)")
+    return port
+
+
+def _read_names(value: Any) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise _WrongType("a list of names")
+    return list(value)
+
+
+def _read_sources(value: Any) -> list[str]:
+    # (an object's keys: a format of early versions)
+    names = [str(k) for k in value] if isinstance(value, dict) else value
+    if not isinstance(names, list) or not all(isinstance(v, str) and v for v in names):
+        raise _WrongType('a list of folders, like ["ui"]')
+    return list(names)
+
+
+def _read_hsts(value: Any) -> str | bool:
+    if isinstance(value, (bool, str)):
+        return value
+    raise _WrongType("true, false or the header's value")
+
+
+# lyn.json's keys: the attribute of Config each sets, and what reads it
+_KEYS: dict[str, tuple[str, Callable[[Any], Any]]] = {
+    "name": ("name", _read_text),
+    "sources": ("sources", _read_sources),
+    "pages": ("pages_dir", _read_pages),
+    "components": ("components_dir", _read_text),
+    "public": ("public_dir", _read_text),
+    "bootstrap": ("bootstrap", _read_text),
+    "database": ("database", _read_text),
+    "migrations": ("migrations_dir", _read_text),
+    "cache": ("cache_dir", _read_text),
+    "navigation": ("navigation", _read_text),
+    "port": ("port", _read_port),
+    "rpc_path": ("rpc_path", _read_text),
+    "live_path": ("live_path", _read_text),
+    "assets_path": ("assets_path", _read_text),
+    "studio": ("studio", _read_flag),
+    "studio_path": ("studio_path", _read_text),
+    "studio_hosts": ("studio_hosts", _read_names),
+    "debug": ("debug", _read_flag),
+    "max_body_bytes": ("max_body_bytes", _read_count),
+    "max_json_bytes": ("max_json_bytes", _read_count),
+    "max_live_streams": ("max_live_streams", _read_count),
+    "max_live_streams_per_client": ("max_live_streams_per_client", _read_count),
+    "hsts": ("hsts", _read_hsts),
+    "trusted_proxies": ("trusted_proxies", _read_names),
+    "rpc_origins": ("rpc_origins", _read_names),
+    "middleware": ("middleware", _read_names),
+}
+
+
 class Config:
     def __init__(self, root: str | None = None) -> None:
         self.root: str = os.path.abspath(root or os.getcwd())
+        # What load_file() couldn't use of lyn.json, a sentence for each key
+        self.problems: list[str] = []
         # The app's name (lyn.json "name"): the Admin Console's title is "<name> Admin"
         self.name: str | None = None
         self.sources: list[str] = ["ui"]
@@ -86,66 +188,51 @@ class Config:
 
         cfg = cls(root=root_dir)
         if os.path.isfile(cfg_file):
-            with open(cfg_file, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data.get("name"), str) and data["name"].strip():
-                cfg.name = data["name"].strip()
-            if isinstance(data.get("sources"), list):
-                cfg.sources = [str(s) for s in data["sources"]]
-            elif isinstance(data.get("sources"), dict):
-                cfg.sources = [str(k) for k in data["sources"].keys()]
-            if "pages" in data:
-                cfg.pages_dir = data["pages"]
-            if data.get("cache"):
-                cfg.cache_dir = str(data["cache"])
-            if data.get("navigation"):
-                cfg.navigation = str(data["navigation"])
-            if data.get("bootstrap"):
-                cfg.bootstrap = str(data["bootstrap"])
-            if data.get("public"):
-                cfg.public_dir = str(data["public"])
-            if data.get("components"):
-                cfg.components_dir = str(data["components"])
-            if data.get("database"):
-                cfg.database = str(data["database"])
-            if data.get("migrations"):
-                cfg.migrations_dir = str(data["migrations"])
-            if data.get("port"):
-                cfg.port = int(data["port"])
-            if data.get("rpc_path"):
-                cfg.rpc_path = str(data["rpc_path"])
-            if data.get("live_path"):
-                cfg.live_path = str(data["live_path"])
-            if data.get("assets_path"):
-                cfg.assets_path = str(data["assets_path"])
-            if "studio" in data:
-                cfg.studio = bool(data["studio"])
-            if data.get("studio_path"):
-                cfg.studio_path = str(data["studio_path"])
-            if isinstance(data.get("studio_hosts"), list):
-                cfg.studio_hosts = [str(h) for h in data["studio_hosts"]]
-            if "debug" in data:
-                cfg.debug = bool(data["debug"])
-            if data.get("max_body_bytes"):
-                cfg.max_body_bytes = int(data["max_body_bytes"])
-            if data.get("max_json_bytes"):
-                cfg.max_json_bytes = int(data["max_json_bytes"])
-            if data.get("max_live_streams"):
-                cfg.max_live_streams = int(data["max_live_streams"])
-            if data.get("max_live_streams_per_client"):
-                cfg.max_live_streams_per_client = int(data["max_live_streams_per_client"])
-            if isinstance(data.get("security_headers"), dict):
-                for name, val in data["security_headers"].items():
-                    cfg.security_headers[str(name).lower()] = None if val in (None, False, "") else str(val)
-            if "hsts" in data:
-                cfg.hsts = data["hsts"]
-            if isinstance(data.get("trusted_proxies"), list):
-                cfg.trusted_proxies = [str(p) for p in data["trusted_proxies"]]
-            if isinstance(data.get("rpc_origins"), list):
-                cfg.rpc_origins = [str(o) for o in data["rpc_origins"]]
-            if isinstance(data.get("middleware"), list):
-                cfg.middleware = [str(m) for m in data["middleware"]]
+            cfg._read(cfg_file)
         return cfg
+
+    def _read(self, path: str) -> None:
+        """Takes over what lyn.json sets. A key with a value of the wrong type keeps its default and is named, once,
+        in the log; the other keys still count. (Keys this version doesn't know are left alone.)"""
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            text = fh.read()
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"{path} isn't valid JSON: {exc.msg} (line {exc.lineno}, column {exc.colno})") from None
+        except RecursionError:
+            raise ConfigError(f"{path} isn't valid JSON: it is nested too deep") from None
+        if not isinstance(data, dict):
+            raise ConfigError(f'{path} must hold a JSON object, like {{"sources": ["ui"]}}')
+        for key, (attribute, read) in _KEYS.items():
+            if key not in data:
+                continue
+            if data[key] in (None, "", False) and read not in (_read_pages, _read_flag, _read_hsts):
+                continue  # not set
+            try:
+                setattr(self, attribute, read(data[key]))
+            except _WrongType as exc:
+                self._report(path, key, data[key], str(exc))
+        headers = data.get("security_headers")
+        if isinstance(headers, dict):
+            for name, val in headers.items():
+                if val is None or val is False or isinstance(val, str):
+                    self.security_headers[str(name).lower()] = val or None
+                else:
+                    self._report(path, f"security_headers.{name}", val, "text, or null to leave the header out")
+        elif headers is not None:
+            self._report(path, "security_headers", headers, 'an object, like {"x-frame-options": "DENY"}')
+        if self.navigation not in ("spa", "mpa"):
+            self._report(path, "navigation", self.navigation, '"spa" or "mpa"', kept='"mpa"')
+
+    def _report(self, path: str, key: str, value: Any, expected: str, kept: str = "the default") -> None:
+        shown = json.dumps(value, ensure_ascii=False)
+        shown = shown if len(shown) <= 60 else shown[:60] + "..."
+        message = f'{path}: "{key}" must be {expected}, not {shown}. {kept[0].upper() + kept[1:]} is used.'
+        self.problems.append(message)
+        if message not in _reported:  # (a command may read the file more than once)
+            _reported.add(message)
+            log.warning("%s", message)
 
     @property
     def source_paths(self) -> list[str]:

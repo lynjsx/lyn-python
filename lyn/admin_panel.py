@@ -33,10 +33,10 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from ._net import rate_limit_address
+from ._net import came_through_proxy, rate_limit_address
 from .admin import Admin
 from .auth import Auth
-from .cache import Cache
+from .cache import Cache, MemoryStore
 from .db import Db
 from .env import Env
 from .errors import AuthError, LynError, RateLimitError, RpcError, ValidationError
@@ -46,25 +46,32 @@ from .http.uploaded_file import UploadedFile
 from .permissions import Permissions
 from .port_info import ADMIN_FEATURES, admin_docs, admin_text, fill, framework, json_for_script, read_ui_file
 from .runtime.server_registry import check_auth, check_permissions, declared_guards, finite_float, user_can
+from .table_reader import any_text
 
+# A parameter's type in the words the page knows: it converts what is typed, or a CSV's cells, by it
+_VALUE_TYPES = {"int": "int", "float": "float", "bool": "bool", "str": "string", "list": "array", "dict": "array"}
 _ADMIN_ROLES = frozenset({"admin", "super", "superadmin", "super_admin", "owner"})
 log = logging.getLogger("lyn")
 
 _LOOPBACK_STRINGS = frozenset({"127.0.0.1", "::1", "localhost"})
-# Headers a reverse proxy adds: the localhost-only dev console never answers through one.
-_PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
+# Sign-in attempts at one account from all new addresses together, per window of seconds
+_ACCOUNT_ATTEMPTS, _ACCOUNT_WINDOW = 20, 300
+# How long an address that signed in to an account is exempt from that account's limit
+_KNOWN_ADDRESS_SECONDS = 30 * 86_400
 
 
 class _LoginLimiter:
-    """Sliding-window brute-force limiter for `/_lyn/admin/api/login`: 10 tries a minute from one address, and 30 in
-    15 minutes on one account from all addresses together. At most MAX_KEYS of them are tracked: idle ones are
-    dropped first, then the oldest."""
+    """Sliding-window brute-force limiter for `/_lyn/admin/api/login`: 10 tries a minute from one address, and 20 in
+    5 minutes on one account from all addresses together that haven't signed in to it in the last 30 days (so other
+    people's guesses can't lock its owner out). At most MAX_KEYS of them are tracked: idle ones are dropped first,
+    then the oldest."""
 
     MAX_KEYS = 10_000
 
     def __init__(self) -> None:
         self._buckets: dict[str, list[float]] = {}
         self._windows: dict[str, float] = {}
+        self._known: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def attempt(self, key: str, max_attempts: int = 10, decay_seconds: int = 60) -> tuple[bool, int]:
@@ -97,10 +104,63 @@ class _LoginLimiter:
             self._buckets.pop(key, None)
             self._windows.pop(key, None)
 
+    def remember(self, key: str) -> None:
+        """`key` names an account and an address that has just signed in to it."""
+        now = time.monotonic()
+        with self._lock:
+            self._known.pop(key, None)
+            self._known[key] = now + _KNOWN_ADDRESS_SECONDS
+            while len(self._known) > self.MAX_KEYS:
+                del self._known[next(iter(self._known))]
+        if not isinstance(Cache.store(), MemoryStore):
+            try:
+                Cache.put(key, 1, ttl=_KNOWN_ADDRESS_SECONDS)
+            except Exception as exc:
+                log.warning("Lyn Admin remembers a sign-in in this process only: the cache store failed (%s)", type(exc).__name__)
+
+    def is_known(self, key: str) -> bool:
+        with self._lock:
+            if self._known.get(key, 0.0) > time.monotonic():
+                return True
+        if isinstance(Cache.store(), MemoryStore):
+            return False
+        try:
+            return Cache.get(key) is not None
+        except Exception:
+            return False
+
     def reset(self) -> None:
         with self._lock:
             self._buckets.clear()
             self._windows.clear()
+            self._known.clear()
+
+
+def _text(body: dict[str, Any], key: str) -> str:
+    """A text field of a JSON body: "" when it is left out or null, an error (422) when it is something else."""
+    value = body.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError(f"'{key}' must be text")
+    return value
+
+
+def _list(body: dict[str, Any], key: str, of: tuple[type, ...]) -> list[Any]:
+    value = body.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(isinstance(v, bool) or not isinstance(v, of) for v in value):
+        raise ValueError(f"'{key}' must be a list of {'names' if of == (str,) else 'ids'}")
+    return value
+
+
+def _row_id(value: Any, key: str) -> int:
+    """The id of a role or group, as the number or the digits a page sends."""
+    text = str(value)
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or not (text.isascii() and text.isdigit() and 0 < int(text[:20]) < 2**63):
+        raise ValueError(f"'{key}' must be the id of a role or group")
+    return int(text)
 
 
 class _RbacAccess:
@@ -273,7 +333,7 @@ class AdminPanel:
         if source.get("kind") == "env":
             same = hmac.compare_digest(cls._env_credential()["mark"], str(source.get("mark")))
             return user if same and cls.has_env_credentials() else None
-        if source.get("kind") != "db" or (source.get("dev") and Env.is_production()):
+        if source.get("kind") != "db" or (source.get("dev") and (Env.is_production() or cls.has_env_credentials())):
             return None
         row = Db.table(Auth.table_name()).where(str(source["col"]), source["id"]).first()
         if row is None:
@@ -297,7 +357,7 @@ class AdminPanel:
         peer = raw_peer if raw_peer is not None else request.remote_ip
         if not AdminPanel._is_loopback_ip(peer):
             return False
-        return not any(request.header(h) for h in _PROXY_HEADERS)
+        return not came_through_proxy(request.headers)
 
     @classmethod
     def session_cookie(cls, token: str, *, secure: bool = False, clear: bool = False) -> str:
@@ -810,6 +870,7 @@ class AdminPanel:
                     "name": pname,
                     "label": str(override["label"]) if isinstance(override.get("label"), str) else cls._humanize(pname),
                     "pyType": py_type,
+                    "valueType": _VALUE_TYPES.get(py_type, "mixed"),
                     "input": inp_type,
                     "source": source,
                     "required": bool(override["required"]) if "required" in override else (not optional and not nullable),
@@ -916,15 +977,17 @@ class AdminPanel:
             if not isinstance(body, dict):
                 return Response.json({"ok": False, "error": "JSON payload required"}, status=400)
             saved = Permissions.save_custom_permission(
-                key=str(body.get("key") or ""),
-                label=str(body.get("label") or ""),
-                category=str(body.get("category") or ""),
-                description=str(body.get("description") or ""),
+                key=_text(body, "key"),
+                label=_text(body, "label"),
+                category=_text(body, "category"),
+                description=_text(body, "description"),
             )
             return Response.json({"ok": True, "permission": saved})
         if request.method == "DELETE":
             body = request.json
-            key = str(body.get("key") or "") if isinstance(body, dict) else str(request.query.get("key") or "")
+            key = _text(body, "key") if isinstance(body, dict) else str(request.query.get("key") or "")
+            if not key.strip():
+                return Response.json({"ok": False, "error": "Permission key is required"}, status=400)
             access.require([key])  # this takes the key away from every role
             deleted = Permissions.delete_custom_permission(key)
             return Response.json({"ok": True, "deleted": deleted})
@@ -937,12 +1000,11 @@ class AdminPanel:
             body = request.json
             if not isinstance(body, dict):
                 return Response.json({"ok": False, "error": "JSON payload required"}, status=400)
-            raw_id = body.get("id")
-            rid = int(raw_id) if raw_id is not None and str(raw_id).isdigit() and int(raw_id) > 0 else None
-            name = str(body.get("name") or "")
-            slug = str(body["slug"]) if isinstance(body.get("slug"), str) else None
-            description = str(body.get("description") or "")
-            perms = [str(p) for p in body["permissions"]] if isinstance(body.get("permissions"), list) else []
+            rid = _row_id(body.get("id"), "id") if body.get("id") not in (None, "", 0) else None
+            name = _text(body, "name")
+            slug = _text(body, "slug") or None
+            description = _text(body, "description")
+            perms = _list(body, "permissions", (str,))
             access.require(perms)
             if rid is not None:
                 access.require_role(rid)
@@ -957,10 +1019,8 @@ class AdminPanel:
             body = request.json
             raw_id = body.get("id") if isinstance(body, dict) else request.query.get("id")
             try:
-                rid = int(raw_id or 0)
-            except (TypeError, ValueError):
-                rid = 0
-            if rid <= 0:
+                rid = _row_id(raw_id, "id")
+            except ValueError:
                 return Response.json({"ok": False, "error": "Role id is required"}, status=400)
             access.require_role(rid)
             return Response.json({"ok": True, "deleted": Permissions.delete_role(rid)})
@@ -973,13 +1033,12 @@ class AdminPanel:
             body = request.json
             if not isinstance(body, dict):
                 return Response.json({"ok": False, "error": "JSON payload required"}, status=400)
-            raw_id = body.get("id")
-            gid = int(raw_id) if raw_id is not None and str(raw_id).isdigit() and int(raw_id) > 0 else None
-            name = str(body.get("name") or "")
-            slug = str(body["slug"]) if isinstance(body.get("slug"), str) else None
-            description = str(body.get("description") or "")
-            role_ids = [int(x) for x in body["roleIds"]] if isinstance(body.get("roleIds"), list) else []
-            member_ids = [str(x) for x in body["memberIds"]] if isinstance(body.get("memberIds"), list) else []
+            gid = _row_id(body.get("id"), "id") if body.get("id") not in (None, "", 0) else None
+            name = _text(body, "name")
+            slug = _text(body, "slug") or None
+            description = _text(body, "description")
+            role_ids = [_row_id(x, "roleIds") for x in _list(body, "roleIds", (int, str))]
+            member_ids = [str(x) for x in _list(body, "memberIds", (int, str))]
             for role_id in role_ids:
                 access.require_role(role_id)
             if gid is not None:
@@ -995,10 +1054,8 @@ class AdminPanel:
             body = request.json
             raw_id = body.get("id") if isinstance(body, dict) else request.query.get("id")
             try:
-                gid = int(raw_id or 0)
-            except (TypeError, ValueError):
-                gid = 0
-            if gid <= 0:
+                gid = _row_id(raw_id, "id")
+            except ValueError:
                 return Response.json({"ok": False, "error": "User group id is required"}, status=400)
             access.require_group(gid)
             return Response.json({"ok": True, "deleted": Permissions.delete_user_group(gid)})
@@ -1012,8 +1069,11 @@ class AdminPanel:
         user_id = str(request.query.get("userId") or "").strip()
         if not user_id:
             return Response.json({"ok": False, "error": "Specify userId"}, status=400)
-        uid: int | str = int(user_id) if user_id.isdigit() else user_id
-        info = Permissions.inspect_user(uid)
+        info = Permissions.inspect_user(user_id)
+        # (An app may keep its users elsewhere: then those that have groups or roles here are the known ones)
+        known = Auth.account(user_id) is not None if self._has_db_users_table() else bool(info["groups"] or info["roles"])
+        if not known:
+            return Response.json({"ok": False, "error": "No such user"}, status=404)
         check_key = str(request.query.get("check") or "").strip()
         if check_key:
             info["check"] = {
@@ -1032,7 +1092,8 @@ class AdminPanel:
         if not Db.has_connection() or not Db.has_table(table):
             return []
         try:
-            rows = Db.table(table).order_by(id_col, "asc").limit(200).get()
+            with any_text(Db.connection()):
+                rows = Db.table(table).order_by(id_col, "asc").limit(200).get()
         except Exception:
             return []
         out: list[dict[str, Any]] = []
@@ -1395,15 +1456,19 @@ class AdminPanel:
             return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "POST"})
 
         payload = request.json
-        identity = str(payload.get("email") or payload.get("username") or "").strip() if isinstance(payload, dict) else ""
-        password = str(payload.get("password") or "") if isinstance(payload, dict) else ""
+        given = payload if isinstance(payload, dict) else {}
+        identity = self._typed(given.get("email")).strip() or self._typed(given.get("username")).strip()
+        password = self._typed(given.get("password"))
 
-        bucket = f"lyn_admin_login:{rate_limit_address(request.client_ip)}"
+        address = rate_limit_address(request.client_ip)
+        bucket = f"lyn_admin_login:{address}"
         ok_rate, retry = self._login_limiter.attempt(bucket, 10, 60)
-        # And per account: many addresses (a botnet) get no more guesses at one password than one does.
+        # And per account: many addresses (a botnet) get no more guesses at one password than one does. An address
+        # that has signed in to the account isn't held up by the others, so they can't lock its owner out.
         account = "lyn_admin_account:" + hashlib.sha256(identity.lower().encode("utf-8", "replace")).hexdigest()
-        if ok_rate and identity and password:
-            ok_rate, retry = self._login_limiter.attempt(account, 30, 900)
+        known = f"{account}:{address}"
+        if ok_rate and identity and password and not self._login_limiter.is_known(known):
+            ok_rate, retry = self._login_limiter.attempt(account, _ACCOUNT_ATTEMPTS, _ACCOUNT_WINDOW)
         if not ok_rate:
             return Response.json(
                 {"ok": False, "error": f"Too many login attempts. Try again in {retry}s."},
@@ -1501,11 +1566,19 @@ class AdminPanel:
                 {"ok": False, "error": "This account is not an administrator (its role, or the 'admin' ability)."}, status=403
             )
 
-        self._login_limiter.clear(bucket, 60)
-        self._login_limiter.clear(account, 900)
+        # The address's own count stays: signing in to one account must not buy more guesses at another.
+        self._login_limiter.clear(account, _ACCOUNT_WINDOW)
+        self._login_limiter.remember(known)
         token = self.encode_session(user, source=source)
         cookie = self.session_cookie(token, secure=request.is_secure or Env.is_production())
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
+
+    @staticmethod
+    def _typed(value: Any) -> str:
+        """A sign-in field as text: "" for what nobody types (a list, null, a NUL)."""
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            return ""
+        return "" if "\x00" in str(value) else str(value)
 
     @staticmethod
     def _rehash_if_needed(table: str, row: dict[str, Any], password: str, stored_pw: str) -> None:
@@ -1567,28 +1640,28 @@ class AdminPanel:
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
 
     def _is_local_dev_quick_login_allowed(self, request: Request, raw_peer: str | None) -> bool:
-        if not self.allow_loopback_dev:
+        """Signing in without a password: only in the dev console that nothing else protects, for a browser on this
+        machine that opened it as localhost. A tunnel to this machine is a loopback peer too, so a name that was
+        merely allowed (LYN_ADMIN_HOSTS) doesn't do, and nothing may have forwarded the request."""
+        if not self.allow_loopback_dev or Env.is_production():
             return False
-        if Env.is_production():
+        if self.guard is not None or self.ability is not None or self.authenticate is not None or self.has_env_credentials():
             return False
-        # Whatever else guards the console: a website whose name resolves to 127.0.0.1 is on localhost too.
         # (Browsers always send a Host.)
         host = request.header("host").strip()
-        if host and not self._is_local_host_name(host):
+        if host and not self._is_this_machine(host):
             return False
         return self._dev_peer_ok(request, raw_peer)
 
-    def _is_local_host_name(self, raw: str) -> bool:
+    def _is_this_machine(self, raw: str) -> bool:
         name = self._host_name(raw)
-        return name is not None and (
-            name == "localhost" or name.endswith(".localhost") or self._is_valid_ip(name) or name in self._allowed_host_names()
-        )
+        return name is not None and (name == "localhost" or name.endswith(".localhost") or self._is_loopback_ip(name))
 
     def _dev_admin_accounts(self, request: Request, raw_peer: str | None) -> list[dict[str, Any]]:
         if not self._is_local_dev_quick_login_allowed(request, raw_peer):
             return []
         try:
-            all_accs = Auth.impersonatable_accounts(50)
+            all_accs = Auth.impersonatable_accounts(500)
         except Exception:
             return []
         admins: list[dict[str, Any]] = []
@@ -1602,7 +1675,7 @@ class AdminPanel:
             clean.pop("password", None)
             clean.pop("password_hash", None)
             admins.append(clean)
-        return admins
+        return admins[:50]
 
     # -------------------------------------------------------------------------
     # Security & Host Checks
@@ -1623,12 +1696,11 @@ class AdminPanel:
 
     def _host_error(self, request: Request) -> Response | None:
         allowed = self._allowed_host_names()
-        guarded = (
-            self.guard is not None
-            or self.ability is not None
-            or self.authenticate is not None
-            or self.has_env_credentials()
-        )
+        guarded = self.guard is not None or self.ability is not None or self.authenticate is not None
+        if not guarded and self.has_env_credentials():
+            # A password in .env protects a deployed console under any name; it doesn't make the developer's own
+            # server, with its passwordless Studio next door, one that answers to every name (DNS rebinding, tunnels)
+            guarded = Env.is_production() or not self.project.config.hot_reload
         if guarded and not allowed:
             return None
         raw = request.header("host").strip()
@@ -1719,13 +1791,19 @@ class AdminPanel:
 
     @staticmethod
     def _host_of(origin: str) -> str | None:
-        parts = urlsplit(origin)
+        try:
+            parts = urlsplit(origin)
+        except ValueError:
+            return None
         if not parts.hostname:
             return None
         host = parts.hostname.lower()
         scheme = (parts.scheme or "http").lower()
-        port = parts.port or (443 if scheme == "https" else 80)
-        return f"{host}:{port}"
+        try:
+            port = parts.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            return None
+        return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
     @staticmethod
     def _normalize_host(host: str, origin: str) -> str:

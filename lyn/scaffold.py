@@ -11,11 +11,12 @@ import json
 import os
 import re
 import secrets
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .errors import LynError
-from .model import plural, snake
+from .model import plural, singular, snake
 
 if TYPE_CHECKING:
     from .db import Connection
@@ -49,19 +50,23 @@ class Field:
 
 @dataclass
 class Crud:
+    """The names of a CRUD page. `table`: a table that is there already and keeps its name; else the model's plural."""
+
     model: str
     fields: list[Field] = field(default_factory=list)
+    table: str = ""
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Z][A-Za-z0-9]*", self.model):
             raise ScaffoldError(f"Model name '{self.model}' must be CamelCase letters and digits, e.g. Task or BlogPost")
         self.name = snake(self.model)
-        self.table = plural(self.name)
-        self.component = "".join(p.capitalize() for p in self.table.split("_"))
-        self.title = self.table.replace("_", " ").capitalize()
-        self.functions = (f"list_{self.table}", f"save_{self.name}", f"delete_{self.name}")
-        self.file = f"{self.table}.lynpy"
-        self.route = "/" + self.table.replace("_", "-")
+        self.table = self.table or _table_name(self.name)
+        words = snake(self.table).strip("_")
+        self.component = "".join(p.capitalize() for p in words.split("_"))
+        self.title = words.replace("_", " ").capitalize()
+        self.functions = (f"list_{words}", f"save_{self.name}", f"delete_{self.name}")
+        self.file = f"{words}.lynpy"
+        self.route = "/" + words.replace("_", "-")
 
 
 def parse_fields(spec: str) -> list[Field]:
@@ -727,15 +732,53 @@ def entry_file(kind: str) -> str:
     return f"import os\n\nfrom lyn import {value}\n\n{name} = {value}(os.path.dirname(os.path.abspath(__file__)))\n"
 
 
+# Words that are a plural already, or have none
+_NO_PLURAL = frozenset("people children men women data media series species news information equipment staff feedback".split())
+
+
+def _table_name(name: str) -> str:
+    """A new table's name: blog_post -> blog_posts, people -> people."""
+    return name if name.rpartition("_")[2] in _NO_PLURAL else plural(name)
+
+
 def crud_model(name: str) -> str:
     """The model of a CRUD page from what was typed: `Task` as it is, a table's name (`blog_posts`) as `BlogPost`."""
     raw = str(name).strip()
     if re.fullmatch(r"[a-z][a-z0-9_]*", raw):
         words = [w for w in raw.split("_") if w]
-        if words and words[-1].endswith("s") and not words[-1].endswith("ss"):
-            words[-1] = words[-1][:-3] + "y" if words[-1].endswith("ies") else words[-1][:-1]
+        if words[-1] not in _NO_PLURAL and not words[-1].endswith(("us", "is")):
+            words[-1] = singular(words[-1])
         raw = "".join(w.capitalize() for w in words)
     return raw
+
+
+def _crud_of(conn: Connection, typed: str) -> tuple[Crud, bool]:
+    """The CRUD page's names, and whether its table is there already. What was typed may be a table's name, which is
+    then used as it is (`people`, not `peoples`), or a model's (`Task`: the table tasks, or task when that exists)."""
+    # (only PostgreSQL tells Users from users)
+    tables = {t if conn.dialect == "postgres" else t.lower(): t for t in conn.tables()}
+    same = str if conn.dialect == "postgres" else str.lower
+    raw = tables.get(same(str(typed).strip()), str(typed).strip())
+    if raw in tables.values():
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", raw):
+            raise ScaffoldError(f"The table {raw} can't have a page made for it: its name has more than letters, digits and _")
+        return Crud(crud_model(snake(raw)), table=raw), True
+    crud = Crud(crud_model(raw))
+    for name in (crud.table, plural(crud.name), crud.name):
+        if name in tables:
+            return Crud(crud.model, table=tables[name]), True
+    return crud, False
+
+
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# Two clicks on Generate are two requests at once
+_crud_lock = threading.Lock()
 
 
 def generate_crud(
@@ -751,8 +794,15 @@ def generate_crud(
     """Writes the CRUD page of `model` into the project's pages folder (`lynpy make:crud`, Studio's CRUD generator).
 
     Reads the table's columns, or makes the table (a migration, run at once) from `fields`. Returns the page's
-    `path`, `component`, `table` and `route`, the `migration` file made (or None) and the columns `left_out`."""
-    import os
+    `path`, `component`, `table` and `route`, the `migration` file made (or None) and the columns `left_out`. An app
+    that compiled before still does: if the new page doesn't fit in it, nothing is written."""
+    with _crud_lock:
+        return _generate_crud(project, model, fields, virtual, guard, overwrite, stamp)
+
+
+def _generate_crud(
+    project: object, model: str, fields: str | None, virtual: bool, guard: str, overwrite: bool, stamp: str | None
+) -> dict[str, object]:
     from datetime import datetime, timezone
 
     from .compiler.file_compiler import FileCompiler
@@ -760,13 +810,16 @@ def generate_crud(
     from .migrations import Migrator
 
     cfg = project.config  # type: ignore[attr-defined]
-    crud = Crud(crud_model(model))
     wanted = parse_fields(fields) if fields else None
     if cfg.pages_path is None:
         raise ScaffoldError('This app has no pages folder ("pages" in lyn.json)')
+    conn = Db.connection()
+    crud, there = _crud_of(conn, model)
     path = os.path.join(cfg.pages_path, crud.file)
     if os.path.lexists(path) and not overwrite:
         raise ScaffoldError(f"{path} exists already: pass --force to replace it")
+    if os.path.islink(path):
+        raise ScaffoldError(f"{path} is a symbolic link: replace it by hand")
     others = {
         fn.name
         for file, cf in project.compiled_files.items()  # type: ignore[attr-defined]
@@ -779,10 +832,11 @@ def generate_crud(
             raise ScaffoldError(f"{fn}() is a server function of another page already: rename it first")
 
     left_out: list[str] = []
-    conn = Db.connection()
-    new_table = not conn.has_table(crud.table)
+    new_table = not there
     if new_table and wanted is None:
         raise ScaffoldError(f"There is no table {crud.table}: say what it holds with --fields=title:string,done:boolean")
+    if there and "id" not in {c["name"] for c in conn.columns(crud.table)}:
+        raise ScaffoldError(f"The table {crud.table} has no id column, which the page finds a row by")
     if wanted is None:
         wanted, left_out = read_fields(conn, crud.table)
     elif not new_table:
@@ -797,20 +851,39 @@ def generate_crud(
     code = crud_page(crud, guard, virtual=virtual)
     FileCompiler.compile_source(code, path)  # never leave a page that doesn't compile
 
-    made = None
+    directory, made = cfg.migrations_path, None
     if new_table:
-        directory = cfg.migrations_path
+        waiting = [m.name for m in Migrator.files(directory) if m.name.endswith(f"_create_{crud.table}")]
+        if waiting:
+            raise ScaffoldError(f"The migration {waiting[0]} makes the table {crud.table}: run it first (lynpy migrate)")
         name = f"{stamp or datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_create_{crud.table}"
         made = os.path.join(directory, name + ".py")
-        if os.path.lexists(made):
-            raise ScaffoldError(f"{made} exists already")
-        os.makedirs(directory, exist_ok=True)
-        with open(made, "w", encoding="utf-8") as fh:
-            fh.write(migration(crud.table, wanted))
-        Migrator().run([(m.name, m.up) for m in Migrator.files(directory) if m.name == name])
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(code)
+    known = {str(e) for e in project.check()}  # type: ignore[attr-defined]
+    before = None
+    if os.path.isfile(path):
+        with open(path, "rb") as fh:
+            before = fh.read()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as out:
+            out.write(code)
+        new = [e for e in project.check() if str(e) not in known]  # type: ignore[attr-defined]
+        if new:
+            raise ScaffoldError(f"The page doesn't fit in this app, so it wasn't made: {new[0]}")
+        if made is not None:
+            os.makedirs(directory, exist_ok=True)
+            with open(made, "x", encoding="utf-8") as out:
+                out.write(migration(crud.table, wanted))
+            Migrator().run([(m.name, m.up) for m in Migrator.files(directory) if m.name == name])
+    except BaseException:
+        if before is None:
+            _remove(path)
+        else:
+            with open(path, "wb") as fh:
+                fh.write(before)
+        if made is not None and not conn.has_table(crud.table):
+            _remove(made)
+        raise
     return {
         "path": path,
         "component": crud.component,

@@ -20,7 +20,7 @@ class Env:
             return {}
 
         loaded: dict[str, str] = {}
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:
             for raw in fh:
                 line = raw.strip()
                 if not line or line.startswith("#"):

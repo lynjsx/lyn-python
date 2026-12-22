@@ -6,6 +6,7 @@ POST and same origin) before it gets here; these methods only do the work and gi
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import re
 import time
 from typing import Any
 
+from . import table_reader
 from .auth import Auth
 from .cache import Cache
 from .db import Db
@@ -20,16 +22,16 @@ from .env import Env
 from .http.request import Request
 from .http.response import Response
 from .migrations import Migrator
-from .port_info import STUDIO_FEATURES, framework, studio_text
+from .port_info import STUDIO_FEATURES, framework, read_ui_file, studio_text
 from .queue import Queue
 from .studio import (
     ENV_PREFIXES,
     MASK,
-    SECRET_COLUMN_RE,
     SECRET_ENV_RE,
     RequestProfiler,
     StudioError,
     json_safe,
+    shown_row,
 )
 
 MAX_SQL_ROWS = 200
@@ -54,10 +56,20 @@ def _decorators(node: Any) -> list[str]:
 
 
 def _job_number(job_id: Any) -> int:
-    """A job's number for the page, which reads ids as numbers: lyn-python's ids are text (`job_<hex>`), so the
-    page gets a stable number made from it and sends that back to retry or forget the job."""
-    text = str(job_id)
-    return int(text) if text.isdigit() else int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:12], 16)
+    """A stable number made from a job's id, for a page that sends ids back as numbers (see _page_id)."""
+    return int(hashlib.sha256(str(job_id).encode("utf-8")).hexdigest()[:12], 16)
+
+
+@functools.lru_cache(maxsize=1)
+def _page_makes_numbers() -> bool:
+    return "Number(this.dataset.id)" in read_ui_file("studio.html")
+
+
+def _page_id(job_id: Any) -> str | int:
+    """A job's id as the page gets it. lyn-python's ids are text (`job_<hex>`), and the contract allows that. But the
+    shared page's first version turns an id into a number before it sends it back to retry or forget the job: with
+    that one a stable number stands in, and as soon as the page returns ids unchanged it gets the real ones."""
+    return _job_number(job_id) if _page_makes_numbers() else str(job_id)
 
 
 class StudioApi:
@@ -293,8 +305,8 @@ class StudioApi:
             row("rpc", "RPC", f"{fn.name}()", fn.name, fn.ast_node)
         builtin = [
             {"name": "Auth.security_headers_middleware()", "usage": "app.use(Auth.security_headers_middleware())",
-             "description": "Adds X-Content-Type-Options, X-Frame-Options, Referrer-Policy and a baseline CSP (every response gets lyn.json's \"security_headers\" anyway)"},
-            {"name": "Auth.cors_middleware()", "usage": 'app.use(Auth.cors_middleware(allowed_origins=["https://app.example"]))',
+             "description": "Adds X-Content-Type-Options, X-Frame-Options and Referrer-Policy (every response gets them anyway: lyn.json's \"security_headers\")"},
+            {"name": "Auth.cors_middleware()", "usage": 'app.use(Auth.cors_middleware(origin="https://app.example"))',
              "description": "Configurable CORS headers & OPTIONS preflight (never on Studio or the Admin Console)"},
             {"name": "@auth", "usage": '@auth or @auth("admin")',
              "description": "Requires a signed-in user and, with an ability, Auth.can() (302 to the login page on pages, 401/403 on API/RPC)"},
@@ -308,8 +320,9 @@ class StudioApi:
     def _impersonation_state(self) -> dict[str, Any]:
         Auth.clear_cache()
         user = Auth.user()
+        shown = Auth.public_user(user)
         return {
-            "currentUser": json_safe(Auth.public_user(user)) if user is not None else None,
+            "currentUser": shown_row(shown) if isinstance(shown, dict) else json_safe(shown),
             "isImpersonating": Auth.is_impersonating(),
             "impersonatorId": json_safe(Auth.impersonator_id()),
         }
@@ -320,28 +333,20 @@ class StudioApi:
             accounts = Auth.impersonatable_accounts(50)
         except Exception:
             accounts = []
-        return {**self._impersonation_state(), "accounts": json_safe(accounts)}
+        # `id` is what impersonation/start takes, whatever the table calls its key (Auth.configure(id_column=...))
+        rows = [{**shown_row(a), "id": json_safe(a.get(Auth.id_column()))} for a in accounts]
+        return {**self._impersonation_state(), "accounts": rows}
 
     def impersonation_start(self, req: Request) -> dict[str, Any]:
         self._boot()
         data = self._body(req)
         want_id, email = data.get("id"), data.get("email")
-        target: Any = None
-        try:
-            accounts = Auth.impersonatable_accounts(100)
-        except Exception:
-            accounts = []
-        for acc in accounts:
-            if want_id not in (None, "") and str(acc.get("id")) == str(want_id):
-                target = acc.get("id")
-                break
-            if email and str(acc.get("email") or "").lower() == str(email).lower():
-                target = acc.get("id")
-                break
+        if want_id in (None, "") and not (isinstance(email, str) and email.strip()):
+            raise StudioError("Specify an account id or email to impersonate", 400)
+        # Only an account that exists: signing in as a made-up id would throw away who is signed in now
+        target = Auth.account(want_id) if want_id not in (None, "") else Auth.account_by_email(str(email))
         if target is None:
-            if want_id in (None, ""):
-                raise StudioError("Specify an account id or email to impersonate", 400)
-            target = int(want_id) if str(want_id).isdigit() else str(want_id)
+            raise StudioError("No such account", 404)
         Auth.impersonate(target)
         return {"ok": True, **self._impersonation_state()}
 
@@ -358,10 +363,17 @@ class StudioApi:
             return {"connected": False, "tables": []}
         try:
             conn = Db.connection()
-            tables = [{"name": t, "rows": conn.table(t).count(), "columns": conn.columns(t)} for t in conn.tables()]
+            names = conn.tables()
         except Exception as exc:
             # A database that can't be reached: the page says it isn't connected, and why
             return {"connected": False, "tables": [], "error": str(exc)}
+        tables: list[dict[str, Any]] = []
+        for name in names:
+            try:
+                tables.append({"name": name, "rows": table_reader.count(conn, name), "columns": table_reader.columns(conn, name)})
+            except Exception as exc:
+                # One that can't be read (a virtual table without its module) doesn't take the others with it
+                tables.append({"name": name, "rows": None, "columns": [], "error": str(exc)})
         return {"connected": True, "driver": conn.dialect, "tables": tables}
 
     def db_rows(self, req: Request) -> dict[str, Any]:
@@ -374,26 +386,20 @@ class StudioApi:
 
         def number(name: str, default: int) -> int:
             raw = str(req.query.get(name, ""))
-            return int(raw) if raw.isascii() and raw.isdigit() else default
+            return int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 10 else default
 
-        page = max(1, number("page", 1))
         per_page = max(1, min(100, number("perPage", 25)))
-        columns = conn.columns(table)
-        query = conn.table(table)
-        if any(c["name"] == "id" for c in columns):
-            query = query.order_by("id", "desc")
-        found = query.paginate(page, per_page)
-        # Secrets in rows (password hashes, tokens) stay hidden: Studio shows data, not credentials
-        items = [
-            {k: (MASK if v is not None and SECRET_COLUMN_RE.search(str(k)) else json_safe(v)) for k, v in row.items()}
-            for row in found["rows"]
-        ]
+        total = table_reader.count(conn, table)
+        last = max(1, -(-total // per_page))
+        page = min(last, max(1, number("page", 1)))
+        columns = table_reader.columns(conn, table)
+        rows = table_reader.rows(conn, table, columns, per_page, (page - 1) * per_page)
         return {
-            "items": items,
-            "total": found["total"],
-            "page": found["page"],
-            "perPage": found["per_page"],
-            "lastPage": found["pages"],
+            "items": [shown_row(row) for row in rows],
+            "total": total,
+            "page": page,
+            "perPage": per_page,
+            "lastPage": last,
             "columns": columns,
         }
 
@@ -403,7 +409,8 @@ class StudioApi:
         self._boot()
         self._need_db()
         data = self._body(req)
-        sql = str(data.get("sql") or "").strip()
+        raw_sql = data.get("sql")
+        sql = raw_sql.strip() if isinstance(raw_sql, str) else ""
         allow_write = data.get("allowWrite") is True
         if not sql:
             raise StudioError("SQL query is required", 400)
@@ -415,7 +422,7 @@ class StudioApi:
         if problem is None:
             rows = sql_guard.select(conn, sql)
             ms = round((time.perf_counter() - start) * 1000.0, 2)
-            return {"type": "select", "rows": json_safe(rows[:MAX_SQL_ROWS]), "count": len(rows), "durationMs": ms}
+            return {"type": "select", "rows": [json_safe(r) for r in rows[:MAX_SQL_ROWS]], "count": len(rows), "durationMs": ms}
         affected = conn.execute_rowcount(sql)
         ms = round((time.perf_counter() - start) * 1000.0, 2)
         return {"type": "statement", "affected": affected, "durationMs": ms}
@@ -467,12 +474,13 @@ class StudioApi:
 
     def queue(self, req: Request) -> dict[str, Any]:
         self._boot()
-        records = Queue.manager().records()
+        manager = Queue.manager()
+        records = manager.records()
         active = [r for r in records if r["status"] in ("queued", "running")][:50]
         failed = [r for r in records if r["status"] == "failed"][-50:]
         jobs = [
             {
-                "id": _job_number(r["id"]),
+                "id": _page_id(r["id"]),
                 "jobId": r["id"],
                 "queue": "default",
                 "name": r["name"],
@@ -491,15 +499,15 @@ class StudioApi:
         ]
         dead = [
             {
-                "id": _job_number(r["id"]),
+                "id": _page_id(r["id"]),
                 "jobId": r["id"],
                 "queue": "default",
                 "name": r["name"],
                 "payload": json.dumps(json_safe(r.get("payload")), ensure_ascii=False),
-                "exception_class": "Exception",
+                "exception_class": r.get("error_class") or "",
                 "error_message": r.get("error"),
                 "attempts": r.get("attempts", 0),
-                "failed_at": self._ts(r.get("created_at")),
+                "failed_at": self._ts(manager.updated_at(r)),
             }
             for r in reversed(failed)
         ]
@@ -512,7 +520,7 @@ class StudioApi:
                 "progress": r.get("percent", 0),
                 "message": r.get("message"),
                 "error": r.get("error"),
-                "updatedAt": self._ts(r.get("created_at")),
+                "updatedAt": self._ts(manager.updated_at(r)),
             }
             for r in list(reversed(records))[:25]
         ]
@@ -520,10 +528,10 @@ class StudioApi:
 
     def _job_id(self, data: dict[str, Any]) -> str:
         want = data.get("id")
-        if want in (None, "", 0):
+        if isinstance(want, bool) or not isinstance(want, (str, int)) or want in ("", 0):
             raise StudioError("Specify a failed job id or all=true", 400)
         for r in Queue.manager().records():
-            if str(r["id"]) == str(want) or _job_number(r["id"]) == (want if isinstance(want, int) else -1):
+            if want == str(r["id"]) or want == _job_number(r["id"]):
                 return str(r["id"])
         raise StudioError("No such job", 404)
 
@@ -714,7 +722,7 @@ class StudioApi:
             html,
             headers={
                 "cache-control": "no-store",
-                "content-security-policy": "sandbox allow-scripts allow-forms; frame-ancestors 'self'",
+                "content-security-policy": "sandbox allow-scripts; frame-ancestors 'self'",
                 "x-frame-options": "SAMEORIGIN",
                 "x-content-type-options": "nosniff",
                 "referrer-policy": "no-referrer",

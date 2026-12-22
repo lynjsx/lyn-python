@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -562,7 +563,7 @@ class RemoteRegistry:
             except urllib.error.HTTPError as exc:
                 raw = exc.read(MAX_RESPONSE_BYTES + 1) if exc.fp else b""
                 status = exc.code
-            except (urllib.error.URLError, OSError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
                 if attempt < 3:
                     time.sleep(0.15 * attempt)
                     continue

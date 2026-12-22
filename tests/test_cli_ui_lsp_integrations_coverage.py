@@ -339,10 +339,9 @@ class UiRegistryKitStudioCoverageTest(unittest.TestCase):
         with patch("os.path.isfile", return_value=False):
             self.assertIsNone(ui_studio.builtin_demo_source("Pagination"))
 
-        # render_demo non-200 status -> UiError
-        with patch("lyn.http.app.App.handle", return_value=SimpleNamespace(status=500, body_string="boom")):
-            with self.assertRaises(UiError):
-                ui_studio.render_demo("P", "def P():\n    return <div/>\n", "def Demo():\n    return <P/>\n")
+        # A demo that fails to render -> UiError with its own message
+        with self.assertRaisesRegex(UiError, r"HTTP 500.*boom"):
+            ui_studio.render_demo("P", "def P():\n    raise ValueError('boom')\n", "def Demo():\n    return <P/>\n")
 
         # StudioApi and Studio edges
         with tempfile.TemporaryDirectory() as tmp:

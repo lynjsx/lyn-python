@@ -428,19 +428,18 @@ class Auth:
     @classmethod
     def impersonate(cls, user: Any) -> None:
         """Signs this browser in as `user` (a row of the users table, or an id), remembering who it was before so
-        stop_impersonating() can go back. Lyn Studio's Impersonation uses it; it needs a request being handled."""
+        stop_impersonating() can go back. Lyn Studio's Impersonation uses it; it needs a request being handled. An id
+        that the users table doesn't have is an error, and leaves the session as it is."""
+        target = user
+        if not isinstance(user, dict):
+            target = cls.account(user) if cls._has_users_table() else {cls._id_column: user}
+            if target is None:
+                raise LynError(f"There is no account with the id {user!r}")
         if not cls.is_impersonating():
             before = cls.user()
             original = before.get(cls._id_column) if isinstance(before, dict) else getattr(before, cls._id_column, None)
         else:
             original = cls.impersonator_id()
-        target = user
-        if not isinstance(user, dict) and cls._has_users_table():
-            from .db import Db
-
-            target = Db.table(cls._table).where(cls._id_column, user).first() or {cls._id_column: user}
-        elif not isinstance(user, dict):
-            target = {cls._id_column: user}
         cls.login(target, remember=cls.SESSION_TTL)
         as_id = target.get(cls._id_column) if isinstance(target, dict) else getattr(target, cls._id_column, None)
         # Bound to the account taken over: once this browser signs in as anybody else, the mark means nothing
@@ -501,13 +500,44 @@ class Auth:
         cls.add_response_cookie(cookie)
 
     @classmethod
+    def account(cls, account_id: Any) -> dict[str, Any] | None:
+        """The row of the users table with this id, without its password, or None. The id may come from a URL or a
+        JSON body: it has to be the row's own ("007" isn't 7, and `True` isn't 1)."""
+        if isinstance(account_id, bool) or not isinstance(account_id, (int, str)):
+            return None
+        # As text, so that one bigger than the database's integers is just not found
+        row = cls._find_account(cls._id_column, str(account_id))
+        return row if row is not None and str(row.get(cls._id_column)) == str(account_id) else None
+
+    @classmethod
+    def account_by_email(cls, email: str) -> dict[str, Any] | None:
+        """account(), found by its `email` column."""
+        text = str(email).strip()
+        return cls._find_account("email", text) or cls._find_account("email", text.lower())
+
+    @classmethod
+    def _find_account(cls, column: str, value: str) -> dict[str, Any] | None:
+        if not value or not cls._has_users_table():
+            return None
+        from .db import Db
+
+        try:
+            row = Db.table(cls._table).where(column, value).first()
+        except Exception:
+            return None  # no such column, or (PostgreSQL) not a value of its type
+        return cls.public_user(dict(row)) if row is not None else None
+
+    @classmethod
     def impersonatable_accounts(cls, limit: int = 50) -> list[dict[str, Any]]:
         from .db import Db
 
         if not Db.has_connection() or not Db.has_table(cls._table):
             return []
+        from .table_reader import any_text
+
         try:
-            rows = Db.table(cls._table).order_by(cls._id_column, "asc").limit(int(limit)).get()
+            with any_text(Db.connection()):
+                rows = Db.table(cls._table).order_by(cls._id_column, "asc").limit(int(limit)).get()
         except Exception:
             return []
         out: list[dict[str, Any]] = []

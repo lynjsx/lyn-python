@@ -1,26 +1,35 @@
 """Renders a UI component's demo for Lyn Studio (lyn/studio_api.py, `ui/remote/demo`).
 
-Demos run component code: the page is served with a CSP `sandbox` that gives the demo an opaque origin, so its
-scripts run but can't call Studio's API or the app.
+Demos run component code, on the server and in the browser: the Python runs in a process of its own (_demo_child.py),
+and the page is served with a CSP `sandbox` that gives the demo an opaque origin, so its scripts run but can't call
+Studio's API or the app.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
+from typing import Iterator
 
-from ..http.request import Request
 from ..runtime.browser_runtime import BrowserRuntime
 from .kit import EXTENSION, UiError, UiKit
 
 DEMOS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demos")
 
-_render_lock = threading.Lock()
+DEMO_SECONDS = 10
+DEMO_MAX_BYTES = 2_000_000
+
+_runs: dict[str, tuple[threading.Lock, int]] = {}
+_runs_lock = threading.Lock()
 _SCRIPT_SRC_RE = re.compile(r'<script src="[^"]*/([a-z]+)\.js"></script>')
 
 
@@ -32,37 +41,120 @@ def builtin_demo_source(name: str) -> str | None:
         return fh.read()
 
 
-def render_demo(component_name: str, component_source: str, demo_source: str) -> str:
-    """Renders `Demo()` from demo_source, next to the component, as a complete HTML page with the runtime inline."""
-    from ..http.app import App  # imported here: lyn.http imports Studio, which imports this module
+def _demo_command(folder: str) -> list[str]:
+    package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    child = os.path.join(package, "ui", "_demo_child.py")
+    return [sys.executable, "-I", "-B", child, os.path.dirname(package), folder]
 
-    name = UiKit.sanitize_name(component_name)
-    tmp = tempfile.mkdtemp(prefix="lyn-ui-demo-")
+
+def _demo_env(folder: str) -> dict[str, str]:
+    """The whole environment of a demo's process: nothing of the app's (its .env is in this one's)."""
+    env = {"PATH": os.defpath, "HOME": folder, "TMPDIR": folder, "TEMP": folder, "TMP": folder, "LANG": "C.UTF-8", "TZ": "UTC"}
+    if os.name == "nt" and "SYSTEMROOT" in os.environ:
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]  # Windows' Python doesn't start without it
+    return env
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    """Ends the process and everything it started. (Before wait(): until then its number can't be another's.)"""
     try:
-        os.makedirs(os.path.join(tmp, "ui", "components"))
-        os.makedirs(os.path.join(tmp, "ui", "pages"))
-        with open(os.path.join(tmp, "lyn.json"), "w", encoding="utf-8") as fh:
-            json.dump({"sources": ["ui"], "pages": "ui/pages", "navigation": "mpa", "studio": False}, fh)
-        with open(os.path.join(tmp, "ui", "components", name + EXTENSION), "w", encoding="utf-8") as fh:
-            fh.write(component_source)
-        # A page's component is named after its file: Demo() in demo.lynpy is the page at /demo.
-        with open(os.path.join(tmp, "ui", "pages", "demo" + EXTENSION), "w", encoding="utf-8") as fh:
-            fh.write(demo_source)
-        # Page state is per thread; one demo at a time keeps two renders from mixing theirs.
-        with _render_lock:
-            app = App.from_config(tmp)
-            if "Demo" not in app.project.components:
-                raise UiError("The demo file has no Demo() component")
-            res = app.handle(Request.build(method="GET", path="/demo", headers={"host": "127.0.0.1"}))
-        html = res.body_string
-        if res.status != 200:
-            raise UiError(f"The demo failed to render (HTTP {res.status}): {html[:300]}")
+        if os.name == "nt":
+            proc.kill()
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _run_demo(folder: str) -> str:
+    proc = subprocess.Popen(
+        _demo_command(folder),
+        cwd=folder,
+        env=_demo_env(folder),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    got: list[bytes] = []
+
+    def read() -> None:
+        assert proc.stdout is not None
+        got.append(proc.stdout.read(DEMO_MAX_BYTES + 1))
+
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        reader.start()
+        reader.join(DEMO_SECONDS)
+        late = reader.is_alive()
     finally:
-        # The app put its root on the import path. Left there, whoever creates that folder again (in a shared /tmp)
-        # would decide what this process imports next.
-        while tmp in sys.path:
-            sys.path.remove(tmp)
-        shutil.rmtree(tmp, ignore_errors=True)
+        _kill_group(proc)
+        proc.wait()
+        reader.join(1)
+        if proc.stdout is not None:
+            proc.stdout.close()
+    if late:
+        raise UiError(f"The demo took longer than {DEMO_SECONDS} seconds and was stopped")
+    out = got[0] if got else b""
+    if len(out) > DEMO_MAX_BYTES:
+        raise UiError(f"The demo's page is bigger than {DEMO_MAX_BYTES // 1_000_000} MB")
+    try:
+        answer = json.loads(out)
+    except ValueError:
+        raise UiError("The demo's process ended without an answer") from None
+    if not isinstance(answer, dict) or not isinstance(answer.get("html"), str):
+        raise UiError(str(answer.get("error") if isinstance(answer, dict) else "The demo's process gave no page"))
+    return answer["html"]
+
+
+@contextmanager
+def _one_run(key: str) -> Iterator[None]:
+    """One run of a demo at a time: a second request for the same one waits for the first."""
+    with _runs_lock:
+        lock, waiting = _runs.get(key, (threading.Lock(), 0))
+        _runs[key] = (lock, waiting + 1)
+    try:
+        if not lock.acquire(timeout=2 * DEMO_SECONDS):
+            raise UiError("This demo is still running")
+        try:
+            yield
+        finally:
+            lock.release()
+    finally:
+        with _runs_lock:
+            lock, waiting = _runs[key]
+            if waiting > 1:
+                _runs[key] = (lock, waiting - 1)
+            else:
+                del _runs[key]
+
+
+def render_demo(component_name: str, component_source: str, demo_source: str) -> str:
+    """Renders `Demo()` from demo_source, next to the component, as a complete HTML page with the runtime inline.
+
+    The code may be anybody's (a component from GitHub), so it runs in a process of its own (_demo_child.py): without
+    this one's environment, in a temporary folder, for at most DEMO_SECONDS, after which the process and all it started
+    are killed.
+    """
+    name = UiKit.sanitize_name(component_name)
+    key = hashlib.sha256("\0".join((name, component_source, demo_source)).encode("utf-8", "replace")).hexdigest()
+    with _one_run(key):
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="lyn-ui-demo-"))
+        try:
+            files = {
+                "lyn.json": json.dumps({"sources": ["ui"], "pages": "ui/pages", "navigation": "mpa", "studio": False, "debug": True}),
+                os.path.join("ui", "components", name + EXTENSION): component_source,
+                # A page's component is named after its file: Demo() in demo.lynpy is the page at /demo.
+                os.path.join("ui", "pages", "demo" + EXTENSION): demo_source,
+            }
+            for rel, text in files.items():
+                path = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(text)
+            html = _run_demo(tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def inline(m: re.Match[str]) -> str:
         js = BrowserRuntime.asset_content(m.group(1) + ".js")

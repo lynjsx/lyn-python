@@ -26,14 +26,16 @@ import decimal
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
 import uuid
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
+from ._net import came_through_proxy
 from .env import Env
 from .http.request import Request
 from .http.response import Response
@@ -46,8 +48,6 @@ SECRET_ENV_RE = re.compile(
 )
 SECRET_COLUMN_RE = re.compile(r"passw|secret|token|api_?key|salt|otp", re.IGNORECASE)
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-# Headers a reverse proxy adds: Studio is never served through one, even one on this machine.
-PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
 ENV_PREFIXES = ("LYN_", "PYTHON", "FLASK_", "DJANGO_", "FASTAPI_", "UVICORN_", "PORT", "HOST")
 HOSTS_ENV = "LYN_STUDIO_HOSTS"
 HEADER = "x-lyn-studio"
@@ -60,10 +60,19 @@ def _now_hms() -> str:
     return _dt.datetime.now().strftime("%H:%M:%S")
 
 
+# JavaScript reads a bigger integer as another one
+_MAX_SAFE_INTEGER = 2**53 - 1
+
+
 def json_safe(value: Any, depth: int = 0) -> Any:
-    """A value JSON can carry: bytes as their size, dates and decimals as text, deep or long values cut."""
+    """A value JSON can carry and the page can show: bytes as their size, dates, decimals, integers beyond 2^53 and
+    infinities as text, deep or long values cut."""
     if depth > 6:
         return "…"
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > _MAX_SAFE_INTEGER:
+        return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
@@ -86,6 +95,11 @@ def json_safe(value: Any, depth: int = 0) -> Any:
     return type(value).__name__
 
 
+def shown_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A database row for Studio: secrets in it (password hashes, tokens) are hidden, it shows data, not credentials."""
+    return {k: (MASK if v is not None and SECRET_COLUMN_RE.search(str(k)) else json_safe(v)) for k, v in row.items()}
+
+
 # --- The request & SQL profiler -----------------------------------------------------------------------------------
 
 
@@ -93,15 +107,16 @@ class RequestProfiler:
     """The last requests, in this process's memory: params, headers, route, user, response, SQL with timings.
 
     Sensitive headers (Cookie, Authorization, ...) and values under sensitive keys (password, token, ...) are
-    redacted before they are kept; so are SQL bindings that go to a sensitive column, look like a password hash, or
-    repeat a value redacted from the request.
+    redacted before they are kept, in the address as well as in the body; so are SQL bindings that go to a sensitive
+    column, look like a password hash, or repeat a value redacted from the request. Of a body without keys to go by
+    (text, a JSON body that was cut off) only the size is kept.
     """
 
     MAX_ENTRIES = 80
-    MAX_BODY_CHARS = 4096
     REDACT_HEADERS = ("cookie", "set-cookie", "authorization", "x-csrf-token", "x-api-key", "proxy-authorization")
     REDACT_KEYS = ("password", "password_confirmation", "passwd", "pwd", "passphrase", "secret", "token",
-                   "access_token", "refresh_token", "api_key", "apikey", "private_key", "credit_card", "cvv", "ssn")  # fmt: skip
+                   "access_token", "refresh_token", "api_key", "apikey", "private_key", "credit_card", "card_number", "cvv", "cvc",
+                   "ssn", "otp", "credential", "csrf", "signature")  # fmt: skip
     _HASH_RE = re.compile(r"^(?:\$(2[abxy]|argon2i|argon2id)\$|pbkdf2\$)")
 
     def __init__(self) -> None:
@@ -129,6 +144,10 @@ class RequestProfiler:
         param_names: Callable[[str], list[str] | None] | None = None,
     ) -> None:
         secrets_seen: set[str] = set()
+        route = json_safe(route) or {}
+        self._collect(dict(req.query), secrets_seen)
+        self._collect(route.get("params"), secrets_seen)
+        path = self._scrub(req.path, secrets_seen)
         status = int(res.status if res is not None else (status or 500))
         body = self._body(req, secrets_seen)
         rpc = None
@@ -137,39 +156,41 @@ class RequestProfiler:
             rpc = body
         queries = list(queries or [])
         total_sql = sum(float(q.get("durationMs") or 0) for q in queries)
-        res_headers = self._redact_headers(dict(res.headers)) if res is not None else {}
+        res_headers = self._redact_headers(dict(res.headers), secrets_seen) if res is not None else {}
         size = 0
         preview: Any = None
         if res is not None and not getattr(res, "is_stream", False):
             raw = res.body_bytes
             size = len(raw)
             preview = self._preview(raw, res.headers.get("content-type", ""))
-        qs = req.query_string
+            if isinstance(preview, str):
+                preview = re.sub(r'(name="csrf-token" content=")[^"]*', rf"\1{MASK}", preview)
+            preview = self._scrub_value(preview, secrets_seen)
         entry = {
             "id": os.urandom(4).hex(),
             "time": _now_hms(),
             "timestamp": time.time(),
             "method": req.method,
-            "uri": req.path + ("?" + qs if qs else ""),
-            "path": req.path,
+            "uri": path + ("?" + self._redact_query_string(req.query_string) if req.query_string else ""),
+            "path": path,
             "ip": req.remote_ip,
             "status": status,
             "durationMs": round(float(duration_ms), 2),
             "memoryMb": _peak_memory_mb(),
-            "route": json_safe(route),
+            "route": {**route, "params": self._sanitize(route.get("params") or {})} if route else None,
             "params": {
                 "query": self._sanitize(dict(req.query)),
-                "route": self._sanitize((route or {}).get("params") or {}),
+                "route": self._sanitize(route.get("params") or {}),
                 "body": body,
                 "rpc": rpc,
             },
-            "headers": self._redact_headers(dict(req.headers)),
+            "headers": self._redact_headers(dict(req.headers), secrets_seen),
             "context": {"user": self._user_summary(user), "isImpersonating": bool(impersonating), "values": {}},
             "response": {"status": status, "size": size, "headers": res_headers, "preview": preview},
             "queryCount": len(queries),
             "totalSqlMs": round(total_sql, 2),
             "queries": [self._redact_query(q, secrets_seen) for q in queries[:50]],
-            "error": error,
+            "error": self._scrub(error, secrets_seen) if error else error,
         }
         with self._lock:
             self._entries.insert(0, entry)
@@ -199,8 +220,8 @@ class RequestProfiler:
 
     @classmethod
     def is_sensitive_key(cls, key: str) -> bool:
-        low = str(key).lower()
-        return any(p in low for p in cls.REDACT_KEYS)
+        low = re.sub(r"[-_. ]", "", str(key).lower())  # cardNumber, card_number, card-number
+        return any(p.replace("_", "") in low for p in cls.REDACT_KEYS)
 
     @classmethod
     def _sanitize(cls, value: Any, depth: int = 0) -> Any:
@@ -224,7 +245,7 @@ class RequestProfiler:
             return
         if isinstance(value, dict):
             for k, v in value.items():
-                cls._collect(v, found, str(k), depth + 1)
+                cls._collect(v, found, key if key is not None and cls.is_sensitive_key(key) else str(k), depth + 1)
         elif isinstance(value, (list, tuple)):
             for v in value:
                 cls._collect(v, found, key, depth + 1)
@@ -240,20 +261,21 @@ class RequestProfiler:
         if "json" in ctype or text.lstrip().startswith(("{", "[")):
             try:
                 data = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 data = None
             if isinstance(data, (dict, list)):
                 self._collect(data, found)
                 return self._sanitize(data)
+            ctype = ("application/json" if data is not None else "malformed JSON") if "json" in ctype else ctype
         if "application/x-www-form-urlencoded" in ctype:
             from urllib.parse import parse_qsl
 
             form = dict(parse_qsl(text, keep_blank_values=True))
             self._collect(form, found)
             return self._sanitize(form)
-        if "multipart/form-data" in ctype:
-            return f"(multipart body, {len(raw)} bytes)"
-        return text if len(text) <= self.MAX_BODY_CHARS else text[: self.MAX_BODY_CHARS] + "… (truncated)"
+        # Nothing here says which part of it is a password
+        kind = "multipart" if "multipart/form-data" in ctype else ctype.split(";")[0].strip()
+        return f"({kind or 'untyped'} body, {len(raw)} bytes)"
 
     def _redact_rpc(self, payload: dict[str, Any], found: set[str], names_of: Any) -> dict[str, Any]:
         if isinstance(payload.get("batch"), list):
@@ -267,9 +289,8 @@ class RequestProfiler:
             for i, value in enumerate(args):
                 # A function that isn't known can't be matched by name: keep nothing that could be a secret
                 name = None if names is None else (names[i] if i < len(names) else (names[-1] if names else None))
-                if (names is None and isinstance(value, str)) or (name is not None and self.is_sensitive_key(name)):
-                    if isinstance(value, str) and value:
-                        found.add(value)
+                if (names is None and value is not None) or (name is not None and self.is_sensitive_key(name)):
+                    self._collect({"secret": value}, found)
                     args[i] = MASK
         elif isinstance(args, dict):
             for k, v in list(args.items()):
@@ -278,8 +299,37 @@ class RequestProfiler:
         return payload
 
     @classmethod
-    def _redact_headers(cls, headers: dict[str, str]) -> dict[str, str]:
-        return {k: (MASK if k.lower() in cls.REDACT_HEADERS else v) for k, v in headers.items()}
+    def _redact_headers(cls, headers: dict[str, str], found: set[str]) -> dict[str, str]:
+        out = {}
+        for k, v in headers.items():
+            if k.lower() in cls.REDACT_HEADERS or cls.is_sensitive_key(k):
+                out[k] = MASK
+            elif k.lower() in ("referer", "location") and "?" in v:  # an address may carry a token of its own
+                before, _, query = v.partition("?")
+                out[k] = cls._scrub(f"{before}?{cls._redact_query_string(query)}", found)
+            else:
+                out[k] = cls._scrub(v, found)
+        return out
+
+    @classmethod
+    def _redact_query_string(cls, query: str) -> str:
+        pairs = (part.partition("=") for part in query.split("&"))
+        return "&".join(f"{k}={MASK}" if eq and cls.is_sensitive_key(unquote(k)) else k + eq + v for k, eq, v in pairs)
+
+    @staticmethod
+    def _scrub(text: str, found: set[str]) -> str:
+        """`text` without the secrets seen in the request (not ones too short to be told from ordinary text)."""
+        for secret in sorted((s for s in found if len(s) >= 4), key=len, reverse=True):
+            text = text.replace(secret, MASK).replace(quote(secret, safe=""), MASK)
+        return text
+
+    @classmethod
+    def _scrub_value(cls, value: Any, found: set[str]) -> Any:
+        if isinstance(value, str):
+            return cls._scrub(value, found)
+        if isinstance(value, dict):
+            return {cls._scrub(k, found): cls._scrub_value(v, found) for k, v in value.items()}
+        return [cls._scrub_value(v, found) for v in value] if isinstance(value, list) else value
 
     def _redact_query(self, q: dict[str, Any], found: set[str]) -> dict[str, Any]:
         bindings = list(q.get("bindings") or [])
@@ -330,8 +380,8 @@ class RequestProfiler:
         if "json" in ctype.lower():
             try:
                 return cls._sanitize(json.loads(text))
-            except ValueError:
-                pass
+            except (ValueError, RecursionError):
+                return f"(malformed JSON, {len(raw)} bytes)"  # nothing in it can be masked by name
         return text if len(text) <= 512 else text[:512] + "…"
 
     @staticmethod
@@ -513,7 +563,7 @@ class Studio:
             loopback = ip.is_loopback or bool(mapped is not None and mapped.is_loopback)
         except ValueError:
             loopback = False
-        return loopback and not any(req.header(h) for h in PROXY_HEADERS)
+        return loopback and not came_through_proxy(req.headers)
 
     def allows(self, req: Request) -> bool:
         return self.refuse_request(req) is None
