@@ -96,8 +96,8 @@ jobs:
       - name: Coverage of the library
         run: |
           python -m coverage combine --quiet
-          python -m coverage report --fail-under=97.20
+          python -m coverage report --fail-under=97.25
       - name: Coverage of Studio, the Admin Console and lyn.json
         run: >
-          python -m coverage report --fail-under=99.00
+          python -m coverage report --fail-under=99.60
           --include='lyn/_net.py,lyn/admin.py,lyn/admin_panel.py,lyn/config.py,lyn/env.py,lyn/migrations.py,lyn/permissions.py,lyn/port_info.py,lyn/scaffold.py,lyn/sql_guard.py,lyn/studio*.py,lyn/table_reader.py,lyn/ui/*.py'

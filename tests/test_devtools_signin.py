@@ -15,7 +15,9 @@ from lyn.admin import Admin
 from lyn.admin_panel import AdminPanel
 from lyn.cache import FileStore
 from lyn.errors import LynError
+from lyn.http.request import Request
 from lyn.http.response import Response
+from lyn.http.uploaded_file import UploadedFile
 from lyn.permissions import Permissions
 
 API = "/_lyn/admin/api/"
@@ -193,6 +195,15 @@ class PasswordSignInTest(Base):
             for odd in ("\ud800", "' OR 1=1 --", "\U0001f600@x.io", "</script>", "a" * 5000, "x\ny"):
                 AdminPanel.reset_login_limiter()
                 self.assertEqual(self.sign_in(app, odd, odd).status, 401, odd[:20])
+
+    def test_an_account_without_a_password_has_no_password_that_fits(self) -> None:
+        app = self.console(("Root", "admin"))  # one that signs in with GitHub, say
+        for stored in (None, "", 0, b"", "not a hash"):
+            Db.table("users").where("id", 1).update({"password": stored})
+            for typed in ("None", "null", "0", "b''", "not a hash", " "):
+                with self.subTest(stored=stored, typed=typed):
+                    AdminPanel.reset_login_limiter()
+                    self.assertIn(self.sign_in(app, "root@x.io", typed).status, (401, 422))
 
     def test_ten_guesses_a_minute_from_one_address(self) -> None:
         app = self.console()
@@ -479,6 +490,21 @@ class SchemaTest(Base):
                 self.assertEqual((p["placeholder"], p["help"]), ("", ""))
         self.assertEqual({g["name"]: g["types"] for g in schema["groups"]}, {"Users": {"table": 1, "import": 1}, "Ops": {"action": 2}})
         self.assertEqual((schema["counts"]["adminRpcs"], schema["mode"], schema["loggedIn"]), (2, "dev-loopback", False))
+
+    def test_what_a_plain_python_function_takes(self) -> None:
+        """One of app/bootstrap.py: its annotations are the classes, not their names, and the request is no field."""
+
+        def who(by: Request, note: str = "x", picture: UploadedFile = None) -> dict[str, Any]:  # type: ignore[assignment]
+            return {"method": by.method, "note": note, "picture": picture}
+
+        who.__annotations__ = {"by": Request, "note": str, "picture": UploadedFile}
+        app = self.app()
+        Admin.register("who", who, group="Ops")
+        item = self.api(app, "", "GET", "schema")[1]["items"][0]
+        self.assertEqual([(p["name"], p["input"]) for p in item["params"]], [("note", "text"), ("picture", "file")])
+        for args in ({"note": "y"}, {"note": "y", "by": {"method": "HACK"}}):
+            status, out = self.api(app, "", "POST", "invoke", {"id": item["id"], "args": args})
+            self.assertEqual((status, out.get("result")), (200, {"method": "POST", "note": "y", "picture": None}), out)
 
     def test_invoke(self) -> None:
         app, _ = self.schema()
