@@ -672,7 +672,7 @@ def Dashboard():
 
 def app_name(folder: str) -> str:
     """The app's name from its folder: my-shop is "My Shop"."""
-    words = [w for w in re.split(r"[^A-Za-z0-9]+", os.path.basename(os.path.normpath(folder))) if w]
+    words = [w for w in re.split(r"[\W_]+", os.path.basename(os.path.normpath(folder))) if w]
     return " ".join(w[:1].upper() + w[1:] for w in words) or "My App"
 
 

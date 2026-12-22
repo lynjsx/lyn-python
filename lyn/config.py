@@ -53,6 +53,7 @@ def _read_flag(value: Any) -> bool:
 
 def _read_count(value: Any) -> int:
     number = int(value) if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) < 19 else value
+    number = int(number) if isinstance(number, float) and number.is_integer() else number  # 1e6
     if isinstance(number, bool) or not isinstance(number, int) or number < 1:
         raise _WrongType("a number above 0")
     return number
@@ -82,8 +83,8 @@ def _read_sources(value: Any) -> list[str]:
     return list(names)
 
 
-def _read_hsts(value: Any) -> str | bool:
-    if isinstance(value, (bool, str)):
+def _read_hsts(value: Any) -> str | bool | None:
+    if value is None or isinstance(value, (bool, str)):
         return value
     raise _WrongType("true, false or the header's value")
 

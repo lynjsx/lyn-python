@@ -1,0 +1,247 @@
+"""lyn.json with mistakes in it, `lynpy new` and the other commands in awkward places, and files from Windows."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import logging
+import os
+import socket
+import subprocess
+import sys
+import unittest
+from typing import Any
+
+from devtools_base import DevtoolsCase, Studio, call
+from test_devtools_studio import StudioCase
+from lyn import App, Config, Db, Project
+from lyn import config as config_module
+from lyn.cli import Cli
+from lyn.config import ConfigError
+from lyn.scaffold import PRESETS
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class LynJsonTest(DevtoolsCase):
+    DEFAULTS = {
+        "name": None, "sources": ["ui"], "pages_dir": "ui/pages", "components_dir": None, "public_dir": "public", "bootstrap": None, "database": None,
+        "migrations_dir": "database/migrations", "cache_dir": ".lyn-cache", "port": 8080, "studio_hosts": [], "max_json_bytes": 1024 * 1024, "hsts": None,
+        "trusted_proxies": [], "rpc_origins": [], "middleware": [], "studio": None, "debug": None, "rpc_path": "/_lyn/rpc",
+    }  # fmt: skip
+
+    def setUp(self) -> None:
+        super().setUp()
+        config_module._reported.clear()
+
+    def load(self, content: Any) -> tuple[Config, list[str]]:
+        """The Config, and what was logged while it was read."""
+        self.write("lyn.json", content if isinstance(content, (str, bytes)) else json.dumps(content))
+        log = logging.getLogger("lyn.config")
+        log.setLevel(logging.WARNING)
+        with self.assertLogs("lyn.config", "WARNING") as seen:
+            log.warning("start")
+            cfg = Config.load_file(self.root)
+        return cfg, [r.getMessage() for r in seen.records][1:]
+
+    def test_each_wrong_value_is_named_and_the_rest_counts(self) -> None:
+        wrong = {
+            "name": 5, "sources": "ui", "pages": 7, "components": ["x"], "public": {}, "bootstrap": True, "database": 3.5, "migrations": ["m"], "cache": 1, "port": "80a",
+            "studio_hosts": "a.example", "max_json_bytes": -1, "hsts": 5, "trusted_proxies": [1], "rpc_origins": {"a": 1}, "middleware": 5, "studio": "yes", "debug": [1], "rpc_path": 9,
+        }  # fmt: skip
+        attributes = {key: attribute for key, (attribute, _) in config_module._KEYS.items()}
+        for key, value in wrong.items():
+            with self.subTest(key):
+                config_module._reported.clear()
+                other = {"max_live_streams": 7} if key != "name" else {"port": 9001}
+                cfg, said = self.load({key: value, **other})
+                self.assertEqual(getattr(cfg, attributes[key]), self.DEFAULTS[attributes[key]])
+                self.assertEqual((len(said), len(cfg.problems)), (1, 1), said)
+                self.assertIn(f'"{key}" must be ', said[0])
+                self.assertIn(os.path.join(self.root, "lyn.json"), said[0])
+                self.assertEqual((cfg.max_live_streams, cfg.port), (7, 8080) if key != "name" else (200, 9001))
+        cfg, said = self.load({**wrong, "navigation": "mpa"})
+        self.assertEqual((len(cfg.problems), cfg.navigation), (len(wrong), "mpa"))
+
+    def test_a_mistake_is_told_once(self) -> None:
+        self.assertEqual(len(self.load({"port": "x"})[1]), 1)
+        cfg, said = self.load({"port": "x"})
+        self.assertEqual((said, len(cfg.problems)), ([], 1))
+
+    def test_numbers_flags_and_lists(self) -> None:
+        for value, port in ((9001, 9001), ("9001", 9001), (65535, 65535), (9001.0, 9001), (0, 8080), (65536, 8080), (-1, 8080), (True, 8080), (80.5, 8080), ("９", 8080), (2**70, 8080), (None, 8080), ("", 8080)):
+            with self.subTest(value):
+                self.assertEqual(self.load({"port": value})[0].port, port)
+        self.assertEqual(self.load('{"max_body_bytes": 1e6}')[0].max_body_bytes, 1_000_000)
+        for value, on in ((True, True), (False, False), (1, True), (0, False), ("no", None), (2, None)):
+            self.assertIs(self.load({"studio": value})[0].studio, on)
+        self.assertEqual(self.load({"sources": {"ui": "App"}})[0].sources, ["ui"])  # an early format
+        for value in ([""], [None], ["ui", 5]):
+            self.assertEqual(self.load({"sources": value})[0].sources, ["ui"])
+        cfg, said = self.load({"hsts": None, "studio_hosts": None, "database": "", "pages": False})
+        self.assertEqual((said, cfg.hsts, cfg.pages_path), ([], None, None))
+
+    def test_security_headers_and_navigation(self) -> None:
+        cfg, said = self.load({"security_headers": {"X-Frame-Options": "DENY", "referrer-policy": None, "x-a": 5}, "navigation": "ajax"})
+        self.assertEqual((cfg.security_headers["x-frame-options"], cfg.security_headers["referrer-policy"], "x-a" in cfg.security_headers), ("DENY", None, False))
+        self.assertEqual([m.split('"')[1] for m in said], ["security_headers.x-a", "navigation"])
+        self.assertEqual(len(self.load({"security_headers": ["x"]})[1]), 1)
+
+    def test_what_is_not_a_configuration_at_all(self) -> None:
+        for content, said in (("", "line 1"), ('{"sources": [}', "line 1, column 14"), ("[]", "must hold a JSON object"), ("5", "JSON object"), ('"x"', "JSON object"), ("null", "JSON object"),
+                              ("{'a': 1}", "isn't valid JSON"), ("[" * 200_000, "nested too deep|isn't valid JSON"), ('{"a": 1}\n// comment', "line 2")):  # fmt: skip
+            with self.subTest(content[:20]):
+                self.write("lyn.json", content)
+                with self.assertRaisesRegex(ConfigError, said):
+                    Config.load_file(self.root)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(Cli.run(["check", self.root]), 1)
+                self.assertRegex(err.getvalue(), r"^Error: .*lyn\.json")
+
+    def test_unknown_keys_a_byte_order_mark_and_no_file(self) -> None:
+        cfg, said = self.load({"nmae": "x", "$schema": "y", "sourceDir": 5, "port": 9001})
+        self.assertEqual((said, cfg.port), ([], 9001))
+        cfg, said = self.load(b"\xef\xbb\xbf" + b'{\r\n  "name": "Caf\xc3\xa9 \xf0\x9f\x98\x80 </script>",\r\n  "port": 9002\r\n}\r\n')
+        self.assertEqual((said, cfg.name, cfg.port), ([], "Café \U0001f600 </script>", 9002))
+        os.unlink(os.path.join(self.root, "lyn.json"))
+        self.assertEqual(Config.load_file(self.root).sources, ["ui"])
+
+    def test_the_name_in_the_pages(self) -> None:
+        app = self.app({"name": 'A "b" </script><b>\u2028 é'})
+        page = call(app, "GET", "/_lyn/admin").body_string
+        self.assertNotIn("</script><b>", page)
+        self.assertIn("A &quot;b&quot; &lt;/script&gt;&lt;b&gt;", page)
+
+
+class NewTest(DevtoolsCase):
+    def lynpy(self, *args: str, code: int = 0) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            got = Cli.run(list(args))
+        self.assertEqual(got, code, out.getvalue())
+        return out.getvalue()
+
+    def test_in_a_folder_with_spaces_and_accents(self) -> None:
+        for preset in PRESETS:
+            Db.reset()
+            root = os.path.join(self.root, f"my {preset} é's app")
+            self.lynpy("new", root, f"--preset={preset}")
+            self.assertIn("No problems", self.lynpy("check", root))
+            self.lynpy("migrate", root)
+            app = App.from_config(root, hot=True)
+            self.assertIn(call(app, "GET", "/").status, (200, 302, 404) if preset == "api" else (200,))
+            self.assertEqual(call(app, "GET", "/_lyn/studio").status, 200)
+            with open(os.path.join(root, "lyn.json"), encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["name"], f"My {preset.capitalize()} É S App")
+
+    def test_into_a_folder_with_files(self) -> None:
+        self.write("README.md", "mine")
+        self.write("lyn.json", '{"name": "Mine"}')
+        self.write("ui/pages/index.lynpy", "def Index():\n    return <p>mine</p>\n")
+        said = self.lynpy("new", self.root)
+        self.assertEqual(said.count("Kept existing"), 2)
+        for rel, text in (("README.md", "mine"), ("lyn.json", '{"name": "Mine"}'), ("ui/pages/index.lynpy", "def Index():\n    return <p>mine</p>\n")):
+            with open(os.path.join(self.root, rel), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), text)
+        self.assertIn("No problems", self.lynpy("check", self.root))
+        self.assertEqual(self.lynpy("new", self.root).count("Kept existing"), len(self.files()) - 1)  # (all but README.md)
+
+    def files(self) -> list[str]:
+        return [f for folder, dirs, names in os.walk(self.root) for f in names if ".lyn-cache" not in folder and "__pycache__" not in folder]
+
+    def test_where_it_cannot_be(self) -> None:
+        path = self.write("file", "x")
+        self.assertIn("Can't write", self.lynpy("new", path, code=1))
+        self.assertIn("Can't write", self.lynpy("new", os.path.join(path, "x"), code=1))
+        self.assertIn("Usage", self.lynpy("new", code=1))
+        self.assertIn("Usage", self.lynpy("new", "a", "b", code=1))
+        self.assertIn("There is no folder", self.lynpy("serve", os.path.join(self.root, "none"), code=1))
+        self.assertIn("There is no folder", self.lynpy("check", os.path.join(self.root, "none"), code=1))
+        if os.name != "nt" and os.getuid() != 0:
+            os.chmod(self.root, 0o500)
+            self.addCleanup(os.chmod, self.root, 0o700)
+            self.assertIn("Permission denied", self.lynpy("new", os.path.join(self.root, "app"), code=1))
+
+    def test_a_port_that_is_taken(self) -> None:
+        self.app({"name": "x"})
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            port = taken.getsockname()[1]
+            said = self.lynpy("serve", self.root, f"--port={port}", code=1)
+            self.assertIn(f"Can't listen on 127.0.0.1:{port}", said)
+            self.write("lyn.json", json.dumps({"port": port}))
+            self.assertIn(f"127.0.0.1:{port}", self.lynpy("serve", self.root, code=1))
+        self.assertIn("at most 65535", self.lynpy("serve", self.root, "--port=65536", code=1))
+
+    def test_generated_files_and_their_folders(self) -> None:
+        self.app({"sources": ["ui"], "pages": "ui/pages", "components": "ui/components", "migrations": "database/migrations", "database": "database/app.sqlite"})
+        self.lynpy("make:page", "Admin/ReportList", self.root)
+        self.lynpy("make:component", "status_badge", self.root)
+        self.lynpy("make:model", "BlogPost", self.root)
+        self.lynpy("make:migration", "Create Blog-Posts", self.root)
+        made = {os.path.relpath(os.path.join(folder, f), self.root).replace(os.sep, "/") for folder, _, names in os.walk(self.root) for f in names}
+        self.assertLessEqual({"ui/pages/Admin/report_list.lynpy", "ui/components/StatusBadge.lynpy", "app/models/blog_post.py"}, made)
+        self.assertEqual(len([m for m in made if m.startswith("database/migrations/") and m.endswith("_create_blog_posts.py")]), 1)
+        self.assertEqual([d for d in os.listdir(self.root) if d != d.lower()], [])
+        self.lynpy("migrate", self.root)
+        self.assertIn("No problems", self.lynpy("check", self.root))
+
+    def test_a_project_nobody_can_write_in(self) -> None:
+        if os.name == "nt" or os.getuid() == 0:
+            self.skipTest("needs a user who isn't root")
+        root = os.path.join(self.root, "app")
+        self.lynpy("new", root)
+        folders = [folder for folder, _, _ in os.walk(root)]
+        self.addCleanup(lambda: [os.chmod(f, 0o700) for f in folders])
+        for folder in folders:
+            os.chmod(folder, 0o500)
+        app = App(Project(Config.load_file(root))).hot()
+        self.assertEqual(call(app, "GET", "/").status, 200)
+        st = Studio(app)
+        for action in ("overview", "routes", "diagnostics", "ui/catalog", "cache", "queue", "profiler"):
+            self.assertEqual(st.ask("GET", action).status, 200, action)
+        self.assertFalse(st.get("db/tables")["connected"] and st.get("db/tables")["tables"])
+        status, out = st.post("ui/add", {"name": "Pagination"})
+        self.assertEqual((status, "Permission denied" in out["error"]), (500, True))
+
+    def test_the_command_itself(self) -> None:
+        """A mistake is a line on the error output, never a traceback."""
+        self.write("lyn.json", "{")
+        env = {**os.environ, "PYTHONPATH": REPO}
+        out = subprocess.run([sys.executable, "-c", "from lyn.cli import main; main()", "serve", self.root], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual((out.returncode, out.stdout, "Traceback" in out.stderr), (1, "", False))
+        self.assertIn("isn't valid JSON", out.stderr)
+
+
+class WindowsFilesTest(StudioCase):
+    """An app checked out with CRLF line endings."""
+
+    def test_every_kind_of_file(self) -> None:
+        files = {
+            "lyn.json": '{\n  "name": "Shop",\n  "sources": ["ui"],\n  "bootstrap": "app/bootstrap.py",\n  "database": "app.sqlite"\n}\n',
+            ".env": "# comment\nAPP_KEY=" + "k" * 40 + "\nGREETING=\"hi\"\n",
+            "app/bootstrap.py": "from words import WORD\n\nfrom lyn import Env\n\nEnv.load('%s')\nassert WORD == 'ok'\n" % os.path.join(self.root, ".env").replace(os.sep, "/"),
+            "app/words.py": "WORD = 'ok'\n",
+            "ui/pages/index.lynpy": 'from lyn import Db, Env\n\nTEXT = """a\nb"""\n\n\ndef Index():\n    n = state(0)\n\n    def go(e):\n        n = n + 1\n\n    return (\n        <main onClick={go}>\n            {Env.get("GREETING")} {len(TEXT)} {Db.table("notes").count()}\n        </main>\n    )\n',
+            "database/migrations/001_notes.sql": "CREATE TABLE notes (id INTEGER PRIMARY KEY);\nINSERT INTO notes VALUES (1);\n-- down\nDROP TABLE notes;\n",
+        }
+        for rel, text in files.items():
+            self.write(rel, text.replace("\n", "\r\n"))
+        for key in ("GREETING", "APP_KEY"):
+            self.addCleanup(os.environ.pop, key, None)
+        st = Studio(App.from_config(self.root, hot=True))
+        self.assertEqual(st.post("migrations/run")[1].get("applied"), ["001_notes"])
+        res = call(st.app, "GET", "/")
+        self.assertEqual(res.status, 200, res.body_string)
+        self.assertRegex(res.body_string, r">\s*hi 3 1\s*<")
+        self.assertEqual(st.get("diagnostics")["problems"], [])
+        self.assertEqual({r["key"]: r["value"] for r in st.get("overview")["env"] if r["fromFile"]}["GREETING"], "hi")
+        bundle = st.post("ui/export", {"file": "ui/pages/index.lynpy"})[1]["bundle"]
+        self.assertEqual(bundle["components"], ["Index"])
+
+
+if __name__ == "__main__":
+    unittest.main()

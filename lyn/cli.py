@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import glob
 import json
 import os
@@ -142,6 +143,8 @@ class Cli:
         wanted = usage.count("<")
         if len(pos) < wanted or len(pos) > wanted + 1:
             raise UsageError(f"Usage: lynpy {self._cmd} {usage}{' ' if usage else ''}[target]")
+        if len(pos) > wanted and not os.path.exists(pos[wanted]):
+            raise UsageError(f"There is no folder {pos[wanted]}")
         return (pos[wanted] if len(pos) > wanted else os.getcwd()), pos[:wanted], opts
 
     @staticmethod
@@ -166,11 +169,13 @@ class Cli:
         target = os.path.abspath(pos[0])
         for name, content in new_project(preset, self._stamp(), app_name(target)).items():
             path = os.path.join(target, *name.split("/"))
-            if name.endswith("_create_users.py") and glob.glob(os.path.join(os.path.dirname(path), "*_create_users.py")):
+            if name.endswith("_create_users.py") and glob.glob(os.path.join(glob.escape(os.path.dirname(path)), "*_create_users.py")):
                 continue
-            self._write_new(path, content)
-            if name == ".env":
-                os.chmod(path, 0o600)
+            try:
+                if self._write_new(path, content) and name == ".env":
+                    os.chmod(path, 0o600)
+            except OSError as exc:  # a file where a folder has to be, a folder nobody may write in
+                raise UsageError(f"Can't write {path}: {exc.strerror}") from exc
         print(f"Created lyn-python app in {target} (the layout: docs/project-structure.md)")
         if preset == "saas":
             print(f"Make its tables: lynpy migrate {pos[0]}")
@@ -192,6 +197,8 @@ class Cli:
         target, _, opts = self._target()
         host = str(opts.get("host", "127.0.0.1"))
         port = self._number(opts, "port", Config.load_file(target).port)
+        if port > 65535:
+            raise UsageError(f"--port is at most 65535, not {port}")
         replicas, split_port = self._number(opts, "replicas", 1), self._number(opts, "split-port", 0)
         if not every_service and ("replicas" in opts or "split-port" in opts):
             raise UsageError("--replicas and --split-port go with --split")
@@ -215,7 +222,12 @@ class Cli:
         try:
             if every_service:
                 split = self._start_services(app.project, target, max(1, replicas), split_port or None, hot)
-            DevServer(app, host=host, port=port).start()
+            try:
+                DevServer(app, host=host, port=port).start()
+            except OSError as exc:
+                if exc.errno not in (errno.EADDRINUSE, errno.EACCES, errno.EADDRNOTAVAIL):
+                    raise
+                raise UsageError(f"Can't listen on {host}:{port} ({exc.strerror}). Another port: --port={port + 1 if port < 65535 else 8080}") from exc
         except KeyboardInterrupt:
             pass
         finally:
