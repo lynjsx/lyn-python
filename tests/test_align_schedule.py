@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 import unittest
 from datetime import datetime, timezone
 from typing import Any
@@ -13,15 +15,18 @@ from lyn import Cache, Queue, Schedule, schedule
 NOON = datetime(2026, 12, 18, 12, 0)
 
 
-class ScheduleTest(unittest.TestCase):
+class EmptySchedule(unittest.TestCase):
     def setUp(self) -> None:
         Schedule.reset()
         Queue.reset()
         Cache.reset()
         self.ran: list[Any] = []
 
-    tearDown = setUp
+    def tearDown(self) -> None:
+        EmptySchedule.setUp(self)
 
+
+class ScheduleTest(EmptySchedule):
     def test_a_task_that_fails_does_not_stop_the_others(self) -> None:
         def boom() -> None:
             self.ran.append("boom")
@@ -93,6 +98,57 @@ class ScheduleTest(unittest.TestCase):
         Schedule.every_minute("tick", lambda: self.ran.append("tick"))
         Schedule.work(stop=lambda: next(turns), sleep=lambda s: self.assertTrue(0 < s <= 1))
         self.assertIn(len(self.ran), (1, 2))  # (2 when a minute began meanwhile)
+
+
+class TaskLockTest(EmptySchedule):
+    def test_the_lock_is_kept_as_long_as_it_says(self) -> None:
+        asked: list[Any] = []
+
+        class Store:
+            def add(self, key: str, value: Any, ttl: Any = None) -> bool:
+                asked.append((key, ttl))
+                return True
+
+            def forget(self, key: str) -> None:
+                asked.append(key)
+
+        Cache.use(Store())  # type: ignore[arg-type]
+        Schedule.cron("plain", "* * * * *", lambda: None)
+        Schedule.cron("locked", "* * * * *", lambda: None, without_overlapping=True, lock_minutes=7)
+        for task in Schedule.tasks():
+            Schedule.run_task(task, NOON, locked=lambda name=task.name: asked.append(name))
+        self.assertEqual(asked, [("lyn:schedule:locked", 420), "locked", "lyn:schedule:locked"])
+
+
+@unittest.skipUnless(hasattr(time, "tzset"), "the system's zone can't be changed here")
+class SystemZoneTest(EmptySchedule):
+    """Times without a zone are the system's, whose clocks change too."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        before = os.environ.get("TZ")
+
+        def back() -> None:
+            os.environ.pop("TZ", None)
+            if before is not None:
+                os.environ["TZ"] = before
+            time.tzset()
+
+        self.addCleanup(back)
+        os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"  # New York's rule, which needs no list of zones
+        time.tzset()
+
+    def test_when_clocks_change(self) -> None:
+        for expression, at, due in (
+            ("30 2 * * *", datetime(2027, 3, 14, 3, 0), True), ("30 2 * * *", datetime(2027, 3, 14, 3, 1), False), ("30 2 * * *", datetime(2027, 3, 15, 3, 0), False),
+            ("30 1 * * *", datetime(2027, 11, 7, 1, 30), True), ("30 1 * * *", datetime(2027, 11, 7, 1, 30, fold=1), False), ("*/30 * * * *", datetime(2027, 11, 7, 1, 30, fold=1), True),
+        ):  # fmt: skip
+            self.assertEqual(Schedule.matches(expression, at), due, f"{expression} {at!r}")
+
+    def test_the_next_runs(self) -> None:
+        Schedule.cron("x", "30 2 * * *", lambda: None)
+        runs = Schedule.next_runs(Schedule.tasks()[0], count=3, after=datetime(2027, 3, 13, 0, 0))
+        self.assertEqual([f"{r:%d %H:%M}" for r in runs], ["13 02:30", "14 03:00", "15 02:30"])
 
 
 class TaskArgumentTest(unittest.TestCase):

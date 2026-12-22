@@ -104,6 +104,11 @@ class RemoteTest(UiCase):
         hub.answers[address] = (200, json.dumps({"tree": tree}))
         out = self.studio().get(self.LIST)
         self.assertEqual([(i["name"], i["category"], i["demo"]) for i in out["items"]], [("Card", "Data", SHOWN), ("Box", "Extra", None)])
+        self.assertEqual([i["imageUrl"] for i in out["items"]], [None, None])
+        picture = os.path.dirname(os.path.dirname(FILE)) + "/preview/my card.png"
+        hub.answers[address] = (200, json.dumps({"tree": [*tree, {"path": picture, "type": "blob"}]}))
+        shown = self.studio().get(self.LIST)["items"][0]["imageUrl"]
+        self.assertEqual(shown, f"https://raw.githubusercontent.com/acme/kit/{SHA}/" + picture.replace(" ", "%20"))
         for answer, items in (((404, ""), []), ((200, "junk"), []), ((200, "[]"), []), ((200, '{"tree": 5}'), None)):
             hub.answers[address] = answer
             res = self.studio().ask("GET", self.LIST)

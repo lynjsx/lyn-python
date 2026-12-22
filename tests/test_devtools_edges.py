@@ -343,12 +343,51 @@ class RequestEdgesTest(StudioCase):
             self.assertEqual(Config.load_file(self.root).hsts_value(), header)
 
 
+class SilentError(Exception):
+    """One that says nothing."""
+
+
 class WhatIsLeftTest(DevtoolsCase):
     def test_the_overview_of_an_app_that_can_not_start(self) -> None:
         app = self.app()
         with patch.object(app.project, "boot", side_effect=RuntimeError("no database")):
             res = call(app, "GET", "/_lyn/studio/api/overview", {"x-lyn-studio": "1"})
         self.assertEqual((res.status, json.loads(res.body_string)["error"]), (500, "no database"))
+
+    def test_the_files_with_problems_come_first(self) -> None:
+        bad = "def Page():\n    return <p>\n"
+        app = self.app(files={"ui/pages/a.lynpy": "def A():\n    return <p>a</p>\n"})
+        for name in ("z", "m"):
+            self.write(f"ui/pages/{name}.lynpy", bad)
+        shown = json.loads(call(app, "GET", "/_lyn/studio/api/diagnostics", {"x-lyn-studio": "1"}).body_string)
+        self.assertEqual([(c["file"], c["errors"] > 0) for c in shown["checked"]], [("ui/pages/m.lynpy", True), ("ui/pages/z.lynpy", True), ("ui/pages/a.lynpy", False), ("ui/pages/index.lynpy", False)])
+
+    def test_an_error_without_a_message(self) -> None:
+        st = Studio(self.app())
+        with patch.object(Queue, "manager", side_effect=SilentError()):
+            res = st.ask("GET", "queue")
+        self.assertEqual((res.status, json.loads(res.body_string)["error"]), (500, "SilentError"))
+        with patch("lyn.studio_api.LiveHub.listing", side_effect=SilentError()):
+            self.assertEqual(st.get("live")["error"], "SilentError")
+
+    def test_a_queue_whose_database_nobody_named(self) -> None:
+        st = Studio(self.app())
+        Queue.use_database("jobs")
+        self.assertEqual(st.get("queue"), {"connected": False, "initialized": False, "stats": None, "jobs": [], "failed": [], "progress": []})
+
+    def test_a_host_the_console_does_not_answer_to(self) -> None:
+        app = self.app()
+        for host, shown in (("shop.example:8080", "shop.example"), ("a b", "a b")):
+            res = call(app, "GET", "/_lyn/admin/api/schema", {**ADMIN, "host": host})
+            self.assertIn(f"does not answer to Host '{shown}'", json.loads(res.body_string)["error"])
+
+    def test_a_job_that_said_nothing_yet(self) -> None:
+        st = Studio(self.app())
+        Queue.define("mail", lambda payload, job: None)
+        Queue.dispatch("mail", {})
+        shown = st.get("queue")
+        self.assertIsNone(shown["jobs"][0]["lastError"])
+        self.assertEqual((shown["progress"][0]["message"], shown["progress"][0]["error"]), ("Queued", None))
 
     def test_a_function_the_console_finds_twice_is_listed_once(self) -> None:
         self.app(files={

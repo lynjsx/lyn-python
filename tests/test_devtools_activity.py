@@ -166,6 +166,10 @@ class LiveTest(ActivityCase):
         self.assertEqual([e["payload"][-2:] for e in out["events"]], ["lf", "\\…", "é\"", "ll", "3}"])
         Db.connect(":memory:")
         self.assertEqual((st.get("live")["scope"], Db.connection().tables()), ("process", []))
+        import sqlite3
+
+        Db.connect(native=sqlite3.connect(os.path.join(self.root, "own.sqlite")), dialect="sqlite")  # a connection of the app's making
+        self.assertEqual(st.get("live")["scope"], "shared")
 
     def test_in_redis(self) -> None:
         class Store:
@@ -582,6 +586,17 @@ class SchedulesTest(ActivityCase):
         Db.connect(":memory:", name="odd").execute("BEGIN")
         with patch.object(Db.connection("odd"), "execute", self.raises(OSError("gone"))):
             task_runs._roll_back()  # (one that can't be ended doesn't keep the others)
+
+    def test_a_task_that_leaves_with_its_process(self) -> None:
+        """`schedule:work` may end by it a little later: until then the run isn't one that goes on."""
+        task = next(t for t in Schedule.tasks() if t.name == "exits")
+        with patch.object(activity_store, "in_tests", lambda: False):
+            ActivityStore.keep_in(self.tasks_app.project.config.cache_path)
+        with self.assertRaises(SystemExit):
+            Schedule.run_task(task, datetime.now())
+        shown = self.tasks()["exits"]
+        self.assertEqual((shown["running"], shown["lastRun"]["status"]), (False, "failed"))
+        self.assertTrue(Cache.add(Schedule.lock_name(task), 1))
 
     def test_two_clicks_in_one_moment(self) -> None:
         path = self.write("run.json", json.dumps({"id": "0:fine"}))
@@ -1045,9 +1060,20 @@ class MailTest(ActivityCase):
             with patch.object(main, "__spec__", None if spec is None else type("Spec", (), {"name": spec})), patch.object(sys, "argv", argv), patch.dict(os.environ, env):
                 self.assertEqual(in_tests(), wanted, (spec, argv, env))
 
+    def test_what_lynpy_serve_does_with_the_store(self) -> None:
+        with patch.object(activity_store.time, "time", lambda now=time.time() - 90_000: now):
+            Mail.deliver(to="a@example.com", subject="old", text="x")
+        (old,) = [self.studio_dir("mail", name) for name in os.listdir(self.studio_dir("mail"))]
+        os.remove(self.studio_dir("on.json"))
+        with patch("lyn.cli.DevServer.start"):
+            for options, environ, on in ((["--no-hot"], {}, False), ([], {"APP_ENV": "production"}, False), ([], {}, True)):
+                with patch.dict(os.environ, environ):
+                    Cli.run(["serve", self.root, *options])
+                self.assertEqual((os.path.exists(self.studio_dir("on.json")), os.path.exists(old)), (on, not on), (options, environ))
+
     def test_which_processes_keep(self) -> None:
         with patch.object(activity_store, "in_tests", lambda: False):
-            for start in ("wsgi", "asgi", "django", "queue:work", "schedule:run", "handle"):
+            for start in ("wsgi", "asgi", "django", "queue:work", "schedule:run", "schedule:work", "serve", "handle"):
                 ActivityStore.keep_in(None)
                 app = self.app()
                 if start == "wsgi":
@@ -1066,6 +1092,9 @@ class MailTest(ActivityCase):
                     DjangoAdapter(app).handle_django_request(type("R", (), {"META": {}, "path": "/", "method": "GET"})())
                 elif start == "handle":
                     call(app, "GET", "/")
+                elif start in ("schedule:work", "serve"):
+                    with patch("lyn.cli.DevServer.start"), patch.object(Schedule, "work"):
+                        Cli.run([start, self.root])
                 else:
                     Cli.run([start, self.root, *(["--once"] if start == "queue:work" else [])])
                 self.assertEqual(ActivityStore._keep_in is not None, start != "handle", start)
@@ -1082,7 +1111,12 @@ class LocksTest(DevtoolsCase):
             os.chmod(path, 0o777)
             with self.assertRaisesRegex(PermissionError, "another account"):
                 _fs.private_temp("x")
-        self.assertEqual((_fs.is_private("/no/such"), _fs.is_private(self.write("file", ""))), (False, False))
+        file = self.write("file", "")
+        os.chmod(file, 0o600)
+        self.assertEqual((_fs.is_private("/no/such"), _fs.is_private(file), _fs.is_private(self.folder())), (False, False, True))
+        if hasattr(os, "geteuid"):
+            with patch.object(_fs.os, "geteuid", lambda me=os.geteuid(): me + 1):
+                self.assertFalse(_fs.is_private(self.folder()), "somebody else's")
 
     def test_windows_locks(self) -> None:
         """(As its msvcrt has them; no Windows runs these tests.)"""

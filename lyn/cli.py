@@ -401,11 +401,10 @@ class Cli:
     # --- queue and schedule ------------------------------------------------------
 
     @staticmethod
-    def _worker(target: str) -> Project:
+    def _worker(target: str) -> None:
         """The app, in a process that sends its mails and runs its tasks: in development, Studio's list has them."""
         project = Project.from_config(target)
         ActivityStore.keep_in(project.config.cache_path)
-        return project
 
     def _cmd_queue_work(self) -> int:
         target, _, opts = self._target()

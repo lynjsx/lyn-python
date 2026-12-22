@@ -15,6 +15,7 @@ from lyn import _masking
 from lyn import App, Auth, Cache, Db, LiveHub, Queue, Schedule
 from lyn._sql_columns import placeholder_columns
 from lyn.admin_panel import AdminPanel
+from lyn.auth import _request_permissions
 from lyn.db import Connection
 from lyn.env import Env
 from lyn.http.response import Response, is_external_url, shown_address, without_controls
@@ -133,6 +134,9 @@ class ColumnsTest(unittest.TestCase):
             ("INSERT INTO t (a, secret) (VALUES (?, ?))", ["*", "*"]),
             ("INSERT INTO t (a, secret) VALUES ((?), ?)", ["a", "secret"]),
             ("SELECT * FROM t WHERE (id, token) IN ((?, ?), (?, ?)) AND a = ?", ["*", "*", "*", "*", "a"]),
+            ("INSERT INTO t (a, secret, b) SELECT coalesce(?, ?), ?, lower(?)", ["a", "a", "secret", "b"]),
+            ("INSERT INTO t (a, secret, b) VALUES (x.y, ?, ?)", ["secret", "b"]),
+            ("SELECT * FROM t WHERE coalesce(a, secret) = ? AND id IN (?, ?)", ["secret", "id", "id"]),
             (")))?", [None]), ("INSERT INTO t (a", []), ("INSERT INTO", []), ("data ->> ? = ?", [None, "data"]), ("", []),
         ):  # fmt: skip
             with self.subTest(sql):
@@ -156,6 +160,14 @@ class BindingsTest(DevtoolsCase):
         ):
             with self.subTest(sql):
                 self.assertEqual(self.shown(sql, params), wanted)
+
+    def test_secrets_in_harmless_columns(self) -> None:
+        """A password's hash is one wherever it goes; so is what the same request sent as a password."""
+        stored = Auth.hash_password("x", iterations=1000)
+        self.assertEqual(self.shown("UPDATE t SET a = ?, b = ?", [stored, b"abc"]), ["••••••••", "(3 bytes)"])
+        profiler = Studio(self.app()).app._studio._profiler
+        self.assertEqual(profiler._redact_query({"sql": "SELECT ?, ?, ?", "bindings": ["hunter2", "x", 5]}, {"hunter2"})["bindings"], ["••••••••", "x", 5])
+        self.assertEqual(profiler._redact_query({"bindings": ["x"]}, set())["bindings"], ["••••••••"])
 
     def test_one_that_was_read_otherwise_than_the_database_reads_it(self) -> None:
         with patch("lyn.studio.placeholder_columns", lambda sql: ["a"]):
@@ -277,6 +289,17 @@ class RolesTest(DevtoolsCase):
             with self.assertRaisesRegex(ValueError, "Role #999 not found."):
                 change()
         self.assertEqual(self.state(), before)
+
+    def test_a_change_counts_in_the_same_request(self) -> None:
+        """What a user may do is asked once per request, until a change."""
+        mia = {"id": 2}
+        token = _request_permissions.set({})
+        self.addCleanup(_request_permissions.reset, token)
+        self.assertFalse(Permissions.allowed("tickets.read", mia))
+        Permissions.set_user_roles(2, [self.role["id"]])
+        self.assertTrue(Permissions.allowed("tickets.read", mia))
+        Permissions.set_role_permissions(self.role["id"], [])
+        self.assertFalse(Permissions.allowed("tickets.read", mia))
 
     def test_two_saves_at_once(self) -> None:
         def save(keys: list[str]) -> Any:
