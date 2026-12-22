@@ -161,6 +161,14 @@ class HardeningRound2Test(unittest.TestCase):
             self.assertTrue(out.startswith(b"HTTP/1.1 400"), (name, out[:60]))
         many = b"".join(b"X-%d: " % i + b"a" * 4000 + b"\r\n" for i in range(40))
         self.assertIn(b" 431 ", self.raw(srv, b"GET / HTTP/1.1\r\nHost: x\r\n" + many + b"\r\n")[:20])
+        # The answer arrives though the client still sends: a connection closed with unread data would lose it
+        for much in (b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 90000000\r\n\r\n"):
+            with socket.create_connection(("127.0.0.1", srv.port), 10) as client:
+                client.sendall(much + b"a" * 300_000)
+                time.sleep(0.1)
+                client.sendall(b"a" * 300_000)
+                time.sleep(0.1)
+                self.assertRegex(client.recv(100), rb"^HTTP/1.1 (501|413) ")
         ok = self.raw(srv, b"GET / HTTP/1.1\r\nHost: x\r\nX-A: \xc3\xa9\ttab\r\nConnection: close\r\n\r\n")
         self.assertTrue(ok.startswith(b"HTTP/1.1 200"), ok[:60])
         self.assertNotIn(b"Python/", ok)

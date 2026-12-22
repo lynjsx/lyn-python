@@ -161,6 +161,30 @@ class DevServer:
                 self._reader = _DeadlineReader(self.connection)
                 self.rfile = io.BufferedReader(self._reader)
 
+            _refused = False  # answered before all of the request was read
+
+            def send_error(self, *args: Any, **kwargs: Any) -> None:
+                self._refused = True
+                super().send_error(*args, **kwargs)
+
+            def finish(self) -> None:
+                super().finish()
+                if self._refused:
+                    self._read_the_rest()
+
+            def _read_the_rest(self) -> None:
+                """Closing a connection with something unread in it throws away the answer that the client hasn't read
+                yet. So the rest is taken in for a second."""
+                end = time.monotonic() + 1.0
+                try:
+                    self.connection.shutdown(socket.SHUT_WR)
+                    while (left := end - time.monotonic()) > 0:
+                        self.connection.settimeout(left)
+                        if not self.connection.recv(65536):
+                            break
+                except OSError:
+                    pass
+
             def handle_one_request(self) -> None:
                 self._reader.deadline = time.monotonic() + DevServer.HEADER_TIMEOUT
                 try:
@@ -204,7 +228,7 @@ class DevServer:
 
             def _refuse(self, status: int, message: str) -> bool:
                 """Answers and closes: what follows on the connection can't be told from a new request."""
-                self.close_connection = True
+                self.close_connection = self._refused = True
                 self.requestline = self.raw_requestline.decode("latin-1").rstrip("\r\n")
                 self.command = self.command or "GET"  # (None again once http.server began to read the line)
                 if self.request_version == "HTTP/0.9":
@@ -283,7 +307,7 @@ class DevServer:
                 if limit is not None and length > limit:
                     # Answer without reading the body, then drop the connection (its unread bytes are garbage).
                     res = lyn_app._error_json(PayloadTooLarge(limit))
-                    self.close_connection = True
+                    self.close_connection = self._refused = True
                 else:
                     body = self._read_body(length)
                     hdrs: dict[str, str] = {}
