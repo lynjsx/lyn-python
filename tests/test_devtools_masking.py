@@ -278,6 +278,10 @@ class ConsoleErrorsTest(DevtoolsCase):
 
     SAYS, MASKED = f"app:{PASSWORD}@cache.internal is down", "••••••••@cache.internal is down"
 
+    def test_text_that_is_no_message(self) -> None:
+        """In the JSON of a page a word with a colon and an @ is mostly something else: only addresses with a scheme count."""
+        self.assertEqual(_masking.addresses("https://a:b@c.example npm:x/y@1.2"), "https://" + _masking.MASK + "@c.example npm:x/y@1.2")
+
     def test_errors_of_the_console(self) -> None:
         def raises(error: Exception) -> Any:
             def run() -> None:
@@ -394,6 +398,13 @@ class RolesTest(DevtoolsCase):
         self.assertEqual(Permissions.get_user_group(1)["roleIds"], [])
         role = Permissions.create_role("New")
         self.assertEqual((role["id"], role["permissions"], role["groupIds"], Permissions.effective_permissions({"id": 2})), (ghost, [], [], []))
+
+    def test_a_group_and_its_roles_as_listed(self) -> None:
+        group = Permissions.create_user_group("Desk", role_ids=[self.role["id"]], member_ids=[2])
+        role = Permissions.list_roles()[0]
+        self.assertEqual((role["groupIds"], group["effectivePermissions"]), ([group["id"]], role["permissions"]))
+        self.assertEqual(group["roles"], [{k: role[k] for k in ("id", "slug", "name", "permissionCount")}])
+        self.assertIn("tickets.read", role["permissions"])
 
     def test_a_change_counts_in_the_same_request(self) -> None:
         """What a user may do is asked once per request, until a change."""
