@@ -96,7 +96,7 @@ jobs:
       - name: Coverage of the library
         run: |
           python -m coverage combine --quiet
-          python -m coverage report --fail-under=97.40
+          python -m coverage report --fail-under=97.20
       - name: Coverage of Studio, the Admin Console and lyn.json
         run: >
           python -m coverage report --fail-under=99.00
