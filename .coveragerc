@@ -1,0 +1,13 @@
+# For the coverage step of .github/workflows/tests.yml (coverage.py, which Lyn itself doesn't need):
+#   python -m coverage run -m unittest discover -s tests && python -m coverage combine && python -m coverage report
+[run]
+source = lyn
+# Also the processes tests start: workers, servers, demos of the UI Kit
+parallel = true
+patch = subprocess
+
+[report]
+precision = 2
+show_missing = true
+skip_covered = true
+skip_empty = true
