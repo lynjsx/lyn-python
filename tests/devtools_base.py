@@ -14,7 +14,7 @@ import unittest
 from typing import Any
 from unittest.mock import patch
 
-from lyn import App, Auth, Cache, Config, Db, Project, Queue
+from lyn import App, Auth, Cache, Config, Db, LiveHub, Mail, Middleware, OAuth, Project, Queue, Schedule, Service, Storage
 from lyn.admin import Admin
 from lyn.admin_panel import AdminPanel
 from lyn.env import Env
@@ -49,12 +49,8 @@ class DevtoolsCase(unittest.TestCase):
 
     @staticmethod
     def reset() -> None:
-        Db.reset()
-        Auth.reset()
-        Queue.reset()
-        Cache.reset()
-        Admin.reset()
-        Permissions.reset()
+        for part in (Db, Auth, Queue, Cache, Admin, Permissions, LiveHub, Mail, Middleware, OAuth, Schedule, Service, Storage):
+            part.reset()
         Env.reset_loaded()
         AdminPanel.reset_login_limiter()
 

@@ -287,7 +287,7 @@ def _virtual(code: str, crud: Crud) -> str:
         (
             '    arrow = " \\u25B2" if direction == "asc" else " \\u25BC"\n',
             '    arrow = " \\u25B2" if direction == "asc" else " \\u25BC"\n'
-            f"    first = max(0, top - 6)\n    in_view = found[\"items\"][first:top + 18]\n",
+            "    first = max(0, top - 6)\n    in_view = found[\"items\"][first:top + 18]\n",
         ),
         (
             "    def load(page):\n",

@@ -119,6 +119,7 @@ def _client_disconnected(sock: Any) -> bool:
 
 class DevServer:
     HMR_POLL_INTERVAL = 0.15
+    HMR_PING_INTERVAL = 15.0
     # Seconds: one read or write, a request's headers (with the idle wait before them), its body.
     IO_TIMEOUT = 30.0
     HEADER_TIMEOUT = 30.0
@@ -163,6 +164,7 @@ class DevServer:
             def parse_request(self) -> bool:
                 """http.server's parsing, plus what it lets through: a request whose end two servers can read
                 differently (request smuggling), and control characters."""
+                self.command, self.request_version = "GET", self.protocol_version  # for a refusal before they are read
                 if _CTL_RE.search(self.raw_requestline.rstrip(b"\r\n")):
                     return self._refuse(400, "Bad request line")
                 rfile = self.rfile
@@ -197,7 +199,7 @@ class DevServer:
                 """Answers and closes: what follows on the connection can't be told from a new request."""
                 self.close_connection = True
                 self.requestline = self.raw_requestline.decode("latin-1").rstrip("\r\n")
-                self.command = self.command or "GET"
+                self.command = self.command or "GET"  # (None again once http.server began to read the line)
                 if self.request_version == "HTTP/0.9":
                     self.request_version = self.protocol_version
                 data = json.dumps({"ok": False, "error": message}).encode("utf-8")
@@ -260,7 +262,7 @@ class DevServer:
                             last_ping = time.monotonic()
                         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                             break
-                    elif time.monotonic() - last_ping >= 15.0:
+                    elif time.monotonic() - last_ping >= DevServer.HMR_PING_INTERVAL:
                         last_ping = time.monotonic()
                         try:
                             self.wfile.write(b": ping\n\n")

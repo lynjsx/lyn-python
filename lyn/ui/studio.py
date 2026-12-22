@@ -30,7 +30,7 @@ DEMO_MAX_BYTES = 2_000_000
 
 _runs: dict[str, tuple[threading.Lock, int]] = {}
 _runs_lock = threading.Lock()
-_SCRIPT_SRC_RE = re.compile(r'<script src="[^"]*/([a-z]+)\.js"></script>')
+_SCRIPT_SRC_RE = re.compile(r'<script data-lyn-runtime src="[^"]*/([a-z]+)\.js(?:\?[^"]*)?"></script>')
 
 
 def builtin_demo_source(name: str) -> str | None:
@@ -157,8 +157,9 @@ def render_demo(component_name: str, component_source: str, demo_source: str) ->
             shutil.rmtree(tmp, ignore_errors=True)
 
     def inline(m: re.Match[str]) -> str:
-        js = BrowserRuntime.asset_content(m.group(1) + ".js")
-        return "<script>" + js.replace("</script", "<\\/script") + "</script>" if js else ""
+        # In the page itself: the app may serve them at another address (assets_path), or to its own origin only
+        js = BrowserRuntime.asset_content(m.group(1) + ".js") or ""
+        return "<script data-lyn-runtime>" + js.replace("</script", "<\\/script") + "</script>"
 
     html = _SCRIPT_SRC_RE.sub(inline, html)
     html = re.sub(r'<meta name="csrf-token"[^>]*>\n?', "", html)

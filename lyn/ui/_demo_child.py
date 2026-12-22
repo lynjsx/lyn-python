@@ -41,13 +41,14 @@ def _limits() -> None:
             pass
 
 
-def _confine(own: str, package: str) -> Callable[[str, tuple[Any, ...]], None]:
-    """The audit hook under which this process reads its own folder, Python's libraries and Lyn, writes its own folder
-    only, and neither talks to the network nor starts programs."""
+def _confine(own: str, package: str, *more: str) -> Callable[[str, tuple[Any, ...]], None]:
+    """The audit hook under which this process reads its own folder, Python's libraries, Lyn and the folders in `more`,
+    writes its own folder only, and neither talks to the network nor starts programs."""
     here = os.path.realpath(own)
     readable = [here, os.path.realpath(package), *(os.path.realpath(p) for p in {sys.prefix, sys.base_prefix, sys.exec_prefix})]
     readable += [os.path.realpath(p) for p in sys.path if p and os.path.basename(os.path.normpath(p)) != "lyn"]
     readable = [p for p in readable if p != os.path.dirname(os.path.realpath(package))] + ["/usr/share/zoneinfo", "/dev/null", "/dev/urandom"]
+    readable += [os.path.realpath(p) for p in more]
 
     def inside(path: Any, folders: list[str]) -> bool:
         if isinstance(path, int):
@@ -95,8 +96,9 @@ def main(root: str, folder: str) -> None:
     _limits()
     sys.path.insert(0, root)
     import lyn.http.app  # noqa: F401 (before the folder of an app that vendors lyn stops being readable)
+    from lyn.runtime.browser_runtime import DIST_DIR  # in a checkout of Lyn it isn't in the package's folder
 
-    sys.addaudithook(_confine(folder, os.path.join(root, "lyn")))  # stays for good
+    sys.addaudithook(_confine(folder, os.path.join(root, "lyn"), DIST_DIR))  # stays for good
     try:
         out = {"html": _render(folder)}
     except BaseException as exc:

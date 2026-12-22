@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from devtools_base import DevtoolsCase, Studio, call, data, measure_demos
 from test_devtools_studio import StudioCase, together
-from lyn import App, Config, Db, Project
+from lyn import App, BrowserRuntime, Config, Db, Project
 from lyn.scaffold import ScaffoldError, generate_crud
 from lyn.ui import studio as ui_studio
 from lyn.ui.kit import UiError, UiKit
@@ -343,6 +343,14 @@ class DemoTest(UiCase):
         self.assertTrue(os.path.basename(folder).startswith("lyn-ui-demo-"))
         self.assertFalse(os.path.exists(folder))
         self.assertNotIn("Card", "".join(sys.modules))
+
+    def test_a_demo_that_reacts_brings_its_scripts(self) -> None:
+        """The sandboxed frame has no origin to load them from."""
+        code = "def Card():\n    n = state(0)\n    return <button onClick={lambda: n.set(n + 1)}>{n}</button>\n"
+        page = ui_studio.render_demo("Card", code, "def Demo():\n    return <Card />\n")
+        self.assertNotRegex(page, r"<script[^>]*\bsrc=")
+        self.assertIn("<script data-lyn-runtime>" + BrowserRuntime.asset_content("lyn.js")[:200], page)
+        self.assertIn("<script data-lyn-components>", page)
 
     def test_what_a_demo_may_not_do(self) -> None:
         secret = self.write(".env", "APP_KEY=abc")

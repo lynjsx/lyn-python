@@ -104,6 +104,20 @@ class DatabaseTest(StudioCase):
         self.assertEqual(st.get("overview")["dbDriver"], None)
         self.assertEqual(st.get("ui/catalog")["tables"], [])
 
+    def test_a_driver_lyn_does_not_know(self) -> None:
+        """Its columns come from the cursor, without their types."""
+        native = sqlite3.connect(":memory:")
+        self.addCleanup(native.close)
+        native.execute('CREATE TABLE "order-items" ("two words" TEXT, id INTEGER)')
+        conn = Connection(native=type("Wrapper", (), {"cursor": native.cursor, "commit": native.commit, "rollback": native.rollback})())
+        conn.execute('INSERT INTO "order-items" VALUES (?, ?)', ("x", 1))
+        cols = table_reader.columns(conn, "order-items")
+        self.assertEqual(cols, [{"name": "two words", "type": ""}, {"name": "id", "type": ""}])
+        self.assertEqual(table_reader.count(conn, "order-items"), 1)
+        self.assertEqual(table_reader.rows(conn, "order-items", cols, 5, 0), [{"two words": "x", "id": 1}])
+        with self.assertRaises(sqlite3.OperationalError):
+            table_reader.columns(conn, "missing")
+
     def test_tables_and_columns_of_any_name(self) -> None:
         st = self.studio()
         db = Db.connect(":memory:")
@@ -715,6 +729,10 @@ class ProfilerTest(StudioCase):
         e = self.entry("POST", "/_lyn/rpc", {"batch": [{"fn": "sign_in", "args": ["ann", "hunter2-secret"]}, 5]}, **rpc)
         self.assertNotIn("hunter2", json.dumps(e))
         e = self.entry("POST", "/_lyn/rpc", {"fn": ["x"], "args": {"password": "hunter2-secret"}}, **rpc)
+        self.assertNotIn("hunter2", json.dumps(e))
+        # By name (a call may pass its arguments as an object)
+        e = self.entry("POST", "/_lyn/rpc", {"fn": "sign_in", "args": {"name": "ann", "password": "hunter2-secret"}}, **rpc)
+        self.assertEqual((e["status"], e["params"]["rpc"]["args"]), (200, {"name": "ann", "password": "••••••••"}))
         self.assertNotIn("hunter2", json.dumps(e))
 
     def test_secrets_in_bodies_of_every_kind(self) -> None:
