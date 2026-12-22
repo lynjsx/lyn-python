@@ -6,8 +6,8 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 
 | Command | Purpose |
 | --- | --- |
-| `lynpy new <dir> [--preset=minimal\|api\|saas]` | Make a new project. Files already there are kept |
-| `lynpy serve [dir] [--port 8080] [--host 127.0.0.1] [--no-hot]` | Start the multi-threaded dev server with state-preserving HMR and Lyn Studio |
+| `lynpy new <dir> [--preset=minimal\|api\|saas]` | Make a new project in the standard layout ([Project structure](project-structure.md)). Files already there are kept |
+| `lynpy serve [dir] [--port 8080] [--host 127.0.0.1] [--no-hot]` (the port defaults to lyn.json's `port`) | Start the multi-threaded dev server with state-preserving HMR and Lyn Studio |
 | `lynpy serve [dir] --split [--replicas=N] [--split-port=N]` | The same, with a process for each `@service` of the app ([Microservices](microservices.md)) |
 | `lynpy serve [dir] --split=NAME` | Be the node of one service |
 | `lynpy split:plan [dir] [--json]` | List the services and their functions |
@@ -20,7 +20,7 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 | `lynpy make:page <name> [dir]` | Write a page: `admin/report_list` is `ui/pages/admin/report_list.lynpy` |
 | `lynpy make:component <Name> [dir]`, `make:model <Name> [dir]` | Write `ui/components/<Name>.lynpy`, or `app/models/<name>.py` |
 | `lynpy make:migration <name> [dir] [--sql]` | Write `database/migrations/<time>_<name>.py` (or `.sql`) |
-| `lynpy make:crud <Model> [dir] [--fields=...] [--ability=NAME \| --public] [--force]` | Write a page that edits a table, behind sign-in ([Database](database.md#a-page-for-a-table)) |
+| `lynpy make:crud <Model> [dir] [--fields=...] [--ability=NAME \| --public] [--virtual] [--force]` | Write a page that edits a table, behind sign-in (`--virtual`: one scrolling list of up to 10,000 rows instead of pages) ([Database](database.md#a-page-for-a-table)) |
 | `lynpy migrate [dir]`, `migrate:rollback [dir] [--steps=N]`, `migrate:status [dir]` | Apply the migrations, undo the last batches, list them |
 | `lynpy queue:work [dir] [--once]` | Run the durable background job queue worker |
 | `lynpy queue:status [dir]`, `queue:failed [dir]` `[--json]` | Count the jobs, or list the failed ones |
@@ -39,7 +39,7 @@ An option that a command doesn't have is an error. A value follows `=` or a spac
 ## Presets
 
 ```bash
-lynpy new my-app                    # two pages and a layout
+lynpy new my-app                    # two pages, a layout and a Counter component
 lynpy new my-api --preset=api       # and JSON endpoints
 lynpy new my-saas --preset=saas     # and a database, migrations, sign-up, sign-in and a page behind it
 ```
@@ -51,13 +51,15 @@ lynpy make:crud Task --fields='title:string,due:date:nullable,done:bool'
 lynpy serve
 ```
 
-`--preset=saas` writes a random `LYN_APP_SECRET` to `.env`, which `.gitignore` leaves out of Git: give each server its own.
+Every preset writes a random `APP_KEY` to `.env`, which `.gitignore` leaves out of Git: give each server its own
+(`LYN_APP_SECRET`, when set, is used instead). The name in `lyn.json` and `.env` comes from the folder: `my-saas` is
+"My Saas".
 
 ## Hot Module Replacement (`lynpy serve`)
 
 `lynpy serve` enables state-preserving Hot Module Replacement (HMR) by default (pass `--no-hot` to turn it off):
 
-- **State-preserving swaps:** editing `.lynpy` files (or `lyn.json`, `bootstrap.py`, and `.py` files in the project root, `ui/`, or `app/`) recompiles and updates open pages in place while keeping each island's `state()`, shared `context()`, and scroll position.
+- **State-preserving swaps:** editing `.lynpy` files (or `lyn.json`, `app/bootstrap.py`, and `.py` files in the project root, `ui/`, or `app/`) recompiles and updates open pages in place while keeping each island's `state()`, shared `context()`, and scroll position.
 - **Bootstrap re-run:** saving the bootstrap file (or pointing lyn.json's `"bootstrap"` at another file) runs it again before the next request is handled. Middleware it added with `app.use()` on the previous run is removed first; channels, disks and other registrations by name are set again. If it raises, the error page shows it, and it runs again on each request until it is fixed.
 - **CSS hot-swap:** editing any `.css` file in `public/` reloads only same-origin `<link rel="stylesheet">` tags without remounting islands.
 - **Compile error overlay:** a JSX or Python syntax error renders an error overlay with file, line, and column over the current page without poisoning cached file timestamps; saving the fix clears the overlay and updates the page automatically.

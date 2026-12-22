@@ -40,7 +40,7 @@ Mail.deliver_component(
 ## Resend, Postmark or Mailgun
 
 ```python
-# bootstrap.py
+# app/bootstrap.py
 Mail.use(Mail.HttpApiDriver(provider="resend", api_key=Env.require("RESEND_API_KEY")))
 ```
 

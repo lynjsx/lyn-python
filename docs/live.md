@@ -23,7 +23,7 @@ When the browser receives an event on `"tasks"`, `live.js` automatically refresh
 
 ## Deny-by-Default Channel Authorization
 
-Register channel guards in `bootstrap.py` (supports exact names and `*` wildcards):
+Register channel guards in `app/bootstrap.py` (supports exact names and `*` wildcards):
 
 ```python
 from lyn import Live
@@ -46,7 +46,7 @@ live_notify("tasks", {"action": "create", "id": 5})
 ## Several processes
 
 ```python
-# bootstrap.py
+# app/bootstrap.py
 from lyn import Live
 
 Live.use_database()                  # a table of your Db connection

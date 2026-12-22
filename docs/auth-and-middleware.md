@@ -46,7 +46,7 @@ def sign_out():
 ```
 
 ```python
-# bootstrap.py: the defaults, and what to change when your table differs
+# app/bootstrap.py: the defaults, and what to change when your table differs
 Auth.configure(
     table="users",
     id_column="id",
@@ -68,7 +68,7 @@ long as a wrong password, and a hash made with fewer iterations than today's def
 ## Sign in with GitHub, Google, Discord, Microsoft or OpenID Connect
 
 ```python
-# bootstrap.py
+# app/bootstrap.py
 from lyn import Env, OAuth
 
 OAuth.provider("github", client_id=Env.require("GITHUB_ID"), client_secret=Env.require("GITHUB_SECRET"),
@@ -304,14 +304,14 @@ url = Auth.oauth_authorize_url(
 ## Middleware and app setup under `lynpy serve`
 
 `lynpy serve` runs no entry file of yours, so the app setup goes in the bootstrap file (lyn.json's `"bootstrap"`,
-usually `bootstrap.py`). It runs once when the project loads, before any request, with two names already set:
+usually `app/bootstrap.py`). It runs once when the project loads, before any request, with two names already set:
 
 - `app`: the `App` that serves the project. `app.use(...)`, `app.admin(...)` and the other `App` methods work there;
   the bootstrap file runs before the App object exists, so what it does to `app` is applied as soon as it does.
 - `project`: the `Project` (its config, routes and server functions).
 
 ```python
-# bootstrap.py
+# app/bootstrap.py
 from lyn import Auth, Env, Live
 
 Auth.set_secret(Env.require("LYN_APP_SECRET"))

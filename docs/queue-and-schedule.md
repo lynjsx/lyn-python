@@ -43,7 +43,7 @@ Several worker processes may share one `Queue.use_directory()` folder: each job 
 ### Jobs in the database
 
 ```python
-# bootstrap.py
+# app/bootstrap.py
 from lyn import Queue
 
 Queue.use_database()   # the table _lyn_jobs, of SQLite, PostgreSQL or MySQL
@@ -86,7 +86,7 @@ lynpy queue:retry --all     # or the id of one
 
 ## Cron Task Scheduler (`lyn.Schedule`)
 
-Define 5-field cron schedules in `bootstrap.py`:
+Define 5-field cron schedules in `app/bootstrap.py`:
 
 ```python
 from lyn import Schedule

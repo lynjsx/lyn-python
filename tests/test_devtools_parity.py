@@ -269,6 +269,18 @@ class ProjectLayoutTest(unittest.TestCase):
         Db.connection().query("SELECT 1")
         self.assertTrue(os.path.isfile(os.path.join(root, "data", "db.sqlite")))
 
+    def test_pages_import_the_modules_in_app(self) -> None:
+        root = _project_dir(self, {"bootstrap": "app/bootstrap.py"})
+        os.makedirs(os.path.join(root, "app"))
+        with open(os.path.join(root, "ui", "pages", "index.lynpy"), "w", encoding="utf-8") as fh:
+            fh.write("from parity_new_store import WORD\n\n\ndef Index():\n    return <p>{WORD}</p>\n")
+        with open(os.path.join(root, "app", "parity_new_store.py"), "w", encoding="utf-8") as fh:
+            fh.write("WORD = 'new'\n")
+        with open(os.path.join(root, "app", "bootstrap.py"), "w", encoding="utf-8") as fh:
+            fh.write("from parity_new_store import WORD\n")
+        self.addCleanup(Db.reset)
+        AppTester(App.from_config(root)).get("/").assert_ok().assert_see("<p>new</p>")
+
     def test_a_project_in_the_old_layout_still_works(self) -> None:
         # Before: bootstrap.py and the app's modules at the root, and none of the newer keys
         root = _project_dir(self, {"sources": ["ui"], "pages": "ui/pages", "cache": ".lyn-cache", "navigation": "spa", "bootstrap": "bootstrap.py"})

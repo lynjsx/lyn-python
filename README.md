@@ -89,6 +89,7 @@ For AI coding assistants and LLMs, see [llms.txt](llms.txt).
 
 ### Getting Started
 - [Getting Started, Config & `.env`](docs/getting-started.md)
+- [Project Structure & `lyn.json` (the layout every Lyn port shares; upgrading)](docs/project-structure.md)
 - [Common Snippets & Cookbook](docs/snippets.md)
 - [CLI Commands & Scaffolding](docs/cli.md)
 

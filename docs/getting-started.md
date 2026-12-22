@@ -37,42 +37,61 @@ Open:
 
 ## Project Layout
 
+`lynpy new my-app` writes the layout every Lyn port uses (see [Project structure](project-structure.md)):
+
 ```text
 my-app/
-├── lyn.json
-├── bootstrap.py          # Optional startup hook (DB, Live channels, Queue handlers)
-├── database/migrations/  # Optional: lynpy make:migration, lynpy migrate
+├── lyn.json              # the project's settings (below)
+├── .env                  # APP_ENV, APP_NAME, APP_KEY (random), DB_DATABASE; never committed
+├── .gitignore
+├── app/
+│   └── bootstrap.py      # runs first: .env, the database, auth, Live channels, Queue handlers
+├── database/
+│   ├── app.sqlite        # the default SQLite database (made on first use, gitignored)
+│   └── migrations/       # lynpy make:migration, lynpy migrate
 ├── public/
 │   └── style.css
 └── ui/
-    ├── api/
-    │   └── endpoints.lynpy
+    ├── components/
+    │   └── Counter.lynpy
     └── pages/
         ├── layout.lynpy
         ├── index.lynpy
         └── about.lynpy
 ```
 
+`app/` is on the import path, so pages import your modules there by name (`from shop_store import ShopStore`).
+
 ## Configuration (`lyn.json`)
 
 ```json
 {
-  "sources": ["ui"],
-  "pages": "ui/pages",
-  "cache": ".lyn-cache",
-  "navigation": "spa",
-  "bootstrap": "bootstrap.py",
-  "public": "public"
+    "name": "My App",
+    "sources": ["ui"],
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "spa",
+    "bootstrap": "app/bootstrap.py",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8080
 }
 ```
 
 | Key | Default | Description |
 | --- | --- | --- |
+| `name` | none | The app's name: the Admin Console's title (`<name> Admin`) |
 | `sources` | `["ui"]` | Directories scanned recursively for `*.lynpy` files |
 | `pages` | `"ui/pages"` | Directory mapped to file-based GET routes (`false` disables) |
+| `components` | `components/` in the first source folder | Where `lynpy ui:add`, `lynpy make:component`, Studio's UI kit and the generators put components |
 | `cache` | `".lyn-cache"` | Output directory for `lynpy cache` precompiled `.py`/`.js` |
 | `navigation` | `"spa"` | `"spa"` for in-place page swaps or `"mpa"` for full page loads |
-| `bootstrap` | `null` | Optional Python file run on startup, with `app` (the App being served: add middleware with `app.use(...)`) and `project` set. `lynpy serve` runs it again when it is saved. See [Auth & Middleware](auth-and-middleware.md#middleware-and-app-setup-under-lynpy-serve) |
+| `bootstrap` | `null` | Optional Python file run on startup, with `app` (the App being served: add middleware with `app.use(...)`) and `project` set. `lynpy serve` runs it again when it is saved. Its folder is on the import path. See [Auth & Middleware](auth-and-middleware.md#middleware-and-app-setup-under-lynpy-serve) |
+| `database` | `null` | The default SQLite database, used when the bootstrap file connects none; opened (and made, with its folder) on the first query |
+| `migrations` | `"database/migrations"` | The migrations folder: `lynpy migrate`, `lynpy make:migration`, Studio's Migrations tab |
+| `port` | `8080` | The port `lynpy serve` listens on unless `--port` is given |
 | `public` | `"public"` | Directory served as static assets (dotfiles such as `.env` are never served, except `/.well-known/`) |
 | `studio` | on with hot reload | Enable Lyn Studio at `studio_path`; it answers only loopback requests (see [Studio](studio-lsp-testing.md)). Always off in production (`LYN_ENV` / `APP_ENV` = `production`) |
 | `studio_hosts` | `[]` | Extra `Host` names Studio answers on, besides `localhost`, `127.0.0.1` and `[::1]` |

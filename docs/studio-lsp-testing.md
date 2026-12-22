@@ -7,7 +7,7 @@ Enabled automatically by `lynpy serve` (disable with `--no-hot`) or programmatic
 ### How it works
 
 1. **Page metadata & runtime scripts:** in dev mode, rendered HTML emits `<meta name="lyn-hmr" content="/_lyn/hmr">` in `<head>`, loads `lyn.js`, `nav.js`, and `hmr.js` in order with `data-lyn-runtime`, and tags the inline component/helper bundle with `data-lyn-components`.
-2. **State-preserving swaps:** when `.lynpy` files (or `lyn.json`, `bootstrap.py`, and `.py` files under project root, `ui/`, or `app/`) change, `hmr.js` fetches the updated page, matches interactive islands by component and position, preserves existing `state()` values (whenever the value's type/shape matches), keeps shared `context()` and scroll position, re-registers updated components from `script[data-lyn-components]`, and re-hydrates in place.
+2. **State-preserving swaps:** when `.lynpy` files (or `lyn.json`, `app/bootstrap.py`, and `.py` files under project root, `ui/`, or `app/`) change, `hmr.js` fetches the updated page, matches interactive islands by component and position, preserves existing `state()` values (whenever the value's type/shape matches), keeps shared `context()` and scroll position, re-registers updated components from `script[data-lyn-components]`, and re-hydrates in place.
 3. **CSS-only hot-swap:** when only `.css` files under `public/` change, `hmr.js` cache-busts same-origin `<link rel="stylesheet">` tags (`?lyn-hmr=<timestamp>`) without reloading the page or touching island state.
 4. **Compile error overlay & instant recovery:** `/_lyn/hmr` computes a stat-only fingerprint (`(relpath, mtime_ns, size)` via SHA-1, skipping `.lyn-cache`, `__pycache__`, `data`, and `.git`) and **never compiles** `.lynpy` files. If you save a file with a JSX or Python syntax error:
    - `/_lyn/hmr` still returns HTTP `200` with a new `code` hash.
@@ -34,28 +34,58 @@ Studio answers only this machine. Any other request gets a 404, as if Studio wer
 - The `Host` header must be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. That stops DNS rebinding,
   where a page on another site gets its name pointed at your machine. Add other names with
   `"studio_hosts": ["dev.internal"]` in `lyn.json`.
-- Studio's API calls must carry `X-Lyn-Studio: 1`, and POSTs must be JSON. Other websites can't send either
-  without a CORS preflight, which Studio never grants.
+- Studio's API calls must carry `X-Lyn-Studio: 1` (reads too), come from Studio's own page (`Sec-Fetch-Site`
+  `same-origin` or none, an `Origin` that is this host, never `Origin: null`), and calls that change something
+  must be `POST` with a JSON body (`405` / `415` otherwise). Other websites can't send that header without a CORS
+  preflight, which Studio never grants.
 
 So `lynpy serve --host 0.0.0.0` (in Docker, say) serves the app to the network but not Studio. Open Studio
-from the machine itself, or forward the port over SSH.
+from the machine itself, or forward the port over SSH. To open it elsewhere on purpose, give it a guard in the
+bootstrap file; only a guard that returns `True` lets a request in (the `Host` and same-site checks still apply):
 
-Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme support:
+```python
+# app/bootstrap.py
+import hmac
 
-- **Overview & Environment**: Python runtime version, `.lynpy` file counts, static vs interactive component counts, and the values loaded from `.env` files with `Env.load` plus the `LYN_*` / `PYTHON*` / `FLASK_*` / `DJANGO_*` environment variables. The value of a sensitive key (any name containing `SECRET`, `TOKEN`, `PASS`, `KEY`, `AUTH`, `URL`, `SALT`, ...) arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). For a value from a `.env` file, **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call (`POST`, `X-Lyn-Studio: 1`, JSON, same-site) and which only gives values loaded from `.env` files, never the process environment. A secret set only in the process environment stays masked.
-- **Routes & Interactive RPC Playground**: Inspect pages, JSON endpoints, and invoke any registered Python Server Function with JSON arguments directly from the browser.
+from lyn import Env
+
+app.studio(
+    guard=lambda req: hmac.compare_digest(req.header("x-team-token"), Env.require("STUDIO_TOKEN")),
+    allowed_hosts=["dev.internal"],
+)
+```
+
+Studio is never on in production, guard or not.
+
+Studio and the Admin Console are the same pages in every Lyn port (`lyn/devui/`, byte for byte lyn-php's
+`src/Dev/ui`), answering the same JSON API (lyn-php's
+[docs/studio-api.md](https://github.com/lynjsx/lyn-php/blob/main/docs/studio-api.md)). lyn-python has every
+section of it. Where it differs from the contract, it is stricter:
+
+- A refused request (another machine, a `Host` that isn't allowed, another site, `Origin: null`) gets
+  `404 Not Found` with no body, not the contract's `403` with a reason: a stranger learns nothing, not even that
+  Studio runs here. The reason is logged on the `lyn.studio` logger. A request from Studio's own machine and
+  site that is only missing the header, or uses the wrong method, gets the contract's `403` / `405` / `415`.
+- The UI kit's remote demo frame is served with `Content-Security-Policy: sandbox allow-scripts allow-forms`
+  (no `allow-same-origin`), so code fetched from GitHub runs in an opaque origin and can't call Studio.
+- Queue jobs have string ids in lyn-python (`job_3f…`); Studio shows each as a stable number, which the page
+  sends back to retry or forget it. Lyn has one queue, `default`.
+
+The tabs:
+
+- **Overview**: the framework, Python and `.lynpy` counts, the values loaded from `.env` files with `Env.load` plus the `LYN_*` / `PYTHON*` / `FLASK_*` / `DJANGO_*` environment variables and `APP_ENV` / `APP_NAME`, and the cache. The value of a sensitive key (any name containing `SECRET`, `TOKEN`, `PASS`, `KEY`, `AUTH`, `URL`, `SALT`, ...) arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). For a value from a `.env` file, **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only gives values loaded from `.env` files, never the process environment.
+- **Routes**: pages, JSON endpoints, server functions (with who calls them) and remote services, and a playground that calls a server function with JSON arguments.
 - **Components**: the component graph (see [below](#the-components-tab-the-component-graph)).
-- **Realtime Live Hub Monitor**: View authorized channel patterns, cursor position, recent events, and broadcast test notifications.
-- **Jobs & Queue Monitor**: Live counts of queued, running, completed, and failed jobs with percent progress.
-- **Database**: every connection's tables and their rows (columns that look like a password, token or secret are masked), and the
-  migrations, with a button that runs the pending ones.
-- **Live Request Profiler**: Recent HTTP/RPC requests with status codes and millisecond durations.
-- **Compiler Diagnostics (`lynpy check`)**: Per-file emitted JS byte sizes, runtime modules, and tree-shaken `__pe.py` helpers.
+- **Auth**: impersonation (sign in as another user, with a banner to stop), the matrix of who may open what (`@auth`, `@permission`), the global middleware from `lyn.json` and the built-in middleware.
+- **Database**: every table and its rows (columns that look like a password, token or secret are masked), the SQL Runner, the migrations (run the pending ones, roll back the last batch) and the queue (work, retry, forget). The SQL Runner only runs what reads: a statement that writes is refused unless you tick **Allow write queries**, and even a read runs in a read-only transaction that is rolled back (`PRAGMA query_only` on SQLite, `READ ONLY` on PostgreSQL and MySQL). It shows the first 200 rows.
 - **UI Kit**: the built-in components (DataTable, Pagination, VirtualList, CrudPanel) with source and live demos,
   the **Online Explorer** for component libraries on GitHub (default
-  [lynjsx/python-components](https://github.com/lynjsx/python-components)), bundle export and install, and the
-  `lyn-ui.lock.json` status. See [Built-in & Shareable UI Components](ui-components.md#4-the-ui-kit-tab-in-lyn-studio).
-- **Topbar `Admin` Link**: click **Admin** in the Studio topbar to open `/_lyn/admin` (the Application Admin Console) directly.
+  [lynjsx/python-components](https://github.com/lynjsx/python-components)), the CRUD generator (`lynpy make:crud`
+  from a table), bundle export and install, and the `lyn-ui.lock.json` status. See
+  [Built-in & Shareable UI Components](ui-components.md#4-the-ui-kit-tab-in-lyn-studio).
+- **Profiler**: the last requests and server-function calls with status, time, the SQL they ran, the user (and who impersonated them).
+- **Diagnostics** (`lynpy check`): each file's problems, emitted JS size and runtime modules.
+- **Admin** in the topbar opens `/_lyn/admin`.
 
 ### The Components tab: the component graph
 

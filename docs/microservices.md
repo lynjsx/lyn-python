@@ -13,7 +13,7 @@ def compute_invoice(order_id: int) -> dict:
 
 ## Register Remote Service Endpoints
 
-In `bootstrap.py`:
+In `app/bootstrap.py`:
 
 ```python
 from lyn import Service, Env
@@ -39,7 +39,7 @@ lynpy serve --port 8080
 lynpy serve --port 8081 --split=billing
 ```
 
-`--split` leaves out the services that `bootstrap.py` registers an address for, makes a secret for the run when there is
+`--split` leaves out the services that `app/bootstrap.py` registers an address for, makes a secret for the run when there is
 none, and starts a service again when it stops.
 
 ## Several nodes of a service

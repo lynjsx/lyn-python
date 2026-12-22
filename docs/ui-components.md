@@ -149,7 +149,7 @@ Out of the box, changes live in the browser and are gone after a reload. Recipe 
 
 ### 3.1 A table from your database
 
-`Db` is available in every `.lynpy` file (set up the connection once in `bootstrap.py`, see
+`Db` is available in every `.lynpy` file (set up the connection once in `app/bootstrap.py`, see
 [Database](database.md)):
 
 ```python

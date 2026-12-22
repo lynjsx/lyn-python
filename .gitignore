@@ -6,6 +6,7 @@ __pycache__/
 .pytest_cache/
 data/*.sqlite*
 examples/*/data/*.sqlite*
+examples/*/database/*.sqlite*
 /dist/
 /build/
 .venv/

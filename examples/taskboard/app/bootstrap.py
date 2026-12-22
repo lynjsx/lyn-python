@@ -192,7 +192,7 @@ Live.channel("tasks", lambda _user=None: True)
 
 def _seed_taskboard_database() -> None:
     db_path = os.environ.get("TASKBOARD_DB_PATH") or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), ".lyn-cache", "taskboard.sqlite"
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "database", "app.sqlite"
     )
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
 

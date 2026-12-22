@@ -128,7 +128,7 @@ def prune_sessions(older_than_days: int = 30):
 | **HTTP Endpoints** | `endpoint:METHOD:/path` | Direct HTTP `GET`/`POST`/`PUT`/`PATCH`/`DELETE` or `multipart/form-data` | Add `@admin(...)` alongside `@route("/api/...")` in a `.lynpy` file | At its `@route` URL |
 | **Public RPC Functions** | `rpc:fn_name` | `POST /_lyn/rpc` | Add `@admin(...)` to a server function called from a browser event handler | Via `/_lyn/rpc` |
 | **Admin-Only `.lynpy` Functions** | `admin_rpc:fn_name` | `POST /_lyn/admin/api/invoke` | Add `@admin(...)` to a plain `.lynpy` function with no `@route` and no UI callers | **Admin only** (never on `/_lyn/rpc`) |
-| **Programmatic Callables** | `registered:id` | `POST /_lyn/admin/api/invoke` | Call `Admin.register("id", handler, ...)` in `bootstrap.py` | **Admin only** |
+| **Programmatic Callables** | `registered:id` | `POST /_lyn/admin/api/invoke` | Call `Admin.register("id", handler, ...)` in `app/bootstrap.py` | **Admin only** |
 
 ### Automatic Convention Discovery (`auto_discover=True`)
 
@@ -185,7 +185,7 @@ When properties are omitted on convention-discovered items:
 
 ### `Admin.group(...)` & `Admin.register(...)`
 
-Configure group tab metadata and register plain Python functions/lambdas outside `.lynpy` files in `bootstrap.py`:
+Configure group tab metadata and register plain Python functions/lambdas outside `.lynpy` files in `app/bootstrap.py`:
 
 ```python
 from lyn import Admin

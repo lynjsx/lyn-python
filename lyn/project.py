@@ -473,6 +473,11 @@ class Project:
             self._bootstrap_stamp = stamp
             if self.config.root not in sys.path:
                 sys.path.insert(0, self.config.root)
+            # The bootstrap file's folder (app/ in the standard layout) holds the app's Python modules: pages import
+            # them by name (`from coop_store import CoopStore`), as they did when they sat next to lyn.json
+            code_dir = os.path.dirname(bp) if bp else None
+            if code_dir and os.path.isdir(code_dir) and code_dir != self.config.root and code_dir not in sys.path:
+                sys.path.insert(1, code_dir)
             self._drop_bootstrap_middlewares()
             if stamp is None:
                 self._default_database()

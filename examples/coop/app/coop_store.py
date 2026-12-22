@@ -10,7 +10,8 @@ from typing import Any
 
 from lyn.errors import RpcError
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# The project folder (this file is in app/)
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 LOAN_PRODUCTS: list[dict[str, Any]] = [
     {
@@ -57,7 +58,7 @@ class CoopStore:
         env_path = os.environ.get("COOP_DB_PATH")
         if env_path:
             return os.path.abspath(env_path)
-        return os.path.join(BASE_DIR, "data", "coop.sqlite")
+        return os.path.join(BASE_DIR, "database", "coop.sqlite")
 
     @classmethod
     def _connect(cls) -> sqlite3.Connection:
