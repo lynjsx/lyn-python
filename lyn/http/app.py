@@ -77,7 +77,10 @@ def is_cross_site(req: Request) -> bool:
         return False
     if origin == "null":
         return True
-    netloc = urlsplit(origin).netloc.lower()
+    try:
+        netloc = urlsplit(origin).netloc.lower()
+    except ValueError:  # `http://[::1`: no browser's
+        return True
     hosts = {req.header("host").strip().lower()}
     fwd = req.header("x-forwarded-host").split(",", 1)[0].strip().lower()
     if fwd:

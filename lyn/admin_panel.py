@@ -1621,13 +1621,19 @@ class AdminPanel:
         """Signing in without a password: only in the dev console that nothing else protects, for a browser on this
         machine that opened it as localhost. A tunnel to this machine is a loopback peer too, so a name that was
         merely allowed (LYN_ADMIN_HOSTS) doesn't do, and nothing may have forwarded the request."""
+        return self._asks_for_this_computer(request) and self._is_developer(request)
+
+    def _is_developer(self, request: Request) -> bool:
         if not self.allow_loopback_dev or Env.is_production():
             return False
         if self.guard is not None or self.ability is not None or self.authenticate is not None or self.has_env_credentials():
             return False
-        # (Browsers always send a Host.)
-        host = request.header("host").strip()
-        return (not host or is_local_host(host)) and is_local_visitor(request)
+        return is_local_visitor(request)
+
+    @staticmethod
+    def _asks_for_this_computer(request: Request) -> bool:
+        host = request.header("host").strip()  # (every browser and tunnel sends one)
+        return not host or is_local_host(host)
 
     def _dev_admin_accounts(self, request: Request) -> list[dict[str, Any]]:
         if not self._is_local_dev_quick_login_allowed(request):
@@ -1658,7 +1664,7 @@ class AdminPanel:
         if is_local_visitor(request):
             return None
         error = "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured"
-        forwarded = remote_header(request.headers, folded=request.folded_headers)
+        forwarded = remote_header(request.headers, through_server=request.through_server)
         if forwarded and is_loopback(request.remote_ip):
             error += f" (this request came through a proxy or tunnel, {forwarded})"
         return Response.json({"ok": False, "error": error}, status=403)
@@ -1910,6 +1916,8 @@ class AdminPanel:
                 }
             )
         login = {"studioUrl": studio_val if isinstance(studio_val, str) and studio_val else None, "devAccounts": accounts}
+        if request is not None and not self._asks_for_this_computer(request) and self._is_developer(request) and self._has_db_users_table():
+            login["openAtLocalhost"] = True  # at a name such as myapp.test: the page says where the quick sign-in is
         return fill(read_ui_file("admin-login.html"), {**self._page_vars(), "__LOGIN_JSON__": json_for_script(login)})
 
     def _render_forbidden_html(self, reason: str) -> str:

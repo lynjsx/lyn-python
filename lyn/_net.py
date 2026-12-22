@@ -27,15 +27,17 @@ def is_local_visitor(request: Any) -> bool:
     too, and connects from 127.0.0.1 for a visitor anywhere. Most say in a header for whom, so that has to be this
     computer as well. Headers only ever make a visitor less local. What passes on no address (`ssh -R`, `ngrok tcp`,
     nginx with only `proxy_pass`) can't be told from a browser here."""
-    return is_loopback(request.remote_ip) and remote_header(request.headers, folded=request.folded_headers) is None
+    return is_loopback(request.remote_ip) and remote_header(request.headers, through_server=request.through_server) is None
 
 
-def remote_header(headers: Mapping[str, Any], *, folded: bool = False) -> str | None:
+def remote_header(headers: Mapping[str, Any], *, through_server: bool = False) -> str | None:
     """The header, as "name: value", that shows a request to be made for someone elsewhere, or by a proxy that doesn't
     say for whom. None when there is none.
 
-    `folded`: a WSGI server gave the names, where X-Forwarded-For and X_Forwarded_For are one, so that a visitor's own
-    header can have replaced the tunnel's. No address is believed then."""
+    `through_server`: another server (WSGI, ASGI, Django's) gave the request. Under WSGI X-Forwarded-For and
+    X_Forwarded_For are one, so that a visitor's own header can have replaced the tunnel's; and a server set to believe
+    X-Forwarded-For (Uvicorn's `--forwarded-allow-ips`) has made it the address that connected. No address is believed
+    then."""
     given: dict[str, list[str]] = {}
     for name, value in headers.items():
         if str(value).strip():
@@ -44,7 +46,7 @@ def remote_header(headers: Mapping[str, Any], *, folded: bool = False) -> str | 
     said = [(name, value, value.split(",")) for name in _ADDRESS_HEADERS for value in given.get(name, [])]
     said += [("forwarded", value, hops) for value in given.get("forwarded", []) if (hops := _FORWARDED_FOR.findall(value))]
     for name, value, hops in said:
-        if folded or not all(_is_loopback_hop(hop) for hop in hops):
+        if through_server or not all(_is_loopback_hop(hop) for hop in hops):
             return f"{name}: {value[:100]}"
     host = host_name(str(headers.get("host") or ""))
     for name in _NAME_HEADERS:
@@ -86,7 +88,7 @@ def host_name(host: str) -> str | None:
     h = str(host or "").strip().lower()
     if h.startswith("["):
         end = h.find("]")
-        return None if end <= 1 else h[1:end]
+        return h[1:end] if end > 1 and re.fullmatch(r"(?::[0-9]*)?", h[end + 1 :]) else None
     if h.count(":") == 1:
         h = h.split(":", 1)[0]
     return h or None

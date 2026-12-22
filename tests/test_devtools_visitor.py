@@ -13,8 +13,9 @@ import unittest
 from typing import Any
 
 from devtools_base import SECRET, DevtoolsCase, call, cookies
-from lyn import App
+from lyn import App, Db
 from lyn._net import is_local_host, is_local_visitor, is_loopback, remote_header
+from lyn.http.app import is_cross_site
 from lyn.http.request import Request
 from lyn.http.response import Response
 from lyn.integrations.django import DjangoAdapter
@@ -50,7 +51,11 @@ TUNNELS: dict[str, dict[str, str]] = {
     "a name it made up": {"forwarded": "for=_hidden"},
     "only the name": {"x-forwarded-host": TUNNEL_NAME},
     "only the name, elsewhere": {"x-original-host": TUNNEL_NAME},
+    "a name behind a local address": {"x-forwarded-for": "127.0.0.1", "x-forwarded-host": TUNNEL_NAME},
+    "Forwarded that contradicts the rest": {"x-forwarded-for": "127.0.0.1", "forwarded": "for=203.0.113.9"},
+    "X-Original-Forwarded-For": {"x-forwarded-for": "127.0.0.1", "x-original-forwarded-for": "203.0.113.9"},
     "a network far away": {"x-forwarded-for": "127.0.0.1", "cf-ray": "8c1-SIN"},
+    "another one": {"x-forwarded-for": "127.0.0.1", "cdn-loop": "cloudflare"},
     "a proxy that doesn't say for whom": {"x-forwarded-proto": "https"},
     "the same, Forwarded": {"forwarded": "proto=https;host=localhost"},
     "the same, Via": {"via": "1.1 edge"},
@@ -70,6 +75,8 @@ LOCAL: dict[str, dict[str, str]] = {
     },
     "Forwarded": {"forwarded": 'for="[::1]:4711";proto=http', "x-real-ip": "::1"},
     "two local proxies": {"x-forwarded-for": "127.0.0.1:50122, ::ffff:127.0.0.1"},
+    "a local proxy that asks for an address": {"host": "127.0.0.1:8080", "x-forwarded-for": "127.0.0.1", "x-forwarded-host": "localhost:9000"},
+    "a list with an end missing": {"x-forwarded-for": "127.0.0.1, "},
     "an empty header": {"x-forwarded-for": "", "x-forwarded-host": " "},
 }  # fmt: skip
 
@@ -83,7 +90,7 @@ class RuleTest(unittest.TestCase):
             self.assertFalse(is_loopback(ip), ip)
         for host in ("localhost", "LOCALHOST:8080", "a.localhost", "127.0.0.1:80", "[::1]", "[::1]:80", "::1"):
             self.assertTrue(is_local_host(host), host)
-        for host in ("", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "evillocalhost", "localhost@evil.test",
+        for host in ("", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "evillocalhost", "localhost@evil.test", "[::1].evil.test", "[::1]\xff:80", "[::1]:80:90",
                      "192.168.1.5", "0.0.0.0", "[2001:db8::1]"):  # fmt: skip
             self.assertFalse(is_local_host(host), host)
 
@@ -115,6 +122,18 @@ class RuleTest(unittest.TestCase):
             self.assertFalse(is_local_visitor(req))
         split = Request.from_asgi({"client": ("127.0.0.1", 1), "headers": [(b"cookie", b"a=1"), (b"cookie", b"b=2")]}, b"")
         self.assertEqual(split.cookies, {"a": "1", "b": "2"})  # HTTP/2 sends them apart
+
+    def test_the_address_that_connected_counts_not_the_one_a_proxy_named(self) -> None:
+        """`trusted_proxies` says whose X-Forwarded-For names the client for rate limits. Everybody in that range could
+        otherwise say 127.0.0.1. Uvicorn's own such setting has changed the address before it comes here."""
+        req = Request.build(headers={"x-forwarded-for": "127.0.0.1"}, remote_ip="192.168.1.20")
+        req.trusted_proxies = ["192.168.0.0/16"]
+        self.assertEqual((req.client_ip, is_local_visitor(req)), ("127.0.0.1", False))
+        scope = {"client": ("127.0.0.1", 0), "headers": [(b"host", b"localhost")]}
+        self.assertTrue(is_local_visitor(Request.from_asgi(scope, b"")))
+        for name in (b"x-forwarded-for", b"forwarded", b"x-real-ip"):
+            value = b"for=127.0.0.1" if name == b"forwarded" else b"127.0.0.1"
+            self.assertFalse(is_local_visitor(Request.from_asgi({**scope, "headers": [*scope["headers"], (name, value)]}, b"")))
 
     def test_a_server_that_folds_names_or_gives_no_address(self) -> None:
         """Under WSGI a visitor's X_Forwarded_For can have replaced the tunnel's X-Forwarded-For."""
@@ -193,6 +212,21 @@ class ConsolesTest(DevtoolsCase):
                     res = self.quick(app, headers)
                     self.assertEqual((res.status, cookies(res)), (403, ""))
 
+    def test_at_another_name_the_page_says_where_the_quick_sign_in_is(self) -> None:
+        self.users(("Root", "admin"))
+        app = self.app()
+        os.environ["LYN_ADMIN_HOSTS"] = f"myapp.test,{TUNNEL_NAME}"
+        shown = lambda app, headers: '"openAtLocalhost":true' in call(app, "GET", "/_lyn/admin/login", headers).body_string  # noqa: E731
+        self.assertTrue(shown(app, {"host": "myapp.test"}))
+        for case, headers in {**LOCAL, **TUNNELS}.items():
+            with self.subTest(case):
+                self.assertFalse(shown(app, headers))
+        os.environ["LYN_ADMIN_PASSWORD"] = "s3cret-enough"
+        self.assertFalse(shown(app, {"host": "myapp.test"}))
+        del os.environ["LYN_ADMIN_PASSWORD"]
+        Db.connection().execute("DROP TABLE users")
+        self.assertFalse(shown(app, {"host": "myapp.test"}))
+
     def test_a_quick_session_works_at_this_computer_only(self) -> None:
         self.users(("Root", "admin"))
         app = self.app(files={"ui/pages/index.lynpy": '@route("/mine")\n@auth("admin")\ndef mine():\n    return {"ok": True}\n\n'
@@ -240,6 +274,10 @@ class ServeTest(DevtoolsCase):
             time.sleep(0.05)
         return port
 
+    def said(self) -> str:
+        self.log.seek(0)
+        return self.log.read()
+
     @staticmethod
     def raw(port: int, *lines: str, path: str = "/_lyn/studio/api/overview", to: str = "127.0.0.1", host: str = "localhost") -> str:
         """The answer to a request with these header lines, sent as they are; "" without one."""
@@ -273,11 +311,25 @@ class ServeTest(DevtoolsCase):
             with self.subTest(broken):
                 self.assertEqual(self.status(port, *broken, "X-Forwarded-For: 203.0.113.9"), 400)
 
+    def test_bytes_no_browser_sends(self) -> None:
+        port = self.serve()
+        pages = {"/_lyn/studio": 404, "/_lyn/studio/api/overview": 404, "/_lyn/admin/api/schema": 403, "/_lyn/hmr": 404}
+        for odd in ("\xff\xfe", "\xed\xa0\x80", "\x00", "localhost\x00.evil.test", "[::1", "[::1]\xff", "http://[::1", "//", ":", "a" * 5000):
+            for path, refused in pages.items():
+                with self.subTest(odd[:20], path=path):
+                    host = self.raw(port, path=path, host=odd).split("\r\n", 1)[0]
+                    self.assertRegex(host, f" (?:400|{refused}) ")
+                    self.assertIn(self.status(port, f"Origin: {odd}", path=path), (400, refused))
+                    self.assertIn(self.status(port, f"Sec-Fetch-Site: {odd}", path=path), (200, 400, 403) if path != "/_lyn/admin/api/schema" else (400, 403))
+        self.assertNotIn("Traceback", self.said())
+        self.assertTrue(is_cross_site(Request.build(headers={"host": "localhost", "origin": "http://[::1"})))
+        res = call(self.app(), "POST", "/_lyn/rpc", {"x-lyn-rpc": "1", "origin": "http://[::1"}, {"fn": "x", "args": []})
+        self.assertEqual(res.status, 403)
+
     def test_a_server_on_every_address(self) -> None:
         port = self.serve("--host=0.0.0.0")
         self.assertEqual(self.status(port), 200)
-        self.log.seek(0)
-        self.assertIn(f"Lyn Admin UI:  http://localhost:{port}/_lyn/admin", self.log.read())  # where the quick sign-in works
+        self.assertIn(f"Lyn Admin UI:  http://localhost:{port}/_lyn/admin", self.said())  # where the quick sign-in works
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             try:
                 sock.connect(("192.0.2.1", 9))  # sends nothing; tells which address this computer would use

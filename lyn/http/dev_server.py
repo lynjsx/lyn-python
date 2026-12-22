@@ -54,7 +54,9 @@ class _LynHTTPServer(ThreadingHTTPServer):
             return
         try:
             super().process_request(request, client_address)
-        except BaseException:
+        except Exception:
+            # No thread: one that runs gives its place back itself. (Not after an interrupt, which can come when the
+            # thread already has: the second release() was an error of its own, and the server went on.)
             self._slots.release()
             raise
 

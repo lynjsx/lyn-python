@@ -34,7 +34,8 @@ Studio answers only this machine. Any other request gets a 404, as if Studio wer
   from `127.0.0.1` for visitors anywhere, so Studio reads whom they name (`X-Forwarded-For`, `X-Real-IP`,
   `CF-Connecting-IP`, `Forwarded`...) and refuses unless that is this computer too, even at a name in `studio_hosts`. It
   also refuses when `X-Forwarded-Host` names another host than the one asked for, and when a header shows a proxy
-  (`X-Forwarded-Proto`, `Via`) that gives no address. Under a WSGI server any such address header is refused.
+  (`X-Forwarded-Proto`, `Via`) that gives no address. Under another server (WSGI, ASGI, Django) any such address
+  header is refused.
 - The `Host` header must be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. That stops DNS rebinding,
   where a page on another site gets its name pointed at your machine. Add other names with
   `"studio_hosts": ["dev.internal"]` in `lyn.json`.

@@ -76,7 +76,7 @@ class DjangoAdapter:
             body=body,
             remote_ip=str(meta.get("REMOTE_ADDR") or ""),
             scheme=str(getattr(django_request, "scheme", None) or "http"),
-            folded_headers=True,
+            through_server=True,
         )
 
     def middleware(self, get_response: Callable[[Any], Any], *, response_factory: Callable[..., Any]) -> Callable[[Any], Any]:

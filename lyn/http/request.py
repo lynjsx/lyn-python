@@ -147,7 +147,7 @@ class Request:
         body: bytes = b"",
         remote_ip: str = "127.0.0.1",
         scheme: str = "http",
-        folded_headers: bool = False,
+        through_server: bool = False,
     ) -> None:
         self.method: str = str(method).upper()
         self.scheme: str = str(scheme or "http").lower()
@@ -156,8 +156,8 @@ class Request:
         self.headers: dict[str, str] = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
         self.body: bytes = body if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
         self.remote_ip: str = remote_ip
-        # The names came in WSGI's form (HTTP_X_REAL_IP), where X-Real-IP and X_Real_IP can't be told apart
-        self.folded_headers: bool = folded_headers
+        # Another server (WSGI, ASGI, Django's) gave it, so what it says of the visitor isn't sure (see lyn/_net.py)
+        self.through_server: bool = through_server
         # Proxies whose X-Forwarded-For is believed (App sets this from Config.trusted_proxies).
         self.trusted_proxies: list[str] = []
         self.user: Any = None
@@ -182,7 +182,7 @@ class Request:
         body: bytes | str = b"",
         remote_ip: str = "127.0.0.1",
         scheme: str = "http",
-        folded_headers: bool = False,
+        through_server: bool = False,
     ) -> Request:
         if "?" in path:
             p, qs = path.split("?", 1)
@@ -193,7 +193,7 @@ class Request:
         raw_body = body.encode("utf-8") if isinstance(body, str) else bytes(body)
         return cls(
             method=method, path=p, query_string=qs, headers=headers, body=raw_body, remote_ip=remote_ip, scheme=scheme,
-            folded_headers=folded_headers,
+            through_server=through_server,
         )  # fmt: skip
 
     @classmethod
@@ -237,7 +237,7 @@ class Request:
             body=raw_body or b"",
             remote_ip=str(environ.get("REMOTE_ADDR") or ""),  # (none over a Unix socket: whoever that is, not 127.0.0.1)
             scheme=str(environ.get("wsgi.url_scheme", "http")),
-            folded_headers=True,
+            through_server=True,
         )
 
     @staticmethod
@@ -269,6 +269,7 @@ class Request:
             body=body,
             remote_ip=remote_ip,
             scheme=str(scope.get("scheme") or "http"),
+            through_server=True,
         )
 
     def header(self, name: str, default: str = "") -> str:

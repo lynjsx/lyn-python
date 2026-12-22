@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unittest
+from socketserver import ThreadingMixIn
 from typing import Any, Iterator
 from unittest.mock import patch
 
@@ -151,6 +152,18 @@ class DevServerTest(DevtoolsCase):
             slots.acquire()
             server.process_request(client, ("127.0.0.1", 1))  # refused, and gone before it could be told
         self.assertTrue(client.closed)
+
+    def test_an_interrupt_ends_the_server_whenever_it_comes(self) -> None:
+        """Ctrl+C, or a SIGTERM, just when a connection's thread has started and given its place back already."""
+        server = self.serve()._server
+        assert isinstance(server, _LynHTTPServer)
+
+        def interrupted(*_args: Any) -> None:
+            server._slots.release()
+            raise KeyboardInterrupt
+
+        with patch.object(ThreadingMixIn, "process_request", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            server.process_request(None, ("127.0.0.1", 1))
 
     def test_its_limit_follows_the_number_of_files_it_may_open(self) -> None:
         server = self.serve()._server

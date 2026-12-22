@@ -522,7 +522,7 @@ class Studio:
             # Only True lets a request in: a guard returning a user must not open Studio, which runs SQL
             return None if self.guard(req) is True else _err("Forbidden", 403)
         if not is_local_visitor(req):
-            forwarded = remote_header(req.headers, folded=req.folded_headers)
+            forwarded = remote_header(req.headers, through_server=req.through_server)
             why = f" (this request came through a proxy or tunnel, {forwarded})" if forwarded and is_loopback(req.remote_ip) else ""
             return _err(f"Lyn Studio is restricted to localhost unless an explicit guard is configured{why}", 403)
         return None
