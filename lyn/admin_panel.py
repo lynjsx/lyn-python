@@ -33,6 +33,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from . import _masking
 from ._net import host_name, is_local_host, is_local_visitor, is_loopback, rate_limit_address, remote_header
 from .admin import Admin
 from .auth import Auth
@@ -902,11 +903,11 @@ class AdminPanel:
                 return self._api_rbac_inspect(request)
             return Response.json({"ok": False, "error": "Unknown admin API endpoint"}, status=404)
         except RpcError as exc:
-            return Response.json({"ok": False, "error": str(exc)}, status=exc.status)
+            return Response.json({"ok": False, "error": _masking.message(exc)}, status=exc.status)
         except ValueError as exc:
-            return Response.json({"ok": False, "error": str(exc)}, status=422)
+            return Response.json({"ok": False, "error": _masking.message(exc)}, status=422)
         except Exception as exc:
-            msg = str(exc) if (self.allow_loopback_dev or self.project.config.debug_enabled()) else "Internal Server Error"
+            msg = _masking.message(exc) if (self.allow_loopback_dev or self.project.config.debug_enabled()) else "Internal Server Error"
             return Response.json({"ok": False, "error": msg}, status=500)
 
     def _rbac_access(self, request: Request) -> _RbacAccess:
@@ -938,12 +939,7 @@ class AdminPanel:
             self.project.refresh()
         self.project.boot()
         self._rbac_access(request)
-        db_available = Db.has_connection()
-        if db_available and not Permissions.has_tables():
-            try:
-                Permissions.ensure_tables()
-            except Exception:
-                pass
+        db_available = Db.has_connection()  # (its tables may be missing: the first change makes them)
         perms = Permissions.discover_in_project(self.project)
         roles = Permissions.list_roles() if db_available else []
         groups = Permissions.list_user_groups() if db_available else []
@@ -1228,7 +1224,7 @@ class AdminPanel:
                 {
                     "ok": False,
                     "status": 422,
-                    "error": str(exc),
+                    "error": _masking.message(exc),
                     "errors": exc.errors,
                     "durationMs": ms,
                 },
@@ -1236,14 +1232,14 @@ class AdminPanel:
             )
         except RpcError as exc:
             ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            body: dict[str, Any] = {"ok": False, "status": exc.status, "error": str(exc), "durationMs": ms}
+            body: dict[str, Any] = {"ok": False, "status": exc.status, "error": _masking.message(exc), "durationMs": ms}
             if exc.data is not None:
                 body["data"] = exc.data
             hdrs = {"retry-after": str(exc.retry_after)} if isinstance(exc, RateLimitError) else None
             return Response.json(body, status=exc.status, headers=hdrs)
         except Exception as exc:
             ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            msg = str(exc) if (self.allow_loopback_dev or self.project.config.debug_enabled()) else "Internal Server Error"
+            msg = _masking.message(exc) if (self.allow_loopback_dev or self.project.config.debug_enabled()) else "Internal Server Error"
             return Response.json({"ok": False, "status": 500, "error": msg, "durationMs": ms}, status=500)
         finally:
             Auth.pop_request_user(tok)

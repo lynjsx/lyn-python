@@ -359,8 +359,16 @@ class RequestProfiler:
     def _user_summary(user: Any) -> dict[str, Any] | None:
         if not isinstance(user, dict):
             return None
-        out = {k: json_safe(user[k]) for k in ("id", "name", "fullName", "email", "role", "status") if k in user}
-        return out or None
+        user = with_id(user)
+        return {k: json_safe(user[k]) for k in ("id", "name", "fullName", "email", "role", "status") if k in user}
+
+
+def with_id(user: dict[str, Any]) -> dict[str, Any]:
+    """A user with its key as `id`, whatever the table calls it (Auth.configure(id_column=...)): Studio's page finds the
+    account in its list by it, and impersonation/start takes it."""
+    from .auth import Auth
+
+    return {**user, "id": user.get(Auth.id_column(), user.get("id", "?"))}
 
 
 def _peak_memory_mb() -> float | None:

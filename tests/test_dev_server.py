@@ -93,6 +93,30 @@ class DevServerTest(DevtoolsCase):
         self.assertIn(b"<p>hi</p>", self.raw(srv, b"GET /\r\n\r\n"))
         self.assertIn(b"200 OK", self.raw(srv, PAGE))
 
+    def test_how_long_a_refused_client_is_listened_to(self) -> None:
+        """Until it has the answer and closes, and at most for a second."""
+        srv = self.serve()
+        ended = threading.Event()
+        end = _LynHTTPServer.shutdown_request
+
+        def shutdown_request(server: Any, request: Any) -> None:
+            ended.set()
+            end(server, request)
+
+        with patch.object(_LynHTTPServer, "shutdown_request", shutdown_request):
+            for sent, closes, least, most in ((b"BREW / HTTP/1.1\r\n\r\n", False, 0.8, 5), (b"BREW / HTTP/1.1\r\n\r\n", True, 0, 0.7), (PAGE, False, 0, 0.7)):
+                with self.subTest(sent, closes=closes):
+                    ended.clear()
+                    began = time.monotonic()
+                    sock = self.connect(srv)
+                    sock.sendall(sent)
+                    self.assertIn(b"HTTP/1.1 ", self.rest(sock))
+                    self.assertLess(time.monotonic() - began, 0.7, "the client knows at once that this was all")
+                    if closes:
+                        sock.close()
+                    self.assertTrue(ended.wait(5))
+                    self.assertTrue(least <= time.monotonic() - began <= most, time.monotonic() - began)
+
     def test_a_request_that_stops_half_way_gets_no_answer(self) -> None:
         srv = self.serve()
         cut = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nabc"

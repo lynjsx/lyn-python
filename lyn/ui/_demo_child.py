@@ -1,15 +1,16 @@
 """The process that runs a UI component's demo for Lyn Studio: started by lyn/ui/studio.py, never imported.
 
-    python -I -B _demo_child.py <folder that holds the lyn package> <the demo's own folder>
+    python -I -B _demo_child.py <folder that holds the lyn package> <the demo's own folder> <folder of the browser runtime>
 
 A demo is somebody else's code. This process has none of the app's environment, limits on time and memory, and can't write
 a file any more when the demo's code runs. What else keeps it in depends on the system:
 
 - macOS: the system's sandbox (lyn/ui/studio.py): no network, no other programs, no files but Python's, Lyn's and its own;
-- Linux: a filter of the kernel (`_filter_system_calls`): no network, no other processes, no writing, renaming or removing.
-  (What this process is replaced with has the filter too.) Not where the kernel or a container has no such filters;
-- everywhere: the audit hook of `_confine`, which also keeps other files from being read. A hook is Python's own check, and
-  code written to break out of it can. On Windows, and for reading files on Linux, it is all there is.
+- Linux: a filter of the kernel (`_filter_system_calls`): no network, no other processes, no writing, renaming or removing;
+  and its Landlock (`_only_read`, since 5.13): no files but the same. What this process is replaced with has both too.
+  Not where the kernel or a container has no such thing;
+- everywhere: the audit hook of `_confine`. A hook is Python's own check, and code written to break out of it can. On
+  Windows it is all there is.
 
 The answer is one line of JSON on the standard output: {"html"} or {"error"}.
 """
@@ -108,6 +109,36 @@ def _filter_system_calls() -> bool:
         return False
 
 
+# Landlock's rights that all its versions know: the first 13, from executing to making links
+_ALL_RIGHTS, _TO_READ, _TO_LIST = (1 << 13) - 1, 1 << 0 | 1 << 2, 1 << 3
+_CREATE_RULES, _ADD_RULE, _OBEY = 444, 445, 446  # system calls, with the same number on every machine in _CALLS
+_LINUX_READS = ("/usr", "/lib", "/lib64", "/bin", "/opt", "/nix/store", "/home/linuxbrew/.linuxbrew", "/etc/ld.so.cache", "/etc/localtime", "/dev/null", "/dev/urandom")
+
+
+def _only_read(*folders: str) -> bool:
+    """Gives this process, and what it becomes with exec, only these folders and those of Python and the system to read,
+    for good, and none to write. False where the kernel has no Landlock, or a container keeps it out."""
+    if os.uname().machine not in _CALLS:
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.argtypes, libc.syscall.restype = [ctypes.c_long, *[ctypes.c_void_p] * 4], ctypes.c_long
+        libc.prctl.argtypes, libc.prctl.restype = [ctypes.c_int, *[ctypes.c_ulong] * 4], ctypes.c_int
+        rules = libc.syscall(_CREATE_RULES, struct.pack("=Q", _ALL_RIGHTS), 8, 0, 0)
+        if rules < 0:
+            return False
+        for path in {os.path.realpath(p) for p in (*folders, sys.prefix, sys.base_prefix, sys.exec_prefix, *_LINUX_READS) if os.path.exists(p)}:
+            at = os.open(path, os.O_PATH | os.O_CLOEXEC)  # type: ignore[attr-defined]  # (only Linux has it)
+            rights = _TO_READ | _TO_LIST if os.path.isdir(path) else _TO_READ
+            libc.syscall(_ADD_RULE, rules, 1, struct.pack("=Qi", rights, at), 0)
+            os.close(at)
+        return libc.prctl(38, 1, 0, 0, 0) == 0 and libc.syscall(_OBEY, rules, 0, 0, 0) == 0
+    except (ImportError, OSError, AttributeError):
+        return False
+
+
 def _confine(own: str, package: str, *more: str, writes: bool = False) -> Callable[[str, tuple[Any, ...]], None]:
     """The audit hook under which this process reads its own folder, Python's libraries, Lyn and the folders in `more`,
     writes nothing (`writes`: its own folder), and neither talks to the network nor starts programs."""
@@ -177,8 +208,9 @@ def main(root: str, folder: str, *, writes: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    if sys.platform.startswith("linux") and len(sys.argv) == 3:
-        # The filter needs ctypes, which reaches everything in a process, so it is set in one that then becomes another
+    if sys.platform.startswith("linux") and len(sys.argv) == 4:
+        # Both need ctypes, which reaches everything in a process, so they are set in one that then becomes another
+        _only_read(os.path.join(sys.argv[1], "lyn"), *sys.argv[2:])
         _filter_system_calls()
         os.execv(sys.executable, [sys.executable, "-I", "-B", *sys.argv, "filtered"])
     main(sys.argv[1], sys.argv[2])

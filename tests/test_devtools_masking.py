@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import unittest
 from typing import Any
 from unittest.mock import patch
@@ -17,7 +18,9 @@ from lyn._sql_columns import placeholder_columns
 from lyn.admin_panel import AdminPanel
 from lyn.auth import _request_permissions
 from lyn.db import Connection
+from lyn.admin import Admin
 from lyn.env import Env
+from lyn.errors import RpcError, ValidationError
 from lyn.http.response import Response, is_external_url, shown_address, without_controls
 from lyn.permissions import Permissions
 from lyn.runtime.live_transports import RedisTransport
@@ -38,11 +41,22 @@ class TextsTest(DevtoolsCase):
             ("https://token@api.example/a?b=c@d", "https://••••••••@d"),  # (rather too much than half a password)
             ("host=db password=hunter2 user=app", "host=db password=•••••••• user=app"), ("PASSWORD = 'a b c', x", "PASSWORD = ••••••••, x"), ('Pwd="a;b";x', "Pwd=••••••••;x"),
             ("password='half", "password=••••••••"),
+            # Without a scheme, as many clients are given it
+            (f"dial app:{PASSWORD}@cache.internal: refused", "dial ••••••••@cache.internal: refused"), (f"(app:{PASSWORD}@cache.internal:6379/0)", "(••••••••@cache.internal:6379/0)"),
+            ("dsn=app:S3cr@db/shop,next", "dsn=••••••••@db/shop,next"), ("for ':S3cr@cache'\tand `u:p@h`", "for '••••••••@cache'\tand `••••••••@h`"), ("jdbc:mysql://u:p@h", "jdbc:mysql://••••••••@h"),
+            ('{"dsn":"app:S3cr@db","to":"x"}', '{"dsn":"••••••••@db","to":"x"}'), ('{"to":"ann@x.example"}', '{"to":"ann@x.example"}'), ('{"id":5,"to":"ann@x.example"}', '{"id":5,"to":"ann@x.example"}'),
+            ("to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b", "to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b"),
             ("https://example.com/a", "https://example.com/a"), ("write to ann@example.com", "write to ann@example.com"), ("ann@example.com: see https://x.io", "ann@example.com: see https://x.io"),
             ("no password given", "no password given"), ("", ""), ("a \ud800 b", "a \ufffd b"),
         ):  # fmt: skip
             with self.subTest(text):
                 self.assertEqual(_masking.message(text), wanted)
+
+    def test_long_words_take_no_time(self) -> None:
+        began = time.monotonic()
+        for odd in ("a:" * 32_000, "a-" * 32_000 + "@", '":"' * 21_000 + "@", "@" * 64_000, "://" * 21_000 + "@", "a:" * 32_000 + "@", "password=" * 7_000):
+            _masking.message(odd)
+        self.assertLess(time.monotonic() - began, 1)
 
     def test_settings_of_the_env_file(self) -> None:
         self.write(".env", "MAIL_PASSWORD=pa ss/wörd\nAPP_KEY=abc\nAPP_NAME=Mailer\nDEEP_TOKEN=pa ss/wörd and more\n")
@@ -143,6 +157,20 @@ class ColumnsTest(unittest.TestCase):
                 self.assertEqual(placeholder_columns(sql), wanted)
 
 
+    def test_long_and_deep_statements(self) -> None:
+        many = "INSERT INTO t (a, secret) VALUES " + ",".join(["(?,?)"] * 16_383)
+        began = time.monotonic()
+        self.assertEqual(placeholder_columns(many)[-2:], ["a", "secret"])
+        for part in ("it''s ", "\\'"):
+            self.assertEqual(placeholder_columns("UPDATE t SET a = '" + part * 30_000 + "', secret = ?"), ["secret"])
+        for sql in ("(" * 190_000 + " ?", "f(" * 501 + "?" + ")" * 501, "UPDATE t SET a = '" + "x" * 200_000 + "', secret = ?"):
+            self.assertEqual(placeholder_columns(sql), [], "not read")
+        self.assertEqual(placeholder_columns("SELECT * FROM t WHERE secret = " + "f(" * 499 + "?" + ")" * 499), ["secret"])
+        for part in ("CASE ", "[x", "/*", '"', "$a", "VALUES "):
+            placeholder_columns("x" + part * (190_000 // len(part)) + " ?")
+        self.assertLess(time.monotonic() - began, 8)
+
+
 class BindingsTest(DevtoolsCase):
     PAGE = "from lyn import Db\n\n\ndef Index():\n    db = Db.connection()\n    db.execute({sql!r}, {params!r})\n    return <p>1</p>\n"
 
@@ -168,6 +196,7 @@ class BindingsTest(DevtoolsCase):
         profiler = Studio(self.app()).app._studio._profiler
         self.assertEqual(profiler._redact_query({"sql": "SELECT ?, ?, ?", "bindings": ["hunter2", "x", 5]}, {"hunter2"})["bindings"], ["••••••••", "x", 5])
         self.assertEqual(profiler._redact_query({"bindings": ["x"]}, set())["bindings"], ["••••••••"])
+        self.assertEqual(profiler._redact_query({"sql": "SELECT '" + "x" * 200_000 + "', ?, ?", "bindings": ["x", 5]}, set())["bindings"], ["••••••••", 5])
 
     def test_one_that_was_read_otherwise_than_the_database_reads_it(self) -> None:
         with patch("lyn.studio.placeholder_columns", lambda sql: ["a"]):
@@ -244,6 +273,42 @@ class AddressesTest(DevtoolsCase):
         self.assertEqual({k: v["autoLoad"] for k, v in items.items()}, {"/users/{id}/{more}": False, "/all": True, "/none": False, "/pay": False})
 
 
+class ConsoleErrorsTest(DevtoolsCase):
+    """What a driver says about its server is masked, whichever kind of error it comes in."""
+
+    SAYS, MASKED = f"app:{PASSWORD}@cache.internal is down", "••••••••@cache.internal is down"
+
+    def test_errors_of_the_console(self) -> None:
+        def raises(error: Exception) -> Any:
+            def run() -> None:
+                raise error
+
+            return run
+
+        kinds = {"invalid": (ValidationError({"x": [self.SAYS]}), 422), "refused": (RpcError(self.SAYS, 409), 409), "crash": (RuntimeError(self.SAYS), 500)}
+        for name, (error, _status) in kinds.items():
+            Admin.register(name, raises(error))
+        app = self.app()
+
+        def post(action: str, body: Any) -> tuple[int, Any]:
+            res = call(app, "POST", f"/_lyn/admin/api/{action}", {"x-lyn-admin": "1", "origin": "http://localhost:8080", "sec-fetch-site": "same-origin"}, body)
+            return res.status, json.loads(res.body_string)["error"]
+
+        for name, (_error, status) in kinds.items():
+            self.assertEqual(post("invoke", {"id": f"registered:{name}", "args": {}}), (status, ("x " if name == "invalid" else "") + self.MASKED), name)
+        Db.connect(":memory:")
+        Permissions.ensure_tables()
+        Db.connection().execute(f"CREATE TRIGGER full BEFORE INSERT ON lyn_roles BEGIN SELECT RAISE(ABORT, '{self.SAYS}'); END")
+        self.assertEqual(post("rbac/roles", {"name": "Staff"}), (500, self.MASKED))
+        status, error = post("rbac/permissions", {"key": "a b:S3cr@host!"})
+        self.assertEqual((status, "S3cr" in error), (422, False))
+
+    def test_a_demo_that_can_not_be_had(self) -> None:
+        with patch.object(RemoteRegistry, "preview", side_effect=OSError(self.SAYS)):
+            res = Studio(self.app()).ask("GET", "ui/remote/demo?file=components/A/component/A.lynpy&demo=components/A/demo/Demo.lynpy")
+        self.assertEqual((res.status, res.body_string), (500, f"The demo could not be shown: {self.MASKED}"))
+
+
 class RolesTest(DevtoolsCase):
     """A change of roles or groups happens as a whole or not at all."""
 
@@ -289,6 +354,46 @@ class RolesTest(DevtoolsCase):
             with self.assertRaisesRegex(ValueError, "Role #999 not found."):
                 change()
         self.assertEqual(self.state(), before)
+
+    def test_a_group_nobody_made(self) -> None:
+        before = self.state()
+        for change in (lambda: Permissions.set_group_roles(9, [self.role["id"]]), lambda: Permissions.set_group_members(9, [1])):
+            with self.assertRaisesRegex(ValueError, "User group #9 not found."):
+                change()
+        self.assertEqual(self.state(), before)
+
+    def test_looking_makes_nothing(self) -> None:
+        """An app may be shown the console without wanting its tables. The first change makes them."""
+        Db.connect(":memory:")
+        app = self.app()
+        for action in ("rbac", "schema", "docs"):
+            res = call(app, "GET", f"/_lyn/admin/api/{action}", {"x-lyn-admin": "1"})
+            self.assertEqual(res.status, 200, action)
+        shown = json.loads(call(app, "GET", "/_lyn/admin/api/rbac", {"x-lyn-admin": "1"}).body_string)
+        self.assertEqual((shown["dbAvailable"], shown["roles"], shown["groups"], shown["users"]), (True, [], [], []))
+        call(app, "GET", "/_lyn/admin/api/rbac/inspect?userId=1&check=a.b", {"x-lyn-admin": "1"})
+        call(app, "GET", "/_lyn/admin")
+        self.assertFalse(Permissions.allowed("a.b", {"id": 1, "role": "member"}))
+        self.assertEqual(Db.connection().tables(), [])
+        call(app, "POST", "/_lyn/admin/api/rbac/roles", {"x-lyn-admin": "1", "origin": "http://localhost:8080", "sec-fetch-site": "same-origin"}, {"name": "First"})
+        self.assertEqual([r["name"] for r in Permissions.list_roles()], ["First"])
+
+    def test_rows_of_an_older_version(self) -> None:
+        """It stored any role and group id. They give nobody anything, also not when the id is taken later."""
+        ghost = self.role["id"] + 1
+        for table, row in (
+            ("lyn_role_permissions", {"role_id": ghost, "permission_key": "*"}), ("lyn_user_roles", {"user_id": "2", "role_id": ghost}), ("lyn_user_group_members", {"group_id": 1, "user_id": "2"}),
+            ("lyn_group_roles", {"group_id": 1, "role_id": self.role["id"]}), ("lyn_group_roles", {"group_id": 1, "role_id": ghost}),
+        ):  # fmt: skip
+            Db.table(table).insert(row)
+        self.assertEqual((Permissions.effective_permissions({"id": 2}), Permissions.inspect_user(2)["roles"]), ([], []))
+        self.assertEqual(Permissions.list_roles()[0]["groupIds"], [])
+        group = Permissions.create_user_group("Ops")
+        self.assertEqual((group["id"], group["roleIds"], group["memberIds"]), (1, [], []))
+        Db.table("lyn_group_roles").insert({"group_id": 1, "role_id": ghost})
+        self.assertEqual(Permissions.get_user_group(1)["roleIds"], [])
+        role = Permissions.create_role("New")
+        self.assertEqual((role["id"], role["permissions"], role["groupIds"], Permissions.effective_permissions({"id": 2})), (ghost, [], [], []))
 
     def test_a_change_counts_in_the_same_request(self) -> None:
         """What a user may do is asked once per request, until a change."""

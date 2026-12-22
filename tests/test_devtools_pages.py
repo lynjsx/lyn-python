@@ -195,6 +195,42 @@ class PagesTest(DevtoolsCase):
                 self.assertTrue(case["ok"], case["message"][:2000])
         self.assertEqual((seen, done.stderr), (cases, ""))
 
+    def answers_of_nothing(self, database: bool) -> dict[str, Any]:
+        """What an app with nothing in it answers: no .env, jobs, mail or panels, and no database, or an empty one."""
+        self.reset()
+        self.root = self.folder()
+        self.addCleanup(RemoteRegistry.reset)
+        RemoteRegistry.set_fetcher(lambda url: {"status": 200, "body": '{"components": []}'} if url.endswith("/registry.json") else github(url))
+        if database:
+            Db.connect(":memory:")
+        app = self.app({"name": "Empty"})
+        os.remove(os.path.join(self.root, "ui/pages/index.lynpy"))
+        st = Studio(app)
+        remote = f"ui/remote?repo={RemoteRegistry.DEFAULT_REPO}&branch=main"
+        actions = ["overview", "routes", "graph", "services", "middlewares", "impersonation", "db/connections", "db/tables", "migrations", "queue", "live", "schedules", "mail", "cache", "profiler", "ui/catalog", remote, "diagnostics"]
+        answers = {"studio": {a: self.read_action(st, a) for a in actions}, "admin": {}}
+        for action in ("schema", "docs", "rbac"):  # (after the profiler: it has the start of each answer, tokens and all)
+            res = call(app, "GET", f"/_lyn/admin/api/{action}", {"x-lyn-admin": "1"})
+            self.assertEqual(res.status, 200, res.body_string)
+            answers["admin"][action] = data(res)
+        self.assertEqual(answers["studio"]["routes"]["pages"], [])
+        for path, status in (("studio/api/db/rows?table=users", 404 if database else 400), ("studio/api/mail/message?id=1", 404), ("admin/login", 200), ("admin", 200), ("studio", 200)):
+            self.assertEqual(call(app, "GET", f"/_lyn/{path}", {"x-lyn-studio": "1"}).status, status, path)
+        if database:
+            self.assertEqual(Db.connection().tables(), [], "looking makes no tables")
+        return answers
+
+    @unittest.skipIf(NODE is None and "CI" not in os.environ, "needs Node")
+    def test_every_view_opens(self) -> None:
+        """No script error, no `undefined` or `null` where a person reads, for an app with something everywhere and for one
+        with nothing. (smoke.js is lyn-php's, for every port.)"""
+        for name, answers in (("full", self.answers()), ("empty", self.answers_of_nothing(True)), ("no database", self.answers_of_nothing(False))):
+            with self.subTest(name):
+                file = self.write("answers.json", json.dumps(answers))
+                command = [str(NODE), os.path.join(PAGES, "smoke.js"), file, os.path.join(os.path.dirname(HERE), "lyn", "devui")]
+                done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=300)
+                self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout[:4000])
+
     @unittest.skipIf(NODE is None and "CI" not in os.environ, "needs Node")
     def test_the_pages(self) -> None:
         answers = self.write("answers.json", json.dumps(self.answers()))

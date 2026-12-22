@@ -421,7 +421,10 @@ class ImpersonationTest(StudioCase):
         st = self.studio()
         self.assertEqual([a["id"] for a in st.get("impersonation")["accounts"]], ["007", "0a1b-é", str(BIG)])
         for uid in ("0a1b-é", str(BIG), "007"):
-            self.assertEqual(st.post("impersonation/start", {"id": uid})[1]["currentUser"]["uid"], uid)
+            shown = st.post("impersonation/start", {"id": uid})[1]["currentUser"]
+            self.assertEqual((shown["uid"], shown["id"]), (uid, uid))
+        call(st.app, "GET", "/", {"cookie": st.cookie})
+        self.assertEqual(st.get("profiler")["entries"][0]["context"]["user"], {"id": "007", "email": "00@x.io"})
         self.assertEqual(st.post("impersonation/start", {"id": 7})[0], 404)
 
     def test_more_accounts_than_the_list_shows(self) -> None:

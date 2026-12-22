@@ -9,11 +9,14 @@ import re
 
 # "It could be any of the table's columns"
 ANY = "*"
+# Longer statements, and those with more brackets in one another, aren't read: a request must not wait for its profile
+LONGEST = 200_000
+DEEPEST = 500
 
 _TOKEN_RE = re.compile(
     r"""(?P<skip>\s+|--[^\n]*|/\*.*?\*/|::\s*\w+)
-    |(?P<text>'(?:[^']|'')*'|(?P<tag>\$\w*\$).*?(?P=tag))
-    |(?P<name>"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[A-Za-z_][^\[\]?]*\])
+    |(?P<text>'[^']*(?:''[^']*)*'|(?P<tag>\$\w*\$).*?(?P=tag))
+    |(?P<name>"[^"]*(?:""[^"]*)*"|`[^`]*(?:``[^`]*)*`|\[[A-Za-z_][^\[\]?]*\])
     |(?P<literal>\?\?)|(?P<value>\?\d*|%s)
     |(?P<arrow>->>?)|(?P<op><=|>=|<>|!=|==|\|\||[=<>~])
     |(?P<word>\w+)|(?P<mark>.)""",
@@ -53,7 +56,9 @@ class _Level:
 
 def placeholder_columns(sql: str) -> list[str | None]:
     """The column of each positional placeholder, in order: the one it is compared with, or put into. None: none (a
-    LIMIT); ANY: not known."""
+    LIMIT); ANY: not known. An empty list when it wasn't read."""
+    if len(sql) > LONGEST:
+        return []
     tokens = [(m.lastgroup or "", m.group(0)) for m in _TOKEN_RE.finditer(sql) if m.lastgroup not in ("skip", "literal")]
     tokens = [("text", t) if k == "tag" else (k, t) for k, t in tokens]
     if any(k == "value" and t.startswith("?") for k, t in tokens):
@@ -77,6 +82,8 @@ def placeholder_columns(sql: str) -> list[str | None]:
             number = int(text[1:]) - 1 if text[1:].isdigit() else len(found)
             found[number] = column if found.get(number) is None else found[number]
         elif text == "(" and kind == "mark":
+            if len(levels) > DEEPEST:
+                return []
             slots, tuple_columns = tuple_columns, None
             # Rows in rows aren't told apart: (a, b) IN ((?, ?), (?, ?)), INSERT INTO t (a, b) (VALUES (?, ?))
             rows = _text(tokens, i) == "(" if slots else into is not None and here is root and _text(tokens, i).upper() == "VALUES"

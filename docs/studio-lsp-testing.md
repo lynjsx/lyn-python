@@ -213,12 +213,13 @@ modules) stops the usual ways, not code written to get around it.
 | | Network, other programs | Writing files | Reading your files |
 | --- | --- | --- | --- |
 | **macOS** | refused by the system (`sandbox-exec`) | refused by the system | refused by the system, but for Python, Lyn, and the system's own files |
-| **Linux** on x86-64 or ARM64 | refused by the kernel (seccomp) | refused by the kernel | **only refused by Python's hook** |
-| Linux on other machines, or where the kernel or a container has no seccomp | only refused by Python's hook | only refused by Python's hook | only refused by Python's hook |
+| **Linux** on x86-64 or ARM64 | refused by the kernel (seccomp) | refused by the kernel | refused by the kernel (Landlock), but for Python, Lyn, and the system's own files |
+| The same, with a kernel before 5.13 or without Landlock | refused by the kernel | refused by the kernel | **only refused by Python's hook** |
+| Linux on other machines, or where the kernel or a container has no seccomp either | only refused by Python's hook | only refused by Python's hook | only refused by Python's hook |
 | **Windows** | only refused by Python's hook | only refused by Python's hook | only refused by Python's hook |
 
-So on Linux a hostile demo that gets around the hook could read files of yours, and the page it makes could send them away; on
-Windows it could do what you can. Names of files, their size and their dates aren't secret on any of them.
+So on a Linux without Landlock a hostile demo that gets around the hook could read files of yours, and the page it makes could
+send them away; on Windows it could do what you can. (`cat /sys/kernel/security/lsm` says whether a Linux has `landlock`.) Names of files, their size and their dates aren't secret on any of them.
 
 The page of a demo is shown in a sandboxed frame with an origin of its own (`Content-Security-Policy: sandbox allow-scripts`), so its
 JavaScript can't call Studio or your app, but it can reach the web. Look at the **Source** of a component

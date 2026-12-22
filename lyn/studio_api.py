@@ -27,7 +27,7 @@ from .port_info import STUDIO_FEATURES, framework, studio_text
 from .queue import Queue
 from .runtime.live_hub import LiveHub
 from .runtime.live_transports import DatabaseTransport, RedisTransport
-from .studio import ENV_PREFIXES, RequestProfiler, StudioError, json_safe, shown_row
+from .studio import ENV_PREFIXES, RequestProfiler, StudioError, json_safe, shown_row, with_id
 
 log = logging.getLogger("lyn.studio")
 
@@ -353,7 +353,7 @@ class StudioApi:
         user = Auth.user()
         shown = Auth.public_user(user)
         return {
-            "currentUser": shown_row(shown) if isinstance(shown, dict) else json_safe(shown),
+            "currentUser": shown_row(with_id(shown)) if isinstance(shown, dict) else json_safe(shown),
             "isImpersonating": Auth.is_impersonating(),
             "impersonatorId": json_safe(Auth.impersonator_id()),
         }
@@ -364,9 +364,7 @@ class StudioApi:
             accounts = Auth.impersonatable_accounts(50)
         except Exception:
             accounts = []
-        # `id` is what impersonation/start takes, whatever the table calls its key (Auth.configure(id_column=...))
-        rows = [{**shown_row(a), "id": json_safe(a.get(Auth.id_column()))} for a in accounts]
-        return {**self._impersonation_state(), "accounts": rows}
+        return {**self._impersonation_state(), "accounts": [shown_row(with_id(a)) for a in accounts]}
 
     def impersonation_start(self, req: Request) -> dict[str, Any]:
         self._boot()
@@ -886,7 +884,7 @@ class StudioApi:
             shown = RemoteRegistry.preview(demo, repo, comp["commit"])
             return self._demo_answer(Response.html(render_demo(RemoteRegistry._base_name(file), comp["source"], shown["source"])))
         except Exception as exc:
-            return self._demo_answer(Response.text(f"The demo could not be shown: {exc}", status=500))
+            return self._demo_answer(Response.text(message(f"The demo could not be shown: {exc}"), status=500))
 
     @staticmethod
     def _demo_answer(res: Response) -> Response:

@@ -44,7 +44,7 @@ def builtin_demo_source(name: str) -> str | None:
 def _demo_command(folder: str) -> list[str]:
     package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     child = os.path.join(package, "ui", "_demo_child.py")
-    return [*_mac_sandbox(folder), sys.executable, "-I", "-B", child, os.path.dirname(package), folder]
+    return [*_mac_sandbox(folder), sys.executable, "-I", "-B", child, os.path.dirname(package), folder, DIST_DIR]
 
 
 def _mac_sandbox(folder: str, platform: str = sys.platform, program: str = "/usr/bin/sandbox-exec") -> list[str]:

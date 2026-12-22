@@ -365,6 +365,9 @@ Getting into the console isn't enough to use Access Control, or a support accoun
 
 Everybody else gets a `403` on that tab. The inspector shows a user's id, name, email and role, never the row's other columns.
 
+Looking at the tab changes nothing in your database: the tables of Access Control are made by the first role, group or permission that
+is saved (or by `Permissions.ensure_tables()`). A change is saved whole or not at all, and one to a group that doesn't exist is refused.
+
 ### 4 Ways Developers Define & Check Permission Objects
 
 Permission Objects are automatically discovered across your `.lynpy` project and surfaced inside `/_lyn/admin#rbac/permissions` and the role permission matrix:

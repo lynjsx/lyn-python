@@ -464,14 +464,19 @@ print(json.dumps(done))
             command = [*ui_studio._mac_sandbox(folder), sys.executable, "-I", "-B", "-c"]
             if sys.platform == "linux":
                 ui = os.path.dirname(ui_studio.__file__)
-                run = "import sys; sys.path.insert(0, sys.argv[1]); import _demo_child as c; assert c._filter_system_calls(), 'no filter'\n"
+                run = (
+                    "import os, sys; sys.path.insert(0, sys.argv[1]); import _demo_child as c\n"
+                    "assert c._only_read(sys.argv[1], sys.argv[-3]) or 'CI' not in os.environ, 'no Landlock'\n"
+                    "assert c._filter_system_calls(), 'no filter'\n"
+                )
                 command += [run + self.TRIES, ui]
             else:
                 command += [self.TRIES]
             out = subprocess.run([*command, *wanted], capture_output=True, text=True, timeout=30, cwd=folder)
         self.assertEqual(out.returncode, 0, out.stderr)
-        # (on Linux nothing but Python's check keeps files from being read, and signals are macOS's own business)
-        self.assertLessEqual(set(json.loads(out.stdout)), {"read a file"} if sys.platform == "linux" else {"sent a signal"})
+        # (An old Linux has nothing but Python's check that keeps files from being read, and signals are macOS's own business)
+        may = {"sent a signal"} if sys.platform == "darwin" else set() if "CI" in os.environ else {"read a file"}
+        self.assertLessEqual(set(json.loads(out.stdout)), may)
         self.assertEqual((os.listdir(folder), self.read(secret)), ([], "APP_KEY=abc"))
 
     def test_the_kernels_filter(self) -> None:
@@ -518,6 +523,46 @@ print(json.dumps(done))
         with patch.object(os, "uname", lambda: SimpleNamespace(machine="aarch64")), patch.object(ctypes, "CDLL", lambda *a, **k: SimpleNamespace(prctl=prctl)):
             self.assertTrue(child._filter_system_calls())
         self.assertEqual([a[:2] for a in asked], [(38, 1), (22, 2)])
+
+    def test_landlock(self) -> None:
+        """What the kernel is asked for: every right is taken away, and reading given back for some folders."""
+        import ctypes
+
+        from lyn.ui import _demo_child as child
+
+        asked: list[tuple[Any, ...]] = []
+        answers = {444: 77, 445: 0, 446: 0}
+
+        class Libc:
+            class Call:
+                def __init__(self, name: str) -> None:
+                    self.name = name
+
+                def __call__(self, *args: Any) -> int:
+                    asked.append((self.name, *args))
+                    return answers[args[0]] if self.name == "syscall" else 0
+
+            def __init__(self) -> None:
+                self.syscall, self.prctl = self.Call("syscall"), self.Call("prctl")
+
+        own = self.folder()
+        file = self.write("one", "")
+        with patch.object(os, "uname", lambda: SimpleNamespace(machine="x86_64")), patch.object(ctypes, "CDLL", lambda *a, **k: Libc()), patch.object(os, "O_PATH", 0, create=True):
+            with patch.object(child, "_LINUX_READS", ("/no/such", file)):
+                self.assertTrue(child._only_read(own))
+            self.assertEqual(asked[0], ("syscall", 444, struct.pack("=Q", 0x1FFF), 8, 0, 0))
+            rules = [struct.unpack("=Qi", call[4]) for call in asked if call[1] == 445]
+            self.assertEqual(len(rules), len({os.path.realpath(p) for p in (own, file, sys.prefix, sys.base_prefix, sys.exec_prefix)}))
+            self.assertEqual({rights for rights, _at in rules}, {0b1101, 0b101})  # list, read and run; no writing
+            self.assertEqual(asked[-2:], [("prctl", 38, 1, 0, 0, 0), ("syscall", 446, 77, 0, 0, 0)])
+            answers[446] = -1
+            self.assertFalse(child._only_read(own))
+            answers[444] = -1
+            self.assertFalse(child._only_read(own), "a kernel without it")
+        with patch.object(os, "uname", lambda: SimpleNamespace(machine="riscv64")):
+            self.assertFalse(child._only_read(own))
+        with patch.object(os, "uname", lambda: SimpleNamespace(machine="x86_64")), patch.dict(sys.modules, {"ctypes": None}):
+            self.assertFalse(child._only_read(own))
 
     def test_macs_sandbox(self) -> None:
         self.assertEqual(ui_studio._mac_sandbox("/tmp/x", platform="linux"), [])

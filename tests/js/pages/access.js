@@ -461,6 +461,10 @@ module.exports = { cases: ({ one, start, studio, admin, go, sent, STUDIO_VIEWS, 
       const read = sent(page, 'invoke').length;
       await page.click('#btn-refresh');
       assert.equal(sent(page, 'invoke').length, read + 1, 'a list is read again');
+      const again = `executeItem(${JSON.stringify(one().admin.schema.items.find(i => i.type === 'stats').id)}, true);`;
+      page.run(again + again);
+      await page.idle();
+      assert.equal(sent(page, 'invoke').length, read + 2, 'a second click while it loads asks nothing');
     },
 
     async whatAnItemAsksAndAnswers() {
