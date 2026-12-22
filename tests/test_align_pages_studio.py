@@ -93,8 +93,7 @@ class StudioDatabaseTest(_Case):
 
         Db.register(broken)
         http = self.client({"ui/pages/index.lynpy": "def Index():\n    return <p>1</p>\n"}, hot=True)
-        data = http.get("/_lyn/studio/api/db/tables", headers=self.STUDIO).assert_ok().json
-        self.assertEqual((data["connected"], data["error"]), (False, "no such host"))
+        http.get("/_lyn/studio/api/db/tables", headers=self.STUDIO).assert_status(500).assert_json_path("error", "no such host")
         http.post_json("/_lyn/studio/api/migrations/run", {}, headers=self.STUDIO).assert_status(500)
 
 

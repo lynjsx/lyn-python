@@ -206,7 +206,7 @@ class NewTest(DevtoolsCase):
         st = Studio(app)
         for action in ("overview", "routes", "diagnostics", "ui/catalog", "cache", "queue", "profiler"):
             self.assertEqual(st.ask("GET", action).status, 200, action)
-        self.assertFalse(st.get("db/tables")["connected"] and st.get("db/tables")["tables"])
+        self.assertEqual(st.ask("GET", "db/tables").status, 500)  # its database can't be made, and the page says why
         status, out = st.post("ui/add", {"name": "Pagination"})
         self.assertEqual((status, "Permission denied" in out["error"]), (500, True))
 

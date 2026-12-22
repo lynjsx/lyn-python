@@ -42,6 +42,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install tzdata
+      # jsdom, in which Studio's pages run once more, by a browser's rules for HTML (tests/test_devtools_pages.py)
+      - name: Packages of the page tests
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: live() in several tabs
         run: node tests/live_tabs.mjs
       - name: Tests
@@ -90,6 +93,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install tzdata 'psycopg[binary]' psycopg2-binary pymysql cryptography 'coverage>=7.18,<8'
+      - name: Packages of the page tests
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Tests
         run: python -m coverage run -m unittest discover -s tests
       # The minimums are just under what is measured: raise them when a change covers more, never lower them
@@ -100,4 +105,4 @@ jobs:
       - name: Coverage of Studio, the Admin Console and lyn.json
         run: >
           python -m coverage report --fail-under=99.60
-          --include='lyn/_net.py,lyn/admin.py,lyn/admin_panel.py,lyn/config.py,lyn/env.py,lyn/migrations.py,lyn/permissions.py,lyn/port_info.py,lyn/scaffold.py,lyn/sql_guard.py,lyn/studio*.py,lyn/table_reader.py,lyn/ui/*.py'
+          --include='lyn/_masking.py,lyn/_net.py,lyn/_sql_columns.py,lyn/activity_store.py,lyn/admin.py,lyn/admin_panel.py,lyn/config.py,lyn/env.py,lyn/migrations.py,lyn/permissions.py,lyn/port_info.py,lyn/scaffold.py,lyn/sql_guard.py,lyn/studio*.py,lyn/table_reader.py,lyn/task_runs.py,lyn/ui/*.py'
