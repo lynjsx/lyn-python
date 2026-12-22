@@ -45,7 +45,7 @@ class CliLspStudioIntegrationsTest(unittest.TestCase):
                 self.assertEqual(Cli.run(["check", app_dir, "--format=json"]), 0)
             chk = json.loads(buf.getvalue())
             self.assertTrue(chk["ok"])
-            self.assertEqual(chk["files"], 3)
+            self.assertEqual(chk["files"], 4)  # layout, index, about and the Counter component
 
             buf = io.StringIO()
             with redirect_stdout(buf):

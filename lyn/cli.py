@@ -27,7 +27,7 @@ from .model import plural, snake
 from .project import Project
 from .queue import Queue
 from .scaffold import (
-    PRESETS, ScaffoldError, entry_file, generate_crud, migration, new_project, sql_migration,
+    PRESETS, ScaffoldError, app_name, entry_file, generate_crud, migration, new_project, sql_migration,
 )
 from .schedule import Schedule
 from .service import Service, ServiceError
@@ -164,14 +164,14 @@ class Cli:
         if preset not in PRESETS:
             raise UsageError(f"Unknown preset '{preset}': {', '.join(PRESETS)}")
         target = os.path.abspath(pos[0])
-        for name, content in new_project(preset, self._stamp()).items():
+        for name, content in new_project(preset, self._stamp(), app_name(target)).items():
             path = os.path.join(target, *name.split("/"))
             if name.endswith("_create_users.py") and glob.glob(os.path.join(os.path.dirname(path), "*_create_users.py")):
                 continue
             self._write_new(path, content)
             if name == ".env":
                 os.chmod(path, 0o600)
-        print(f"Created lyn-python app in {target}")
+        print(f"Created lyn-python app in {target} (the layout: docs/project-structure.md)")
         if preset == "saas":
             print(f"Make its tables: lynpy migrate {pos[0]}")
         print(f"Run: lynpy serve {pos[0]}")

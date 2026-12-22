@@ -8,6 +8,7 @@ literals, so neither a table nor a `--fields` list can put code in the page.
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -501,12 +502,8 @@ def greet_server(name: str) -> str:
 
 def Index():
     Page.title("Welcome to lyn-python")
-    count = state(0)
     name = state("Python Dev")
     reply = state("")
-
-    def inc():
-        count += 1
 
     def say_hi():
         reply = greet_server(name)
@@ -514,8 +511,7 @@ def Index():
     return (
         <section class="card">
             <h1>Welcome to lyn-python</h1>
-            <p>Clicked <strong>{count}</strong> times.</p>
-            <button onClick={inc}>Increment</button>
+            <Counter />
             <hr />
             <div style="display:flex;gap:8px;margin-top:12px">
                 <input value={name} onInput={lambda e: (name := e.target.value)} />
@@ -547,21 +543,46 @@ def echo(id: int, q: str = ""):
     return {"id": id, "q": q}
 '''
 
-_BOOTSTRAP = '''"""Runs once per process: lynpy serve, lynpy migrate, lynpy queue:work."""
+_BOOTSTRAP = '''"""Runs once per process (lynpy serve, lynpy migrate, lynpy queue:work), before any page or function."""
 
 import os
 
 from lyn import Auth, Db, Env, Live, Queue
 
-here = os.path.dirname(os.path.abspath(__file__))
-if os.path.exists(os.path.join(here, ".env")):
-    Env.load(os.path.join(here, ".env"))
-os.makedirs(os.path.join(here, "storage"), exist_ok=True)
-Db.connect(os.path.join(here, "storage", "app.sqlite3"), wal=True, foreign_keys=True)
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+Env.load(os.path.join(root, ".env"))
+# The database: DB_DATABASE in .env (lyn.json's "database" is used when this file connects none)
+Db.connect(os.path.join(root, Env.get("DB_DATABASE", "database/app.sqlite")), wal=True, foreign_keys=True)
 Queue.use_database()
 Live.use_database()
 # The column Auth.attempt() checks, and where an @auth page sends a visitor
 Auth.configure(password_column="password_hash", login_redirect="/auth/login")
+'''
+
+# --minimal and --api: no database code (lyn.json's "database" still gives the app one)
+_BOOTSTRAP_PLAIN = '''"""Runs once per process (lynpy serve, lynpy migrate, lynpy queue:work), before any page or function.
+Connect a database, register services and middleware here: app.use(...)."""
+
+import os
+
+from lyn import Env
+
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+Env.load(os.path.join(root, ".env"))
+'''
+
+_COUNTER = '''def Counter(start: int = 0):
+    count = state(start)
+
+    def inc():
+        count += 1
+
+    return (
+        <div class="counter">
+            <p>Clicked <strong>{count}</strong> times.</p>
+            <button onClick={inc}>Increment</button>
+        </div>
+    )
 '''
 
 _USERS = '''def up(schema, db):
@@ -644,29 +665,54 @@ def Dashboard():
 '''
 
 
-def new_project(preset: str, stamp: str) -> dict[str, str]:
-    """The files of a new project, by path. `stamp` starts the name of its first migration."""
-    config = {"sources": ["ui"], "pages": "ui/pages", "cache": ".lyn-cache", "navigation": "spa", "public": "public"}
-    if preset == "saas":
-        config["bootstrap"] = "bootstrap.py"
+def app_name(folder: str) -> str:
+    """The app's name from its folder: my-shop is "My Shop"."""
+    words = [w for w in re.split(r"[^A-Za-z0-9]+", os.path.basename(os.path.normpath(folder))) if w]
+    return " ".join(w[:1].upper() + w[1:] for w in words) or "My App"
+
+
+def new_project(preset: str, stamp: str, name: str = "My App") -> dict[str, str]:
+    """The files of a new project, by path: the layout every Lyn port writes (docs/project-structure.md). `stamp`
+    starts the name of its first migration."""
+    config = {
+        "name": name,
+        "pages": "ui/pages",
+        "components": "ui/components",
+        "public": "public",
+        "cache": ".lyn-cache",
+        "navigation": "spa",
+        "bootstrap": "app/bootstrap.py",
+        "database": "database/app.sqlite",
+        "migrations": "database/migrations",
+        "port": 8080,
+    }
     links = '\n                <a href="/dashboard">Dashboard</a>' if preset == "saas" else ""
     files = {
-        "lyn.json": json.dumps(config, indent=2) + "\n",
+        "lyn.json": json.dumps(config, indent=4) + "\n",
+        # Sessions and signed links use APP_KEY: without one, each start would sign everyone out
+        ".env": (
+            f"APP_ENV=local\nAPP_NAME={json.dumps(name)}\nAPP_KEY={secrets.token_hex(32)}\n"
+            "# The SQLite file (lyn.json \"database\"); app/bootstrap.py may connect another database\n"
+            "DB_DATABASE=database/app.sqlite\n"
+        ),
+        ".gitignore": ".env\n.lyn-cache/\ndatabase/*.sqlite\ndatabase/*.sqlite-*\n__pycache__/\n",
+        "app/bootstrap.py": _BOOTSTRAP if preset == "saas" else _BOOTSTRAP_PLAIN,
         "public/style.css": _STYLE_CSS,
+        "database/migrations/.gitkeep": "",
+    }
+    if preset == "api":
+        files |= {"ui/api/endpoints.lynpy": _API, "ui/pages/.gitkeep": "", "ui/components/.gitkeep": ""}
+        return files
+    files |= {
         "ui/pages/layout.lynpy": _LAYOUT.replace("__LINKS__", links),
         "ui/pages/index.lynpy": _INDEX,
         "ui/pages/about.lynpy": _ABOUT,
+        "ui/components/Counter.lynpy": _COUNTER,
     }
-    if preset == "api":
-        files["ui/api.lynpy"] = _API
     if preset == "saas":
         files |= {
-            "bootstrap.py": _BOOTSTRAP,
             f"database/migrations/{stamp}_create_users.py": _USERS,
-            # Sessions are signed with it: without one, each start would sign everyone out
-            ".env": f"LYN_APP_SECRET={secrets.token_hex(32)}\n",
-            ".gitignore": ".env\n.lyn-cache/\nstorage/\n__pycache__/\n",
-            "ui/api_auth.lynpy": _API_AUTH,
+            "ui/api/auth.lynpy": _API_AUTH,
             "ui/pages/auth/login.lynpy": _LOGIN,
             "ui/pages/auth/signup.lynpy": _SIGNUP,
             "ui/pages/dashboard.lynpy": _DASHBOARD,

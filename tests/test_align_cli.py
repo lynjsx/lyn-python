@@ -125,6 +125,13 @@ class CliTest(unittest.TestCase):
         Db.reset()
         bare = os.path.join(os.path.dirname(self.root), "bare")
         self.lynpy("new", bare)
+        # A project without lyn.json's "database" (and a bootstrap that connects none)
+        cfg_file = os.path.join(bare, "lyn.json")
+        with open(cfg_file, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg.pop("database")
+        with open(cfg_file, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh)
         return self.lynpy(command, bare, code=1)
 
     # --- make:crud ----------------------------------------------------------------
@@ -212,7 +219,7 @@ class CliTest(unittest.TestCase):
 
     def test_queue_and_schedule_commands(self) -> None:
         self.lynpy("new", self.root, "--saas")
-        with open(os.path.join(self.root, "bootstrap.py"), "a", encoding="utf-8") as fh:
+        with open(os.path.join(self.root, "app", "bootstrap.py"), "a", encoding="utf-8") as fh:
             fh.write(
                 "from lyn import Schedule\n"
                 "def ship(payload, job):\n    if payload == 'bad':\n        raise ValueError('lost')\n"
@@ -235,7 +242,7 @@ class CliTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "needs POSIX signals")
     def test_a_worker_finishes_its_job_when_told_to_stop(self) -> None:
         self.lynpy("new", self.root, "--saas")
-        with open(os.path.join(self.root, "bootstrap.py"), "a", encoding="utf-8") as fh:
+        with open(os.path.join(self.root, "app", "bootstrap.py"), "a", encoding="utf-8") as fh:
             fh.write(
                 "import time\n"
                 "def slow(payload, job):\n    print('begun', flush=True)\n    time.sleep(0.6)\n"
@@ -262,7 +269,8 @@ class CliTest(unittest.TestCase):
 
     def test_build_checks_the_app_and_writes_the_entry_files(self) -> None:
         self.lynpy("new", self.root)
-        self.assertIn("LYN_APP_SECRET", self.lynpy("build", self.root))
+        # lynpy new wrote a random APP_KEY in .env: nothing to warn about
+        self.assertNotIn("Set APP_KEY", self.lynpy("build", self.root))
         self.assertTrue(os.listdir(os.path.join(self.root, ".lyn-cache", "compiled")))
         space: dict[str, object] = {"__file__": os.path.join(self.root, "wsgi.py")}
         exec(compile(self.read("wsgi.py"), "wsgi.py", "exec"), space)

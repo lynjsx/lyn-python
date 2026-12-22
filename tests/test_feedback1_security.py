@@ -61,7 +61,7 @@ class Feedback1SecurityTest(unittest.TestCase):
         Db.reset()
         Auth._secret = None
         Auth._generated = None
-        self._env = {k: os.environ.get(k) for k in ("LYN_APP_SECRET", "LYN_ENV", "APP_ENV", "LYN_SPLIT_ROLE", "LYN_SERVICE_SECRET")}
+        self._env = {k: os.environ.get(k) for k in ("LYN_APP_SECRET", "APP_KEY", "LYN_ENV", "APP_ENV", "LYN_SPLIT_ROLE", "LYN_SERVICE_SECRET")}
         for k in self._env:
             os.environ.pop(k, None)
         self._dirs: list[str] = []
