@@ -475,7 +475,10 @@ class SchedulesTest(ActivityCase):
             self.addCleanup(lambda p=path: os.path.exists(p) and os.remove(p))
         os.utime(old, (1, 1))
         os.utime(unused, (1, 1))
-        self.run_now("fine")
+        gone = os.path.join(folder, "g0ne.json")
+        os.symlink(os.path.join(self.root, "nothing"), gone)  # as one that another process removes at the same moment
+        self.addCleanup(os.remove, gone)
+        self.assertEqual(self.run_now("fine")[1]["status"], "ran")
         self.assertEqual((os.path.exists(old), os.path.exists(new), os.path.exists(unused)), (False, True, False))
         (used,) = [os.path.join(folder, name) for name in os.listdir(folder) if name.endswith(".lock")]
         os.utime(used, (1, 1))
@@ -987,6 +990,41 @@ class LocksTest(DevtoolsCase):
             _fs.unlock(fh.fileno())
             self.assertFalse(_fs.try_lock(fh.fileno()))
         self.assertEqual(asked[:2], [(1 << 30, 2, 1), (1 << 30, 0, 1)])
+
+    def test_a_write_that_fails_leaves_the_file_and_nothing_besides(self) -> None:
+        path = self.write("kept/x.json", "old")
+        for error in (OSError("full"), KeyboardInterrupt()):
+            with patch.object(_fs.os, "replace", ActivityRaises(error)), self.assertRaises(type(error)):
+                _fs.write_private(path, "new")
+            self.assertEqual((os.listdir(os.path.dirname(path)), self.read(path)), (["x.json"], "old"))
+        with patch.object(_fs.os, "replace", ActivityRaises(OSError("full"))), patch.object(_fs.os, "remove", ActivityRaises(OSError("gone"))):
+            with self.assertRaisesRegex(OSError, "full"):
+                _fs.write_private(path, "new")
+
+    @unittest.skipIf(_fs.fcntl is None, "Windows has other locks")
+    def test_a_lock_that_can_not_be_had_is_not_kept(self) -> None:
+        lock = _fs.FileLock(os.path.join(self.root, "lock"))
+        with patch.object(_fs.fcntl, "flock", ActivityRaises(OSError("no locks"))), self.assertRaisesRegex(OSError, "no locks"):
+            lock.__enter__()
+        with lock:
+            pass  # (it would wait for ever)
+
+    def test_a_folder_without_locks_keeps_no_runs(self) -> None:
+        store = ActivityStore(self.root)
+        with patch.object(activity_store, "try_lock", lambda fd: False):
+            self.assertIsNone(store.run_started("a" * 40))
+        store.run_ended(None, "ran", 1, None, [])
+        self.assertEqual([name for _, _, names in os.walk(self.root) for name in names if name.endswith(".run")], [])
+
+
+class ActivityRaises:
+    """A function that raises, for patch()."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        raise self.error
 
 
 if __name__ == "__main__":

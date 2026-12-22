@@ -173,10 +173,7 @@ class StudioApi:
         interactive = sum(1 for c in comps if c["def"].is_interactive)
         entries = self._profiler.entries()
         errors = sum(1 for e in entries if int(e.get("status") or 200) >= 500 or e.get("error"))
-        try:
-            self._boot()
-        except Exception:
-            pass
+        self._boot()
         connected = Db.has_connection()
         driver, tables = None, 0
         if connected:

@@ -5,9 +5,10 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timezone
 from typing import Any
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from lyn import Cache, Queue, Schedule
+from lyn import Cache, Queue, Schedule, schedule
 
 NOON = datetime(2026, 12, 18, 12, 0)
 
@@ -92,6 +93,16 @@ class ScheduleTest(unittest.TestCase):
         Schedule.every_minute("tick", lambda: self.ran.append("tick"))
         Schedule.work(stop=lambda: next(turns), sleep=lambda s: self.assertTrue(0 < s <= 1))
         self.assertIn(len(self.ran), (1, 2))  # (2 when a minute began meanwhile)
+
+
+class TaskArgumentTest(unittest.TestCase):
+    def test_a_built_in_that_does_not_tell_its_arguments_gets_the_time(self) -> None:
+        def unknown(*args: object) -> object:
+            raise ValueError("no signature found")
+
+        with patch("lyn.schedule.inspect.signature", unknown):
+            self.assertTrue(schedule._takes_time(print))
+        self.assertEqual((schedule._takes_time(lambda now: 1), schedule._takes_time(lambda: 1)), (True, False))
 
 
 if __name__ == "__main__":

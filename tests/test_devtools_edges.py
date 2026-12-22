@@ -14,6 +14,7 @@ import sys
 import threading
 import unittest
 import uuid
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -29,6 +30,7 @@ from lyn.queue import QueueManager
 from lyn.scaffold import ScaffoldError, parse_fields, sql_migration
 from lyn.studio import json_safe
 from lyn.ui import _demo_child
+from lyn.ui import studio as ui_module
 
 ADMIN = {"x-lyn-admin": "1", "origin": "http://localhost:8080", "sec-fetch-site": "same-origin"}
 
@@ -107,6 +109,19 @@ class DemoRulesTest(DevtoolsCase):
             hook(event, args)
         for event, args in writes:
             _demo_child._confine(own, package, writes=True)(event, args)  # (only the tests that measure Lyn's code)
+        # They keep coverage.py's own files besides, in that folder alone
+        measured = os.path.join(own, ".coverage.host.1")
+        kept = (("sqlite3.connect", (measured,)), ("os.remove", (measured, -1)), ("os.rename", (measured, measured + "x", -1, -1)))
+        for event, args in kept:
+            _demo_child._confine(own, package, writes=True)(event, args)
+            with self.assertRaises(PermissionError):
+                hook(event, args)
+        for event, args in (
+            ("sqlite3.connect", (os.path.join(own, "x.sqlite"),)), ("sqlite3.connect", (os.path.join(self.root, ".coverage.x"),)), ("os.remove", (os.path.join(own, "a"), -1)),
+            ("os.rename", (measured, os.path.join(own, "a"), -1, -1)), ("os.rename", (os.path.join(own, "a"), measured, -1, -1)), ("os.mkdir", (measured, 511, -1)),
+        ):  # fmt: skip
+            with self.subTest(event, args=args), self.assertRaises(PermissionError):
+                _demo_child._confine(own, package, writes=True)(event, args)
         for event, args in (
             *writes,
             ("open", (outside, "r", 0)), ("open", (outside, None, os.O_RDONLY)), ("open", (os.path.join(package, "studio.py"), "a", 0)), ("open", (os.path.join(package, "studio.py"), None, os.O_WRONLY)),
@@ -326,6 +341,29 @@ class RequestEdgesTest(StudioCase):
         for value, header in ((True, "max-age=31536000"), ("max-age=60", "max-age=60"), (False, None), (None, None)):
             self.write("lyn.json", json.dumps({"hsts": value}))
             self.assertEqual(Config.load_file(self.root).hsts_value(), header)
+
+
+class WhatIsLeftTest(DevtoolsCase):
+    def test_the_overview_of_an_app_that_can_not_start(self) -> None:
+        app = self.app()
+        with patch.object(app.project, "boot", side_effect=RuntimeError("no database")):
+            res = call(app, "GET", "/_lyn/studio/api/overview", {"x-lyn-studio": "1"})
+        self.assertEqual((res.status, json.loads(res.body_string)["error"]), (500, "no database"))
+
+    def test_a_function_the_console_finds_twice_is_listed_once(self) -> None:
+        self.app(files={
+            "ui/pages/index.lynpy": "from lyn import route\n\n\n@route('/api/pay', methods=['POST'])\ndef pay(cents: int):\n    return cents\n\n\n"
+            "def Index():\n    return <button onClick={lambda: pay(1)}>Pay</button>\n",
+        })  # fmt: skip
+        project = App.from_config(self.root).project
+        found = AdminPanel(project, include_all=True).discover()["items"]
+        self.assertEqual([i["id"] for i in found], ["endpoint:POST:/api/pay"])
+        self.assertFalse(AdminPanel._is_console_admin(None))
+
+    def test_a_demo_process_that_is_gone_already(self) -> None:
+        with patch.object(ui_module.os, "killpg", side_effect=ProcessLookupError()) as asked:
+            ui_module._kill_group(SimpleNamespace(pid=1 << 30, kill=lambda: None))
+        asked.assert_called_once()
 
 
 if __name__ == "__main__":

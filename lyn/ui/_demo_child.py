@@ -124,6 +124,10 @@ def _confine(own: str, package: str, *more: str, writes: bool = False) -> Callab
         return any(real == f or real.startswith(f.rstrip(os.sep) + os.sep) for f in folders)
 
     def hook(event: str, args: tuple[Any, ...]) -> None:
+        if writes and event in ("sqlite3.connect", "os.remove", "os.rename"):  # what coverage.py keeps, and nothing else
+            files = args[: 2 if event == "os.rename" else 1]
+            if all(os.path.basename(str(f)).startswith(".coverage.") and inside(f, [here]) for f in files):
+                return
         if event in _REFUSED or event.startswith(("os.spawn", "ctypes.")):
             raise PermissionError(f"A demo can't use {event}")
         if event == "open":

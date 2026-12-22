@@ -92,9 +92,7 @@ def run_now(root: str, wanted: str, wait: float = WAIT) -> dict[str, Any]:
     path = None
     try:
         folder = private_temp("task-runs")
-        for name in os.listdir(folder):
-            if name.endswith((".json", ".lock")) and os.path.getmtime(os.path.join(folder, name)) < time.time() - 7 * 86_400:
-                _remove(os.path.join(folder, name))  # its server ended before the task did, or the app is gone
+        _remove_old(folder)
         path = os.path.join(folder, secrets.token_hex(12) + ".json")
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE), "w", encoding="utf-8") as fh:
             json.dump({"id": wanted}, fh)
@@ -119,6 +117,17 @@ def run_now(root: str, wanted: str, wait: float = WAIT) -> dict[str, Any]:
     if code >= 0:
         return _failed(f"The task ended its process (exit code {code})")
     return _failed(f"The task ended its process ({_signal(-code)})")
+
+
+def _remove_old(folder: str) -> None:
+    """What a server left that ended before its task did, and the locks of apps that are gone."""
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            if name.endswith((".json", ".lock")) and os.path.getmtime(path) < time.time() - 7 * 86_400:
+                _remove(path)
+        except OSError:
+            pass  # another process has removed it just now
 
 
 def _signal(number: int) -> str:
