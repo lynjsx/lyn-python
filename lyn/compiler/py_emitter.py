@@ -38,19 +38,28 @@ def line_mark(node: ast.AST) -> str:
     return f"# lyn:line={line}:{getattr(node, 'end_lineno', None) or line}"
 
 
-def compile_module(python_code: str, filename: str) -> Any:
-    """Compiles generated Python with each statement on its line in the .lynpy file (see line_mark): line i of the
-    generated code after a mark for lines a..b is line a + (i - mark - 1), at most b."""
-    lines = python_code.split("\n")
-    table: list[int] = []
+def line_table(python_code: str) -> list[tuple[int, tuple[int, int] | None]]:
+    """For each line of the generated code: the .lynpy line it comes from (see compile_module), and the lines a..b
+    of the mark it is under, or None before the first mark (the imports every compiled file starts with)."""
+    table: list[tuple[int, tuple[int, int] | None]] = []
     base, start, end = 1, None, 1
-    for i, text in enumerate(lines, start=1):
+    for i, text in enumerate(python_code.split("\n"), start=1):
         m = _LINE_MARK_RE.match(text)
         if m:
             base, end, start = int(m.group(1)), int(m.group(2)), i + 1
-            table.append(base)
+            table.append((base, (base, max(end, base))))
             continue
-        table.append(base if start is None else min(base + (i - start), max(end, base)))
+        if start is None:
+            table.append((base, None))
+        else:
+            table.append((min(base + (i - start), max(end, base)), (base, max(end, base))))
+    return table
+
+
+def compile_module(python_code: str, filename: str) -> Any:
+    """Compiles generated Python with each statement on its line in the .lynpy file (see line_mark): line i of the
+    generated code after a mark for lines a..b is line a + (i - mark - 1), at most b."""
+    table = [line for line, _ in line_table(python_code)]
     tree = ast.parse(python_code, filename=filename)
     for node in ast.walk(tree):
         if not hasattr(node, "lineno") or getattr(node, "lineno", None) is None:
@@ -294,6 +303,7 @@ class PyEmitter:
             elif isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name):
                 dec_name = dec.func.id
             if dec_name not in LYN_DECORATORS:
+                parts.append(line_mark(dec))  # (an error in a decorator is at its line)
                 parts.append(f"@{self._slice(dec)}")
 
         sig = self._format_params(fn.params)
@@ -364,6 +374,7 @@ class PyEmitter:
             elif isinstance(dec, ast.Call) and isinstance(dec.func, ast.Name):
                 dec_name = dec.func.id
             if dec_name not in LYN_DECORATORS:
+                dec_lines.append(line_mark(dec))
                 dec_lines.append(f"@{self._slice(dec)}")
         header = ("\n".join(dec_lines) + "\n") if dec_lines else ""
         return f"{header}{line_mark(comp.ast_node)}\ndef {comp.name}({full_sig}):\n{body_str}"
