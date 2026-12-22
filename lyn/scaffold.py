@@ -689,7 +689,7 @@ def new_project(preset: str, stamp: str, name: str = "My App") -> dict[str, str]
     }
     links = '\n                <a href="/dashboard">Dashboard</a>' if preset == "saas" else ""
     files = {
-        "lyn.json": json.dumps(config, indent=4) + "\n",
+        "lyn.json": json.dumps(config, indent=4).replace('[\n        "ui"\n    ]', '["ui"]') + "\n",
         # Sessions and signed links use APP_KEY: without one, each start would sign everyone out
         ".env": (
             f"APP_ENV=local\nAPP_NAME={json.dumps(name)}\nAPP_KEY={secrets.token_hex(32)}\n"
