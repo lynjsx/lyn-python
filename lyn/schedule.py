@@ -155,10 +155,14 @@ class Schedule:
             if not any(cls._day_matches(fields, noon + timedelta(days=d)) for d in (-1, 0, 1)):
                 at += 86400
                 continue
-            for _ in range(1440):
+            # Where the clocks don't change, the times of a day are counted up: asking the system for each is slow on
+            # macOS in a process that was forked, as a server's workers are
+            plain = cls._offset_at(zone, at - _DST_WINDOW) == cls._offset_at(zone, at + 86400)
+            first = datetime.fromtimestamp(at + 60, zone)
+            for minute in range(1440):
                 at += 60
-                when = datetime.fromtimestamp(at, zone) if zone else datetime.fromtimestamp(at)
-                if cls.matches(task.expression, when):
+                when = first + timedelta(minutes=minute) if plain else datetime.fromtimestamp(at, zone)
+                if cls._matches_wall_clock(fields, when) if plain else cls.matches(task.expression, when):
                     out.append(when)
                     if len(out) >= count:
                         return out
@@ -231,6 +235,14 @@ class Schedule:
         return False
 
     @staticmethod
+    def _offset_at(tz: tzinfo | None, t: float) -> int:
+        """The seconds a timezone (None: the system's) is ahead of UTC at an instant."""
+        if tz is None:
+            return int(time.localtime(t).tm_gmtoff)
+        off = datetime.fromtimestamp(t, tz).utcoffset()
+        return int(off.total_seconds()) if off is not None else 0
+
+    @staticmethod
     def _offset_change_before(dt: datetime) -> tuple[int, int, int] | None:
         """The UTC-offset change of `dt`'s timezone in the 3 hours up to `dt`, as (first instant with the new
         offset, change in seconds, offset before), or None.
@@ -238,13 +250,9 @@ class Schedule:
         Offsets at instants are compared rather than read from a list of transitions, which some tz databases
         don't carry for future years. A naive `dt` is local time, so the system zone's offsets are used.
         """
-        tz = dt.tzinfo
 
         def offset_at(t: int) -> int:
-            if tz is None:
-                return int(time.localtime(t).tm_gmtoff)
-            off = datetime.fromtimestamp(t, tz).utcoffset()
-            return int(off.total_seconds()) if off is not None else 0
+            return Schedule._offset_at(dt.tzinfo, t)
 
         ts = math.floor(dt.timestamp())
         lo = ts - _DST_WINDOW

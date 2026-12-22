@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from lyn import Cache, Queue, Schedule
 
@@ -66,6 +67,20 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(at("0 12 * * *"), ["2026-12-19 12:00"])
         self.assertEqual(at("15 3 1 6 *"), ["2027-06-01 03:15"])
         self.assertEqual(at("0 0 31 2 *"), [])
+
+    def test_next_runs_where_the_clocks_change(self) -> None:
+        """The same minutes as those the scheduler finds due when it looks at every one of them."""
+        for name, before in (("America/New_York", datetime(2026, 3, 7, 23, 10)), ("America/New_York", datetime(2026, 10, 31, 23, 10)), ("Australia/Lord_Howe", datetime(2026, 4, 4, 1, 40)), ("America/New_York", datetime(2026, 11, 1, 0, 20)),
+                             ("Asia/Tokyo", datetime(2026, 3, 7))):  # fmt: skip
+            zone = ZoneInfo(name)
+            start = before.replace(tzinfo=zone)
+            for expression in ("30 2 * * *", "30 1 * * *", "*/20 * * * *", "0 2 * * 0", "45 1,3 * * *"):
+                with self.subTest(name, start=before, expression=expression):
+                    Schedule.reset()
+                    Schedule.cron("t", expression, lambda: None, timezone=name)
+                    every = (datetime.fromtimestamp(start.timestamp() + 60 * n, zone) for n in range(1, 2 * 1440))
+                    due = [d.isoformat() for d in every if Schedule.matches(expression, d)]
+                    self.assertEqual([d.isoformat() for d in Schedule.next_runs(Schedule.tasks()[0], len(due), start)], due)
 
     def test_a_wrong_expression_is_refused_at_once(self) -> None:
         for bad in ("* * * *", "x * * * *", "* * * * * *", "*/a * * * *"):
