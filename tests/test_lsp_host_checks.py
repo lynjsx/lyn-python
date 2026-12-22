@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import os
@@ -303,6 +304,45 @@ def Index():
 '''
         self.assertEqual(check(source), [])
 
+    def test_star_imports_of_lyns_own_modules(self) -> None:
+        page = "\n\ndef rows():\n    return all_rows()\n\ndef Index():\n    return <p>{len(rows())}</p>\n"
+        # (a module of Lyn's with __all__, one without, and one that doesn't import: the check stays on for the first two)
+        self.assertEqual([f[3] for f in check("from lyn.errors import *" + page)], ["name 'all_rows' is not defined"])
+        self.assertEqual([f[3] for f in check("from lyn.cache import *" + page)], ["name 'all_rows' is not defined"])
+        self.assertEqual(check("from lyn.no_such_module import *" + page), [])
+
+    def test_class_bases_annotations_and_dunder_class(self) -> None:
+        source = '''class Base:
+    pass
+
+
+class Box(Base, metaclass=type):
+    size: int = 3
+    other: int = missing_size
+
+    def name(self):
+        return __class__.__name__
+
+
+def Index():
+    return <p>{Box().name()}</p>
+'''
+        self.assertEqual([(f[0], f[3]) for f in check(source)], [(7, "name 'missing_size' is not defined")])
+        # (and as Python's compiler sees it, without Lyn: the cell every method has)
+        from lyn.lsp.pycheck import NameChecker
+
+        self.assertEqual(NameChecker(ast.parse("class A:\n    def m(self):\n        return __class__\n")).check(), [])
+        self.assertEqual(NameChecker(ast.parse("class A:\n    label = __qualname__\n")).check(), [])
+        self.assertEqual(NameChecker(ast.parse("class A:\n    def m(self):\n        return __qualname__\n")).check(), [(3, 15, "__qualname__")])
+
+    def test_without_the_browser_compilers_names(self) -> None:
+        from unittest import mock
+
+        from lyn.lsp import pycheck
+
+        with mock.patch.dict(sys.modules, {"lyn.compiler.py_to_js": None}):
+            self.assertEqual(pycheck._browser_globals(), frozenset())
+
     def test_name_error_expected_by_the_code(self) -> None:
         source = '''def get():
     try:
@@ -339,6 +379,145 @@ def Index():
         self.assertIn("invalid escape sequence", warn[0][3])
 
 
+BAD = PAGE.replace('return TaskBoardStore.create(clean["title"])', 'return TaskBoardStore.create(nosuchvar["title"])')
+
+
+def published(messages: list[dict]) -> list[list[tuple[int, str]]]:
+    """The diagnostics of each publishDiagnostics a server writes for a session of these messages, in order."""
+    frames = [frame({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})]
+    frames += [frame(m) for m in messages]
+    frames += [frame({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}), frame({"jsonrpc": "2.0", "method": "exit"})]
+    out = io.BytesIO()
+    LspServer(inp=io.BytesIO(b"".join(frames)), out=out).run()
+    return [
+        lines_of(m["params"]["diagnostics"])
+        for m in read_frames(out.getvalue())
+        if m.get("method") == "textDocument/publishDiagnostics"
+    ]
+
+
+def did_open(text: str, uri: str = "file:///app/ui/pages/index.lynpy") -> dict:
+    return {"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": uri, "languageId": "lynpy", "version": 1, "text": text}}}
+
+
+def did_change(text: str, uri: str = "file:///app/ui/pages/index.lynpy") -> dict:
+    return {"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": text}]}}
+
+
+UNDEFINED = [(6, "name 'nosuchvar' is not defined")]
+
+
+class EdgeCasesTest(unittest.TestCase):
+    """What the editor sees around the check: later edits, closing, line endings, wide characters, big pages, files
+    that aren't in a project, and a check that fails."""
+
+    def test_a_newer_change_replaces_the_result(self) -> None:
+        self.assertEqual(published([did_open(BAD), did_change(PAGE)]), [UNDEFINED, []])
+        self.assertEqual(published([did_open(PAGE), did_change(BAD)]), [[], UNDEFINED])
+
+    def test_closing_the_file_clears_its_diagnostics(self) -> None:
+        close = {"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": "file:///app/ui/pages/index.lynpy"}}}
+        self.assertEqual(published([did_open(BAD), close]), [UNDEFINED, []])
+
+    def test_windows_line_endings(self) -> None:
+        diags = lsp_diagnostics(BAD.replace("\n", "\r\n"))
+        self.assertEqual(lines_of(diags), UNDEFINED)
+        line = BAD.split("\n")[5]
+        self.assertEqual(diags[0]["range"]["start"]["character"], line.index("nosuchvar"))
+        self.assertEqual(lines_of(lsp_diagnostics(PAGE.replace("\n", "\r\n"))), [])
+        crlf = PAGE.replace('        draft = ""', '        draft = "" +').replace("\n", "\r\n")
+        self.assertEqual([d["range"]["start"]["line"] for d in lsp_diagnostics(crlf)], [15])
+
+    def test_columns_count_utf16_units(self) -> None:
+        # (é is one unit, the emoji two: an editor counts in UTF-16, as LSP says)
+        text = BAD.replace('create(nosuchvar["title"])', 'create("é😀", nosuchvar["title"])')
+        diags = lsp_diagnostics(text)
+        self.assertEqual(lines_of(diags), UNDEFINED)
+        line = text.split("\n")[5]
+        units = len(line[: line.index("nosuchvar")].encode("utf-16-le")) // 2
+        self.assertEqual(units, line.index("nosuchvar") + 1)
+        self.assertEqual(diags[0]["range"]["start"]["character"], units)
+        self.assertEqual(diags[0]["range"]["end"]["character"], units + len("nosuchvar"))
+        # (and a syntax error's range, which runs to the end of the line)
+        err = PAGE.replace('        draft = ""', '        draft = "😀" +')
+        d = lsp_diagnostics(err)[0]
+        self.assertEqual(d["range"]["end"]["character"], len('        draft = "😀" +'.encode("utf-16-le")) // 2)
+
+    def test_a_page_lyn_rejects_gives_lyns_error_alone(self) -> None:
+        diags = lsp_diagnostics(BAD.replace("</form>", ""))
+        self.assertEqual([d["source"] for d in diags], ["lyn-python"])
+        self.assertIn("Unclosed JSX tag <form>", diags[0]["message"])
+
+    def test_a_file_outside_a_project_and_an_unsaved_new_file(self) -> None:
+        server = LspServer(inp=io.BytesIO(), out=io.BytesIO())
+        for uri in ("file:///tmp/elsewhere/page.lynpy", "untitled:Untitled-1"):
+            with self.subTest(uri=uri):
+                self.assertEqual(lines_of(server.analyze_diagnostics(uri, BAD)), UNDEFINED)
+
+    def test_a_big_page(self) -> None:
+        helpers = "".join(f"\n\ndef helper_{i}(x):\n    y = x + {i}\n    return y\n" for i in range(400))
+        text = BAD + helpers + "\n\ndef last():\n    return also_missing\n"
+        last = len(text.split("\n")) - 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            cf = FileCompiler.compile_source(text, file="/app/ui/pages/big.lynpy")
+        found = [(d["range"]["start"]["line"] + 1, d["message"]) for d in host_diagnostics(cf.python_code, text, "/app/ui/pages/big.lynpy")]
+        self.assertEqual(found, UNDEFINED + [(last, "name 'also_missing' is not defined")])
+
+    def test_a_failing_compiler_or_check_is_logged_once_and_the_server_goes_on(self) -> None:
+        from unittest import mock
+
+        server = LspServer(inp=io.BytesIO(), out=io.BytesIO())
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            with mock.patch("lyn.lsp.server.host_diagnostics", side_effect=RuntimeError("boom")):
+                self.assertEqual(server.analyze_diagnostics("file:///a.lynpy", BAD), [])
+                self.assertEqual(server.analyze_diagnostics("file:///a.lynpy", BAD), [])
+            with mock.patch("lyn.lsp.server.FileCompiler.compile_source", side_effect=KeyError("x")):
+                self.assertEqual(server.analyze_diagnostics("file:///a.lynpy", BAD), [])
+                self.assertEqual(server.analyze_diagnostics("file:///a.lynpy", BAD), [])
+        logged = err.getvalue().strip().split("\n")
+        self.assertEqual(len(logged), 2, logged)
+        self.assertIn("the Python check failed on /a.lynpy: RuntimeError: boom", logged[0])
+        self.assertIn("the compiler failed on /a.lynpy: KeyError", logged[1])
+        # (and then it checks again)
+        self.assertEqual(lines_of(server.analyze_diagnostics("file:///a.lynpy", BAD)), UNDEFINED)
+
+    def test_what_python_cannot_compile_at_all(self) -> None:
+        mark = "# lyn:line=1:1\n"
+        self.assertEqual(host_diagnostics(mark + "x = " + "-" * 100000 + "1\n", "x", "/a.lynpy"), [])  # (too deep for compile())
+        self.assertEqual(host_diagnostics("x = (\n", "x", "/a.lynpy"), [])  # (in the lines Lyn writes before the page)
+        self.assertEqual(host_diagnostics("nosuch\n" + mark + "y = 1\n", "y = 1", "/a.lynpy"), [])
+
+    def test_a_name_lyn_cannot_place_is_at_its_statement(self) -> None:
+        code = "# lyn:line=2:2\nvalue = missing_one\n"
+
+        def at(source: str) -> list[tuple[int, int, str]]:
+            return [(d["range"]["start"]["line"], d["range"]["start"]["character"], d["message"]) for d in host_diagnostics(code, source, "/a.lynpy")]
+
+        expected = [(1, 4, "name 'missing_one' is not defined")]
+        # (a .lynpy text Lyn rejects: the places of its names aren't known)
+        self.assertEqual(at("def X():\n    value = missing_one\n    return <div>\n"), expected)
+        # (the text doesn't have the name: the line of the statement, at its indent)
+        self.assertEqual(at("x = 1\n    value = other_name\n"), expected)
+
+    def test_one_place_for_two_uses(self) -> None:
+        # Lyn writes the expression of a {...} twice: one report
+        code = "# lyn:line=1:1\na = missing_one\n# lyn:line=1:1\nb = missing_one\n"
+        self.assertEqual(lines_of(host_diagnostics(code, "a = missing_one\n", "/a.lynpy")), [(1, "name 'missing_one' is not defined")])
+
+    def test_places_of_code_that_does_not_tokenize_and_lines_past_the_end(self) -> None:
+        from lyn.lsp.pycheck import _Places
+
+        places = _Places("x = 1\n", "/a.lynpy")
+        places._add('"""never closed', 1, 1)
+        places._add("value = name_one", 7, None)
+        used: set[tuple[int, int]] = set()
+        self.assertEqual(places.take("name_one", 7, None, used), (7, 8))  # (line 7 isn't in the text: the column of the code)
+        self.assertEqual(places.take("name_one", 7, None, used), (7, 8))  # (each place once, then again when all are taken)
+        self.assertIsNone(places.take("never", 1, None, used))
+
+
 class MarkupSyntaxTest(unittest.TestCase):
     """`lynpy check`, `build` and `serve` report a {...} of the markup that isn't Python at its line (before, the
     compiled file failed to load, or the compiler stopped with a SyntaxError of its own)."""
@@ -353,6 +532,20 @@ class MarkupSyntaxTest(unittest.TestCase):
         with self.assertRaises(CompileError) as ctx:
             FileCompiler.compile_source(PAGE.replace('{t["title"]}', '{t["title"] +}'))
         self.assertEqual(ctx.exception.line, 22)
+
+    def test_the_browser_compiler_says_the_same(self) -> None:
+        # (the Analyzer stops such code first; the browser's compiler doesn't count on it)
+        from lyn.compiler.js_emitter import JsEmitter
+
+        emitter = JsEmitter.__new__(JsEmitter)
+        emitter._file = "/a.lynpy"
+        with self.assertRaises(CompileError) as ctx:
+            emitter._parse("add +", 19)
+        self.assertEqual((ctx.exception.line, ctx.exception.raw_message), (19, "invalid syntax"))
+        with self.assertRaises(CompileError) as ctx:
+            emitter._parse("(a,\n b +)", 7)
+        self.assertEqual(ctx.exception.line, 8)
+        self.assertEqual(emitter._parse("a + b", 3).lineno, 3)
 
     def test_handler(self) -> None:
         with self.assertRaises(CompileError) as ctx:

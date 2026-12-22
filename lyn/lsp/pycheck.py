@@ -373,7 +373,7 @@ def host_diagnostics(python_code: str, source: str, file: str) -> list[dict[str,
             if lines is None:
                 return []  # Lyn's own code
             out.append(_syntax(exc.msg, line, source))
-            return out
+            return _in_utf16(out, source)
         except (ValueError, OverflowError, RecursionError, MemoryError):
             return []
     for w in caught:
@@ -401,7 +401,18 @@ def host_diagnostics(python_code: str, source: str, file: str) -> list[dict[str,
                 continue
             seen.add((ln, col, name))
             out.append(_diag(ln, col, col + len(name), f"name '{name}' is not defined"))
-    return out
+    return _in_utf16(out, source)
+
+
+def _in_utf16(diags: list[dict[str, Any]], source: str) -> list[dict[str, Any]]:
+    """The columns above count characters; LSP counts UTF-16 units, two for a character past U+FFFF (an emoji)."""
+    lines = source.split("\n")
+    for d in diags:
+        for end in ("start", "end"):
+            pos = d["range"][end]
+            text = lines[pos["line"]] if pos["line"] < len(lines) else ""
+            pos["character"] = len(text[: pos["character"]].encode("utf-16-le")) // 2 + max(0, pos["character"] - len(text))
+    return diags
 
 
 def _indent(source: str, line: int) -> int:
