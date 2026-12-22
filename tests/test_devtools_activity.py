@@ -8,6 +8,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import unittest
@@ -274,6 +275,10 @@ Schedule.cron("sends", "* * * * *", sends)
 class SchedulesTest(ActivityCase):
     def setUp(self) -> None:
         super().setUp()
+        temp = self.folder()  # (each app's tasks have lock files in the temporary folder)
+        for change in (patch.dict(os.environ, {"TMPDIR": temp, "TEMP": temp}), patch.object(tempfile, "tempdir", temp)):
+            change.start()
+            self.addCleanup(change.stop)
         self.tasks_app = self.app({"bootstrap": "app/bootstrap.py"}, files={"app/bootstrap.py": TASKS})
         self.st = self.keeping(self.tasks_app)
 
@@ -464,13 +469,18 @@ class SchedulesTest(ActivityCase):
 
     def test_a_result_that_nobody_waits_for(self) -> None:
         folder = _fs.private_temp("task-runs")
-        old, new = os.path.join(folder, "0ld.json"), os.path.join(folder, "n3w.json")
-        for path in (old, new):
+        old, new, unused = os.path.join(folder, "0ld.json"), os.path.join(folder, "n3w.json"), os.path.join(folder, "0ld.lock")
+        for path in (old, new, unused):
             self.write(path, "{}")
             self.addCleanup(lambda p=path: os.path.exists(p) and os.remove(p))
         os.utime(old, (1, 1))
+        os.utime(unused, (1, 1))
         self.run_now("fine")
-        self.assertEqual((os.path.exists(old), os.path.exists(new)), (False, True))
+        self.assertEqual((os.path.exists(old), os.path.exists(new), os.path.exists(unused)), (False, True, False))
+        (used,) = [os.path.join(folder, name) for name in os.listdir(folder) if name.endswith(".lock")]
+        os.utime(used, (1, 1))
+        task_runs.child(self.root, self.write("run.json", json.dumps({"id": "0:fine"})))
+        self.assertLess(time.time() - os.path.getmtime(used), 60)
         task_runs._answer(os.path.join(folder, "gone.json"), {"status": "ran"})
         self.assertFalse(os.path.exists(os.path.join(folder, "gone.json")))
         self.write(new, "[1]")

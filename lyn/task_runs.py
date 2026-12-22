@@ -93,8 +93,8 @@ def run_now(root: str, wanted: str, wait: float = WAIT) -> dict[str, Any]:
     try:
         folder = private_temp("task-runs")
         for name in os.listdir(folder):
-            if name.endswith(".json") and os.path.getmtime(os.path.join(folder, name)) < time.time() - 7 * 86_400:
-                _remove(os.path.join(folder, name))  # its server ended before the task did
+            if name.endswith((".json", ".lock")) and os.path.getmtime(os.path.join(folder, name)) < time.time() - 7 * 86_400:
+                _remove(os.path.join(folder, name))  # its server ended before the task did, or the app is gone
         path = os.path.join(folder, secrets.token_hex(12) + ".json")
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE), "w", encoding="utf-8") as fh:
             json.dump({"id": wanted}, fh)
@@ -158,8 +158,10 @@ def child(root: str, path: str) -> None:
         return
     # One Run now of a task at a time, also of a task that may overlap: a second click is a mistake
     name = hashlib.sha1(f"{os.path.realpath(root)}\n{_read(path)['id']}".encode("utf-8")).hexdigest()
-    fd = os.open(os.path.join(private_temp("task-runs"), name + ".lock"), os.O_RDWR | os.O_CREAT, FILE_MODE)
+    lock = os.path.join(private_temp("task-runs"), name + ".lock")
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, FILE_MODE)
     try:
+        os.utime(lock)  # in use: run_now() removes old ones
         if not try_lock(fd):
             _answer(path, {"status": "skipped", "durationMs": None, "error": STILL_RUNNING})
             return
