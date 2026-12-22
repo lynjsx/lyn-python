@@ -310,6 +310,7 @@ class ShapesTest(DevtoolsCase):
         ask("cache/forget", {"key": "cards.kept"})
         ask("cache/flush", {})
         ask("ui/remote?repo=acme/kit")
+        self.assertIsNone(ask("ui/remote?repo=acme/kit&branch=nope")["commit"])
         ask(f"ui/remote/preview?repo=acme/kit&file={FILE}")
         ask("ui/remote/install", {"repo": "acme/kit", "file": FILE, "commit": SHA})
         ask("ui/add", {"name": "Pagination"})

@@ -513,7 +513,7 @@ class Studio:
         refused = self._host_error(req)
         if refused is not None:
             return refused
-        if req.header("sec-fetch-site").strip().lower() == "cross-site":
+        if req.header("sec-fetch-site").strip().lower() not in ("", "same-origin", "same-site", "none"):
             return _err("Lyn dev tools do not answer requests from other sites. Open the URL directly.", 403)
         refused = self._cross_origin_error(req)
         if refused is not None:

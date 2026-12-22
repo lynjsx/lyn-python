@@ -320,7 +320,7 @@ class ServeTest(DevtoolsCase):
                     host = self.raw(port, path=path, host=odd).split("\r\n", 1)[0]
                     self.assertRegex(host, f" (?:400|{refused}) ")
                     self.assertIn(self.status(port, f"Origin: {odd}", path=path), (400, refused))
-                    self.assertIn(self.status(port, f"Sec-Fetch-Site: {odd}", path=path), (200, 400, 403) if path != "/_lyn/admin/api/schema" else (400, 403))
+                    self.assertIn(self.status(port, f"Sec-Fetch-Site: {odd}", path=path), (400, refused))
         self.assertNotIn("Traceback", self.said())
         self.assertTrue(is_cross_site(Request.build(headers={"host": "localhost", "origin": "http://[::1"})))
         res = call(self.app(), "POST", "/_lyn/rpc", {"x-lyn-rpc": "1", "origin": "http://[::1"}, {"fn": "x", "args": []})
