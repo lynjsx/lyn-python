@@ -53,12 +53,14 @@ def stop_recording(token: Any) -> None:
     _query_log.reset(token)
 
 
-def _log_query(sql: str, params: Any, rows: int, started: float) -> None:
+def _log_query(conn: Connection, sql: str, params: Any, rows: int, started: float) -> None:
     found = _query_log.get()
     if found is None or len(found) >= MAX_LOGGED_QUERIES:
         return
     found.append(
         {
+            "connection": next((name for name, c in Db._connections.items() if c is conn), "default"),
+            "time": time.time(),
             "sql": str(sql),
             "bindings": list(params or ()),
             "rows": int(rows) if isinstance(rows, int) and rows >= 0 else 0,
@@ -132,13 +134,13 @@ class Connection:
             return getattr(cur, "lastrowid", 0)
 
         value = int(self._run(sql, params, result) or 0)
-        _log_query(sql, params, counted[0] if counted else 0, started)
+        _log_query(self, sql, params, counted[0] if counted else 0, started)
         return value
 
     def execute_rowcount(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
         started = time.perf_counter()
         value = int(self._run(sql, params, lambda cur: getattr(cur, "rowcount", 0)) or 0)
-        _log_query(sql, params, value, started)
+        _log_query(self, sql, params, value, started)
         return value
 
     def insert(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> Any:
@@ -152,7 +154,7 @@ class Connection:
 
         started = time.perf_counter()
         value = self._run(f"{sql} RETURNING *", params, new_id)
-        _log_query(sql, params, 1, started)
+        _log_query(self, sql, params, 1, started)
         return value
 
     def _run(self, sql: str, params: list[Any] | tuple[Any, ...], result: Callable[[Any], Any]) -> Any:
@@ -352,7 +354,7 @@ class Connection:
     def query(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         started = time.perf_counter()
         rows = self._query(sql, params)
-        _log_query(sql, params, len(rows), started)
+        _log_query(self, sql, params, len(rows), started)
         return rows
 
     def _query(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> list[dict[str, Any]]:

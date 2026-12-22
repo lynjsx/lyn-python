@@ -179,7 +179,7 @@ class RemoteRegistry:
             "faq": asset("faq", cls.is_asset_file),
             "image": image,
             "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{image}" if image else None,
-            "kind": "bundle" if file.endswith(BUNDLE_EXTENSION) else "lynpy",
+            "kind": "bundle" if file.endswith(BUNDLE_EXTENSION) else "lyn",
         }
 
     @classmethod
@@ -227,7 +227,7 @@ class RemoteRegistry:
                     "contributedAt": "",
                     "tags": list(dict.fromkeys(tags)),
                     "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{g['image']}" if g["image"] else None,
-                    "kind": "bundle" if bundle else "lynpy",
+                    "kind": "bundle" if bundle else "lyn",
                 }
             )
         for file in standalone:
@@ -250,7 +250,7 @@ class RemoteRegistry:
                     "faq": None,
                     "image": None,
                     "imageUrl": None,
-                    "kind": "bundle" if bundle else "lynpy",
+                    "kind": "bundle" if bundle else "lyn",
                 }
             )
         return items
@@ -327,7 +327,7 @@ class RemoteRegistry:
                 bundle = None
             src = bundle.get("source") if isinstance(bundle, dict) and isinstance(bundle.get("source"), str) else body
             return {"file": file, "kind": "bundle", "source": src, "bundle": bundle if isinstance(bundle, dict) else None, **pinned}
-        kind = "markdown" if file.endswith(".md") else "lynpy"
+        kind = "markdown" if file.endswith(".md") else "lyn"
         return {"file": file, "kind": kind, "source": body, "bundle": None, **pinned}
 
     @classmethod

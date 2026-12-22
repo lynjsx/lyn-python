@@ -426,6 +426,11 @@ class Auth:
     IMPERSONATION_COOKIE = "lyn_impersonator"
 
     @classmethod
+    def can_impersonate(cls) -> bool:
+        """False when the app says itself who is signed in (`current_user_resolver`): it wins from the session."""
+        return cls._current_user_resolver is None
+
+    @classmethod
     def impersonate(cls, user: Any) -> None:
         """Signs this browser in as `user` (a row of the users table, or an id), remembering who it was before so
         stop_impersonating() can go back. Lyn Studio's Impersonation uses it; it needs a request being handled. An id

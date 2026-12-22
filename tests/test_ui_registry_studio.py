@@ -253,7 +253,7 @@ class StudioUiKitTest(unittest.TestCase):
         res = self.tester.post_json("/_lyn/studio/api/ui/export", {"file": "ui/pages/about.lynpy", "version": "2.0.0"}).assert_ok()
         bundle = res.json["bundle"]
         self.assertEqual((bundle["name"], bundle["version"], bundle["language"]), ("About", "2.0.0", "python"))
-        self.tester.post_json("/_lyn/studio/api/ui/export", {"file": "../../etc/passwd"}).assert_status(404)
+        self.tester.post_json("/_lyn/studio/api/ui/export", {"file": "../../etc/passwd"}).assert_status(400)
         self.tester.post_json("/_lyn/studio/api/ui/export", {"file": "lyn.json"}).assert_status(404)
 
         bundle["name"] = "AboutCopy"
@@ -307,8 +307,9 @@ class StudioUiKitTest(unittest.TestCase):
 
     def test_demo_errors_are_reported(self) -> None:
         self.gh.files["components/Navigation/Pagination/demo/Demo.lynpy"] = "def NotDemo():\n    return <p>x</p>\n"
-        res = AppTester(self.app).get(self.DEMO, headers={"Sec-Fetch-Site": "same-origin"}).assert_status(400)
+        res = AppTester(self.app).get(self.DEMO, headers={"Sec-Fetch-Site": "same-origin"}).assert_status(500)
         self.assertIn("Demo()", res.body)
+        self.assertIn("sandbox allow-scripts", res.header("content-security-policy") or "")
 
     def test_studio_ui_endpoints_stay_local(self) -> None:
         from lyn.http.request import Request

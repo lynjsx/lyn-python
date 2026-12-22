@@ -206,7 +206,8 @@ class StudioContractTest(unittest.TestCase):
         self.http.post_json(url, {"sql": "DELETE FROM notes WHERE id = 1", "allowWrite": True}, headers=STUDIO).assert_ok()
         self.assertEqual(Db.connection().query("SELECT COUNT(*) AS n FROM notes")[0]["n"], 1)
         refused = self.http.post_json(url, {"sql": "DELETE FROM notes", "allowWrite": "yes"}, headers=STUDIO)
-        self.assertEqual(refused.status, 403)
+        self.assertEqual(refused.status, 422)
+        self.assertEqual(Db.connection().query("SELECT COUNT(*) AS n FROM notes")[0]["n"], 1)
 
 
 class AdminContractTest(unittest.TestCase):

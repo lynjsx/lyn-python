@@ -81,8 +81,9 @@ section of it. Where it differs from the contract, it is stricter:
   `404 Not Found` with no body, not the contract's `403` with a reason: a stranger learns nothing, not even that
   Studio runs here. The reason is logged on the `lyn.studio` logger. A request from Studio's own machine and
   site that is only missing the header, or uses the wrong method, gets the contract's `403` / `405` / `415`.
-- The UI kit's remote demo frame is served with `Content-Security-Policy: sandbox allow-scripts`
-  (no `allow-same-origin`), so code fetched from GitHub runs in an opaque origin and can't call Studio.
+- The UI kit's remote demo frame, and its error, is served with `Content-Security-Policy: sandbox allow-scripts;
+  frame-ancestors 'self'; form-action 'none'; base-uri 'none'` (no `allow-same-origin`), so code fetched from GitHub
+  runs in an opaque origin and can't call Studio.
 - Queue jobs have string ids in lyn-python (`job_3f…`). Retry and forget take a job's own id. While the shared page
   still turns ids into numbers before it sends them, the lists give each job a stable number, which is taken too.
   Lyn has one queue, `default`.

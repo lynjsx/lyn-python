@@ -52,6 +52,10 @@ def _decorators(node: Any) -> list[str]:
     return out
 
 
+def _is_optional(param: Any) -> bool:
+    return param.default_code is not None or param.kind not in ("req", "keyreq")
+
+
 def _job_number(job_id: Any) -> int:
     """A stable number made from a job's id, for a page that sends ids back as numbers (see _page_id)."""
     return int(hashlib.sha256(str(job_id).encode("utf-8")).hexdigest()[:12], 16)
@@ -69,6 +73,51 @@ def _page_id(job_id: Any) -> str | int:
     return _job_number(job_id) if _page_makes_numbers() else str(job_id)
 
 
+class _Fields:
+    """The JSON object a call sends, read by field: one of the wrong type is a 422 that names it, never what Python
+    makes of it (str() of a list is a name nobody typed)."""
+
+    def __init__(self, req: Request) -> None:
+        self.fields = req.json if req.body.strip() else {}
+        if not isinstance(self.fields, dict):
+            raise StudioError("Send a JSON object", 400)
+
+    def text(self, key: str) -> str:
+        """Text (or a number, as text); "" when it is missing or null."""
+        value = self.fields.get(key)
+        if value is None:
+            return ""
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            raise StudioError(f'"{key}" must be text', 422)
+        return str(value)
+
+    def id(self, key: str = "id") -> int | str | None:
+        """An id as it was sent, a number or text: "7" and 7 can be different ids. None when it is missing or empty."""
+        value = self.fields.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise StudioError(f'"{key}" must be an id: a whole number or text', 422)
+        return value
+
+    def number(self, key: str, default: int, least: int, most: int) -> int:
+        value = self.fields.get(key)
+        if value is None:
+            return default
+        if isinstance(value, bool) or not isinstance(value, (str, int)) or not re.fullmatch(r"-?[0-9]{1,18}", str(value)):
+            raise StudioError(f'"{key}" must be a whole number', 422)
+        return max(least, min(most, int(value)))
+
+    def flag(self, key: str) -> bool:
+        """What switches something on does so for true and 1 only."""
+        value = self.fields.get(key)
+        if value is None or isinstance(value, bool):
+            return value is True
+        if not isinstance(value, (str, int)) or str(value) not in ("", "0", "1"):
+            raise StudioError(f'"{key}" must be true or false', 422)
+        return str(value) == "1"
+
+
 class StudioApi:
     def __init__(self, project: Any, profiler: RequestProfiler) -> None:
         self._project = project
@@ -84,10 +133,6 @@ class StudioApi:
         root = os.path.realpath(self._cfg.root)
         real = os.path.realpath(path)
         return os.path.relpath(real, root).replace(os.sep, "/") if real.startswith(root + os.sep) else path
-
-    @staticmethod
-    def _body(req: Request) -> dict[str, Any]:
-        return req.json if isinstance(req.json, dict) else {}
 
     def _boot(self) -> None:
         self._project.boot()
@@ -173,8 +218,8 @@ class StudioApi:
         }
 
     def env_reveal(self, req: Request) -> Any:
-        key = self._body(req).get("key")
-        value = Env.loaded(key) if isinstance(key, str) and key else None
+        key = _Fields(req).text("key")
+        value = Env.loaded(key) if key else None
         if value is None:
             raise StudioError("Unknown .env variable", 404)
         return {"key": key, "value": value}
@@ -219,7 +264,7 @@ class StudioApi:
                 "method": method,
                 "path": r.pattern,
                 "function": r.fn_def.name,
-                "params": list(r.param_names),
+                "params": [{"name": p.name, "type": p.annotation, "optional": _is_optional(p)} for p in r.fn_def.params],
                 "attributes": _decorators(r.fn_def.ast_node),
                 "file": self._rel(r.file),
                 "line": r.fn_def.line,
@@ -230,7 +275,7 @@ class StudioApi:
         functions = []
         for file, cf, fn in self._server_functions():
             params = [
-                {"name": p.name, "type": p.annotation or "Any", "optional": p.default_code is not None or p.kind not in ("req", "keyreq")}
+                {"name": p.name, "type": p.annotation or "Any", "optional": _is_optional(p)}
                 for p in fn.params
             ]
             sig = ", ".join(f"{p.name}: {p.annotation}" if p.annotation else p.name for p in fn.params)
@@ -336,14 +381,18 @@ class StudioApi:
 
     def impersonation_start(self, req: Request) -> dict[str, Any]:
         self._boot()
-        data = self._body(req)
-        want_id, email = data.get("id"), data.get("email")
-        if want_id in (None, "") and not (isinstance(email, str) and email.strip()):
+        data = _Fields(req)
+        want_id, email = data.id(), data.text("email").strip()
+        if want_id is None and not email:
             raise StudioError("Specify an account id or email to impersonate", 400)
         # Only an account that exists: signing in as a made-up id would throw away who is signed in now
-        target = Auth.account(want_id) if want_id not in (None, "") else Auth.account_by_email(str(email))
+        target = Auth.account(want_id) if want_id is not None else Auth.account_by_email(email)
         if target is None:
             raise StudioError("No such account", 404)
+        if self._cfg.auth_resolver is not None or not Auth.can_impersonate():
+            raise StudioError(
+                "The app decides itself who is signed in (auth_resolver or current_user_resolver), so Studio can't switch the account", 409
+            )
         Auth.impersonate(target)
         return {"ok": True, **self._impersonation_state()}
 
@@ -397,6 +446,7 @@ class StudioApi:
             "page": page,
             "perPage": per_page,
             "lastPage": last,
+            "hasMore": page < last,
             "columns": columns,
         }
 
@@ -405,10 +455,8 @@ class StudioApi:
 
         self._boot()
         self._need_db()
-        data = self._body(req)
-        raw_sql = data.get("sql")
-        sql = raw_sql.strip() if isinstance(raw_sql, str) else ""
-        allow_write = data.get("allowWrite") is True
+        data = _Fields(req)
+        sql, allow_write = data.text("sql").strip(), data.flag("allowWrite")
         if not sql:
             raise StudioError("SQL query is required", 400)
         conn = Db.connection()
@@ -502,7 +550,8 @@ class StudioApi:
                 "name": r["name"],
                 "payload": json.dumps(json_safe(r.get("payload")), ensure_ascii=False),
                 "exception_class": r.get("error_class") or "",
-                "error_message": r.get("error"),
+                "error_message": r.get("error") or "",
+                "trace": None,  # it goes to the log
                 "attempts": r.get("attempts", 0),
                 "failed_at": self._ts(manager.updated_at(r)),
             }
@@ -515,7 +564,8 @@ class StudioApi:
                 "name": r["name"],
                 "status": r["status"],
                 "progress": r.get("percent", 0),
-                "message": r.get("message"),
+                "message": r.get("message") or "",
+                "result": json_safe(r.get("result")),
                 "error": r.get("error"),
                 "updatedAt": self._ts(manager.updated_at(r)),
             }
@@ -523,9 +573,9 @@ class StudioApi:
         ]
         return {"connected": True, "initialized": True, "stats": self._queue_stats(records), "jobs": jobs, "failed": dead, "progress": progress}
 
-    def _job_id(self, data: dict[str, Any]) -> str:
-        want = data.get("id")
-        if isinstance(want, bool) or not isinstance(want, (str, int)) or want in ("", 0):
+    def _job_id(self, data: _Fields) -> str:
+        want = data.id()
+        if not want:
             raise StudioError("Specify a failed job id or all=true", 400)
         for r in Queue.manager().records():
             if want == str(r["id"]) or want == _job_number(r["id"]):
@@ -534,9 +584,7 @@ class StudioApi:
 
     def queue_work(self, req: Request) -> dict[str, Any]:
         self._boot()
-        data = self._body(req)
-        raw = data.get("maxJobs", 25)
-        max_jobs = max(1, min(100, int(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 25))
+        max_jobs = _Fields(req).number("maxJobs", 25, 1, 100)
         processed = 0
         while processed < max_jobs and Queue.work_next() is not None:
             processed += 1
@@ -544,8 +592,8 @@ class StudioApi:
 
     def queue_retry(self, req: Request) -> dict[str, Any]:
         self._boot()
-        data = self._body(req)
-        if data.get("all") is True:
+        data = _Fields(req)
+        if data.flag("all"):
             count = Queue.retry_failed()
             return {"ok": True, "retried": count, "stats": self._queue_stats(Queue.manager().records())}
         job = self._job_id(data)
@@ -554,8 +602,8 @@ class StudioApi:
 
     def queue_forget(self, req: Request) -> dict[str, Any]:
         self._boot()
-        data = self._body(req)
-        if data.get("all") is True:
+        data = _Fields(req)
+        if data.flag("all"):
             removed = Queue.forget_failed()
             return {"ok": True, "removed": removed, "stats": self._queue_stats(Queue.manager().records())}
         removed = Queue.forget_failed(self._job_id(data))
@@ -578,8 +626,8 @@ class StudioApi:
 
     def cache_forget(self, req: Request) -> dict[str, Any]:
         self._boot()
-        key = self._body(req).get("key")
-        if not isinstance(key, str) or not key:
+        key = _Fields(req).text("key")
+        if not key:
             raise StudioError("Missing key", 422)
         return {"ok": bool(Cache.forget(key))}
 
@@ -713,46 +761,49 @@ class StudioApi:
         file = str(req.query.get("file", "")).strip()
         demo = str(req.query.get("demo", "")).strip()
         if not file or not demo:
-            return Response.text("Both file and demo parameters are required", status=400)
+            return self._demo_answer(Response.text("Both file and demo parameters are required", status=400))
         repo, branch = self._repo_branch(req.query)
         try:
-            commit = RemoteRegistry.resolve_commit(repo, branch)
-            if commit is None:
-                return Response.text(f"{repo} has no branch or commit '{branch}'", status=404)
-            comp = RemoteRegistry.preview(file, repo, commit)
-            shown = RemoteRegistry.preview(demo, repo, commit)
-            html = render_demo(RemoteRegistry._base_name(file), comp["source"], shown["source"])
+            comp = RemoteRegistry.preview(file, repo, branch)
+            shown = RemoteRegistry.preview(demo, repo, comp["commit"])
+            return self._demo_answer(Response.html(render_demo(RemoteRegistry._base_name(file), comp["source"], shown["source"])))
         except Exception as exc:
-            return Response.text(f"The demo could not be shown: {exc}", status=400)
-        return Response.html(
-            html,
-            headers={
+            return self._demo_answer(Response.text(f"The demo could not be shown: {exc}", status=500))
+
+    @staticmethod
+    def _demo_answer(res: Response) -> Response:
+        """An opaque origin, also when the address is opened by itself, and for what an error quotes."""
+        res.headers.update(
+            {
                 "cache-control": "no-store",
-                "content-security-policy": "sandbox allow-scripts; frame-ancestors 'self'",
+                "content-security-policy": "sandbox allow-scripts; frame-ancestors 'self'; form-action 'none'; base-uri 'none'",
                 "x-frame-options": "SAMEORIGIN",
                 "x-content-type-options": "nosniff",
                 "referrer-policy": "no-referrer",
-            },
+            }
         )
+        return res
 
     def ui_remote_install(self, req: Request) -> dict[str, Any]:
         from .ui.registry import RemoteRegistry
 
-        data = self._body(req)
-        file = str(data.get("file") or "").strip()
+        data = _Fields(req)
+        file = data.text("file").strip()
         if not file:
             raise StudioError("Component file is required", 400)
-        repo, branch = self._repo_branch(data)
-        commit = data.get("commit")
-        # Install the commit the user looked at, not wherever the branch points by now
-        commit = commit if isinstance(commit, str) and _HEX_COMMIT.fullmatch(commit) else None
+        repo, branch = self._repo_branch({"repo": data.text("repo"), "branch": data.text("branch")})
+        # The commit the user looked at, not wherever the branch points by now
+        commit = data.text("commit").strip().lower() or None
+        if commit is not None and not _HEX_COMMIT.fullmatch(commit):
+            raise StudioError('"commit" must be a full commit id (40 or 64 hexadecimal digits)', 422)
+        force = data.flag("force")
         res = self._ui_errors(
             lambda: RemoteRegistry.install(
                 file,
                 self._components_dir(),
                 repo,
                 branch,
-                overwrite=data.get("force") is True,
+                overwrite=force,
                 commit=commit,
                 problem=self._project.new_problem(),
             )
@@ -763,12 +814,12 @@ class StudioApi:
     def ui_add(self, req: Request) -> dict[str, Any]:
         from .ui.kit import UiKit
 
-        data = self._body(req)
-        name = str(data.get("name") or "").strip()
+        data = _Fields(req)
+        name, force = data.text("name").strip(), data.flag("force")
         if not name:
             raise StudioError("Component name is required", 400)
         path = self._ui_errors(
-            lambda: UiKit.add(name, self._components_dir(), overwrite=data.get("force") is True, problem=self._project.new_problem())
+            lambda: UiKit.add(name, self._components_dir(), overwrite=force, problem=self._project.new_problem())
         )
         self._refresh()
         return {"ok": True, "path": self._rel(path), "namespace": ""}
@@ -777,8 +828,9 @@ class StudioApi:
         from .scaffold import generate_crud
 
         self._boot()
-        data = self._body(req)
-        model = str(data.get("model") or "").strip()
+        data = _Fields(req)
+        model, fields = data.text("model").strip(), data.text("fields").strip()
+        virtual, auth, force = data.flag("virtual"), data.flag("auth"), data.flag("force")
         if not model:
             raise StudioError("Model or table name is required", 400)
         if self._cfg.pages_path is None:
@@ -788,10 +840,10 @@ class StudioApi:
             lambda: generate_crud(
                 self._project,
                 model,
-                fields=str(data.get("fields") or "").strip() or None,
-                virtual=data.get("virtual") is True,
-                guard="@auth" if data.get("auth") is True else "",
-                overwrite=data.get("force") is True,
+                fields=fields or None,
+                virtual=virtual,
+                guard="@auth" if auth else "",
+                overwrite=force,
             )
         )
         self._refresh()
@@ -801,36 +853,40 @@ class StudioApi:
             "component": res["component"],
             "table": res["table"],
             "route": res["route"],
-            "mode": "VirtualList" if data.get("virtual") is True else "Paginated DataTable",
+            "mode": "VirtualList" if virtual else "Paginated DataTable",
         }
 
     def ui_export(self, req: Request) -> dict[str, Any]:
         from .ui.kit import UiKit
 
-        data = self._body(req)
-        rel = str(data.get("file") or "").strip().lstrip("/\\")
-        if not rel or ".." in rel.split("/") or rel not in self._project_files():
+        data = _Fields(req)
+        rel = data.text("file").strip().lstrip("/\\")
+        if not rel or ".." in rel.replace("\\", "/").split("/"):
+            raise StudioError("Name a .lynpy file of this project", 400)
+        if rel not in self._project_files():
             raise StudioError("Only .lynpy files inside configured project sources can be exported", 404)
-        meta = {k: str(data[k]).strip() for k in ("name", "version", "author", "description") if str(data.get(k) or "").strip()}
-        meta.setdefault("version", "1.0.0")
-        tags = data.get("tags")
-        if isinstance(tags, str) and tags.strip():
-            meta["tags"] = [t.strip() for t in tags.split(",") if t.strip()]  # type: ignore[assignment]
-        bundle = self._ui_errors(lambda: UiKit.export(os.path.join(self._cfg.root, rel), None, meta))
+        meta: dict[str, Any] = {k: v for k in ("name", "version", "author", "description") if (v := data.text(k).strip())}
+        tags = [t.strip() for t in data.text("tags").split(",") if t.strip()]
+        if tags:
+            meta["tags"] = tags
+        bundle = self._ui_errors(lambda: UiKit.export(os.path.join(self._cfg.root, rel), None, meta, project=self._project))
         return {"ok": True, "bundle": bundle}
 
     def ui_install(self, req: Request) -> dict[str, Any]:
         from .ui.kit import UiKit
 
-        data = self._body(req)
-        raw = data.get("bundle")
-        if not isinstance(raw, str) or not raw.strip():
+        data = _Fields(req)
+        raw, force = data.text("bundle"), data.flag("force")
+        if not raw.strip():
             raise StudioError("Paste a .lyn-ui.json bundle to install", 400)
         if not raw.strip().startswith("{"):
             # The CLI accepts a path; Studio takes only the JSON, never a file on this machine
             raise StudioError("Paste the bundle's JSON, not a path", 400)
+        have = [c.name for cf in self._project.compiled_files.values() for c in cf.components]
         path = self._ui_errors(
-            lambda: UiKit.install(raw, self._components_dir(), overwrite=data.get("force") is True, problem=self._project.new_problem())
+            lambda: UiKit.install(
+                raw, self._components_dir(), overwrite=force, problem=self._project.new_problem(), have=have
+            )
         )
         self._refresh()
         return {"ok": True, "path": self._rel(path), "namespace": ""}

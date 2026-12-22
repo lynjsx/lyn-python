@@ -374,7 +374,7 @@ class UiRegistryKitStudioCoverageTest(unittest.TestCase):
             self.assertEqual(call("GET", "nope")[0], 404)
             self.assertEqual(call("GET", "ui/nope")[0], 404)
             # An action's own errors: 4xx, and anything else 500 with the message
-            self.assertEqual(call("POST", "ui/export", {})[0], 404)
+            self.assertEqual(call("POST", "ui/export", {})[0], 400)
             self.assertEqual(call("POST", "ui/add", {"name": "NoSuchKit"})[0], 400)
             with patch.object(UiKit, "catalog", side_effect=RuntimeError("kit boom")):
                 self.assertEqual(call("GET", "ui/catalog"), (500, {"error": "kit boom"}))
@@ -393,7 +393,7 @@ class UiRegistryKitStudioCoverageTest(unittest.TestCase):
             self.assertEqual(call("POST", "ui/remote/install", {})[0], 400)
             frame = {**hdr, "sec-fetch-site": "same-origin"}
             demo = studio.handle(Request.build(path="/_lyn/studio/api/ui/remote/demo?repo=o/r&branch=missing&file=A.lynpy&demo=D.lynpy", headers=frame))
-            self.assertIn(demo.status, (400, 404))
+            self.assertEqual((demo.status, demo.body_string), (500, "The demo could not be shown: o/r has no branch or commit 'missing'"))
             self.assertEqual(studio.handle(Request.build(path="/_lyn/studio/api/ui/remote/demo?file=A.lynpy", headers=frame)).status, 400)
             RemoteRegistry.reset()
 

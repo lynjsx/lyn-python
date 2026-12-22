@@ -56,6 +56,14 @@ class ServerCases(StudioCase):
                 page = st.get("db/rows?table=" + "".join(f"%{b:02X}" for b in name.encode()))
                 self.assertEqual([(r[name], r["n"], r["b"], r["t"][:10]) for r in page["items"]], [(name, str(2**53 + 1), "(2 bytes)", "2026-12-22")] * (n % 2))
 
+    def test_what_is_told_of_a_column(self) -> None:
+        self.conn.execute("CREATE TABLE parts (shop INTEGER, n INTEGER, title VARCHAR(20) NOT NULL DEFAULT 'none', PRIMARY KEY (shop, n))")
+        self.conn.execute("CREATE TABLE other_parts (shop INTEGER, n INTEGER)")
+        found = {t["name"]: t["columns"] for t in self.studio().get("db/tables")["tables"]}
+        self.assertEqual([(c["name"], c["nullable"], c["pk"]) for c in found["parts"]], [("shop", False, True), ("n", False, True), ("title", False, False)])
+        self.assertIn("none", found["parts"][2]["default"])
+        self.assertEqual([(c["nullable"], c["default"], c["pk"]) for c in found["other_parts"]], [(True, None, False)] * 2)
+
     def test_the_sql_runner_reads_only(self) -> None:
         st = self.studio()
         self.conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body VARCHAR(20))")

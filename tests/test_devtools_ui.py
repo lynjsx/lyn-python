@@ -190,7 +190,8 @@ class RemoteTest(UiCase):
         lock = json.loads(open(os.path.join(self.root, "lyn-ui.lock.json")).read())
         self.assertEqual(lock["components"]["ui/components/Card.lynpy"]["sha256"], out["sha256"])
         self.assertEqual(st.post("ui/remote/install", body)[0], 400)  # there already
-        self.assertEqual(st.post("ui/remote/install", {**body, "force": 1})[0], 400)  # only true replaces a file
+        self.assertEqual(st.post("ui/remote/install", {**body, "force": "yes"})[0], 422)  # only true and 1 replace a file
+        self.assertEqual(st.post("ui/remote/install", {**body, "force": 0})[0], 400)
         self.assertEqual(st.post("ui/remote/install", {**body, "force": True})[0], 200)
         self.github({FILE: CARD + "# other bytes"})
         status, out = st.post("ui/remote/install", {**body, "force": True})
@@ -270,12 +271,32 @@ class BundleTest(UiCase):
         self.assertEqual(st.post("ui/install", {"bundle": json.dumps(bundle)})[0], 400)
         self.assertEqual(st.post("ui/install", {"bundle": json.dumps(bundle), "force": True})[0], 200)
 
+    def test_a_bundle_names_the_components_it_needs(self) -> None:
+        st = self.studio(files={"ui/components/Badge.lynpy": "def Badge():\n    return <b>x</b>\n",
+                                "ui/components/Uses.lynpy": "def Own():\n    return <i>own</i>\n\n\ndef Uses():\n    return <p><Own /><Badge /></p>\n"})  # fmt: skip
+        self.assertNotIn("requires", st.post("ui/export", {"file": "ui/components/Badge.lynpy"})[1]["bundle"])
+        bundle = st.post("ui/export", {"file": "ui/components/Uses.lynpy"})[1]["bundle"]
+        self.assertEqual((bundle["components"], bundle["requires"]), (["Own", "Uses"], ["Badge"]))
+        other = Studio(App(Project(Config.load_file(self.other_app()))).hot())
+        status, out = other.post("ui/install", {"bundle": json.dumps(bundle)})
+        self.assertEqual((status, "Uses needs Badge, which this project doesn't have" in out["error"]), (400, True))
+        for requires in ([], "Badge", None, [5]):  # what isn't a list of names says nothing of what is needed
+            status, _ = other.post("ui/install", {"bundle": json.dumps({**bundle, "source": "def Uses():\n    return <b />\n", "requires": requires}), "force": True})
+            self.assertEqual(status, 400 if requires == [5] else 200)
+        self.assertEqual(st.post("ui/install", {"bundle": json.dumps({**bundle, "name": "Copy", "source": "def Copy():\n    return <Badge />\n"})})[0], 200)
+
+    def other_app(self) -> str:
+        root = self.folder()
+        self.write("ui/pages/index.lynpy", "def Index():\n    return <p>hi</p>\n", root)
+        return root
+
     def test_files_that_are_not_exported(self) -> None:
         self.write("secret.lynpy", CARD)
         st = self.studio({"sources": ["ui"]})
         for file in ("secret.lynpy", "../x.lynpy", "ui/../secret.lynpy", "/etc/passwd", ".env", "", None, 5, ["ui/pages/index.lynpy"], "ui/pages/index.lynpy\0", os.path.join(self.root, "ui/pages/index.lynpy")):
             with self.subTest(file):
-                self.assertEqual(st.post("ui/export", {"file": file})[0], 404)
+                status = 422 if isinstance(file, list) else 400 if not file or ".." in str(file) else 404
+                self.assertEqual(st.post("ui/export", {"file": file})[0], status)
         self.assertEqual(st.get("ui/catalog")["files"], ["ui/pages/index.lynpy"])
 
     def test_bundles_that_are_refused(self) -> None:
@@ -286,7 +307,7 @@ class BundleTest(UiCase):
             {"source": "def Card(:"}, {"language": None, "source": "<?php echo 1;"}))):  # fmt: skip
             raw = json.dumps(bundle) if isinstance(bundle, dict) and bundle else bundle
             with self.subTest(str(raw)[:60]):
-                self.assertEqual(st.post("ui/install", {"bundle": raw})[0], 400)
+                self.assertEqual(st.post("ui/install", {"bundle": raw})[0], 422 if raw == {} else 400)
         self.assertFalse(os.path.exists(os.path.join(self.root, "ui", "components")) and os.listdir(os.path.join(self.root, "ui", "components")))
         self.assertEqual(st.post("ui/install", {"bundle": json.dumps({**good, "source": CARD + "#" * 2_100_000})})[0], 400)
 
@@ -325,14 +346,17 @@ class DemoTest(UiCase):
         self.assertEqual(res.status, 200, res.body_string)
         self.assertIn("<article>shown</article>", res.body_string)
         self.assertNotIn("csrf-token", res.body_string)
-        self.assertEqual(res.headers["content-security-policy"], "sandbox allow-scripts; frame-ancestors 'self'")
-        self.assertEqual((res.headers["x-content-type-options"], res.headers["cache-control"], res.headers["referrer-policy"]), ("nosniff", "no-store", "no-referrer"))
+        guards = {"content-security-policy": "sandbox allow-scripts; frame-ancestors 'self'; form-action 'none'; base-uri 'none'", "x-frame-options": "SAMEORIGIN",
+                  "x-content-type-options": "nosniff", "cache-control": "no-store", "referrer-policy": "no-referrer"}  # fmt: skip
+        self.assertLessEqual(guards.items(), dict(res.headers).items())
         for headers in ({}, {"sec-fetch-site": "cross-site"}, {"sec-fetch-site": "none"}, {**same, "host": "evil.example"}, {**same, "x-forwarded-for": "1.2.3.4"}):
             self.assertIn(call(st.app, "GET", f"/_lyn/studio/api/{query}", headers).status, (403, 404), headers)
         self.assertEqual(call(st.app, "GET", f"/_lyn/studio/api/{query}", same, peer="203.0.113.7").status, 404)
-        for bad, status in ((f"ui/remote/demo?file={FILE}", 400), ("ui/remote/demo", 400), (f"ui/remote/demo?repo=acme/kit&branch=nope&file={FILE}&demo={SHOWN}", 404),
-                            (f"ui/remote/demo?repo=acme/kit&file={FILE}&demo=../../x.lynpy", 400), (f"ui/remote/demo?repo=acme/kit&file={FILE}&demo={FILE}", 400)):  # fmt: skip
-            self.assertEqual(call(st.app, "GET", f"/_lyn/studio/api/{bad}", same).status, status, bad)
+        for bad, status in ((f"ui/remote/demo?file={FILE}", 400), ("ui/remote/demo", 400), (f"ui/remote/demo?repo=acme/kit&branch=nope&file={FILE}&demo={SHOWN}", 500),
+                            (f"ui/remote/demo?repo=acme/kit&file={FILE}&demo=../../x.lynpy", 500), (f"ui/remote/demo?repo=acme/kit&file={FILE}&demo={FILE}", 500)):  # fmt: skip
+            res = call(st.app, "GET", f"/_lyn/studio/api/{bad}", same)
+            self.assertEqual((res.status, res.headers["content-type"].split(";")[0]), (status, "text/plain"), bad)
+            self.assertLessEqual(guards.items(), dict(res.headers).items(), "an error quotes the repository's text")
 
     def test_it_runs_in_another_process_without_the_apps_environment(self) -> None:
         with patch.dict(os.environ, {"APP_KEY": "the-apps-key", "STRIPE_KEY": "sk_live_1", "PYTHONPATH": self.root}):
@@ -394,11 +418,12 @@ class DemoTest(UiCase):
             ui_studio.render_demo("Card", CARD, "def Other():\n    return <p></p>\n")
 
     def test_a_demo_that_never_ends_is_killed(self) -> None:
-        with patch.object(ui_studio, "DEMO_SECONDS", 1.5):
+        own = self.folder()  # another suite's demos may be running on this machine
+        with patch.object(ui_studio, "DEMO_SECONDS", 1.5), patch.object(tempfile, "tempdir", own):
             started = time.monotonic()
             self.assertIn("longer than 1.5 seconds", self.run_demo("while True:\n    pass"))
             self.assertLess(time.monotonic() - started, 8)
-        self.assertEqual([f for f in os.listdir(tempfile.gettempdir()) if f.startswith("lyn-ui-demo-")], [])
+        self.assertEqual(os.listdir(own), [])
 
     @unittest.skipIf(os.name == "nt", "process groups")
     def test_what_it_started_goes_with_it(self) -> None:

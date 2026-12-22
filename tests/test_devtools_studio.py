@@ -21,6 +21,7 @@ from lyn.errors import LynError
 from lyn.http.request import Request
 from lyn.migrations import Migrator
 from lyn.service import Service
+from lyn.ui.registry import RemoteRegistry
 
 BIG = 2**53 + 1
 ODD_NAMES = ('order-items', 'two words', 'he said "hi"', "it's", "`tick`", "[x]", "größe", "日本", "\U0001f600", "</script>", "a;b", "100%", "new\nline", "select", "?")
@@ -72,12 +73,48 @@ class BodiesTest(StudioCase):
         res = st.ask("POST", "db/query", {"sql": "SELECT " + "1," * 2000 + "1"})
         self.assertEqual(res.status, 413)
 
-    def test_only_true_allows_writes_all_and_force(self) -> None:
+    def test_only_true_and_1_allow_writes_all_and_force(self) -> None:
         st = self.studio()
         Db.connect(":memory:").execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
-        for value in (1, "true", "1", [True], {"a": 1}):
-            self.assertEqual(st.post("db/query", {"sql": "DROP TABLE notes", "allowWrite": value})[0], 403)
-        self.assertEqual(st.post("queue/forget", {"all": "yes"})[0], 400)
+        for value, status in (("true", 422), ("yes", 422), ([True], 422), ({"a": 1}, 422), (2, 422), (1.0, 422), (False, 403), (0, 403), ("0", 403), ("", 403), (None, 403),
+                              (True, 200), (1, 500), ("1", 500)):  # fmt: skip
+            with self.subTest(value):  # 500: no such table, it is gone by then
+                self.assertEqual(st.post("db/query", {"sql": "DROP TABLE notes", "allowWrite": value})[0], status)
+        self.assertEqual(st.post("queue/forget", {"all": "yes"}), (422, {"error": '"all" must be true or false'}))
+        for action, body, field in (
+            ("ui/add", {"name": "Badge"}, "force"), ("ui/install", {"bundle": "{}"}, "force"), ("ui/remote/install", {"file": "x.lynpy"}, "force"),
+            ("ui/crud", {"model": "Task"}, "auth"), ("ui/crud", {"model": "Task"}, "virtual"), ("ui/crud", {"model": "Task"}, "force"),
+        ):  # fmt: skip
+            with self.subTest(action, field=field):
+                self.assertEqual(st.post(action, {**body, field: "no"}), (422, {"error": f'"{field}" must be true or false'}))
+
+    def test_the_documented_errors(self) -> None:
+        """Each status lyn-php's docs/studio-api.md names, with a reason the page can show."""
+        self.users(("Root", "admin"))
+        st = self.studio()
+        with patch.object(RemoteRegistry, "_fetch", side_effect=AssertionError("GitHub was asked")):
+            for action, body, status in (
+                ("impersonation/start", {}, 400), ("impersonation/start", {"id": 999}, 404), ("impersonation/start", {"id": []}, 422),
+                ("env/reveal", {}, 404), ("env/reveal", {"key": "NOT_THERE"}, 404), ("env/reveal", {"key": ["a"]}, 422),
+                ("db/rows?table=nope", None, 404), ("db/query", {}, 400), ("db/query", {"sql": " "}, 400), ("db/query", {"sql": ["SELECT 1"]}, 422),
+                ("db/query", {"sql": "DELETE FROM users"}, 403),
+                ("queue/retry", {}, 400), ("queue/retry", {"id": 99999}, 404), ("queue/forget", {}, 400), ("queue/forget", {"id": "gone"}, 404),
+                ("queue/work", {"maxJobs": "many"}, 422), ("queue/work", {"maxJobs": 2.5}, 422), ("queue/work", {"maxJobs": True}, 422), ("queue/work", {"maxJobs": [3]}, 422),
+                ("cache/forget", {}, 422), ("cache/forget", {"key": {"a": 1}}, 422), ("ui/remote/preview", None, 400), ("ui/remote/install", {}, 400),
+                ("ui/remote/install", {"file": ["x"]}, 422), ("ui/remote/install", {"file": "x.lynpy", "commit": "main"}, 422), ("ui/remote/install", {"file": "x.lynpy", "commit": 5}, 422),
+                ("ui/add", {}, 400), ("ui/add", {"name": ["Badge"]}, 422), ("ui/crud", {}, 400), ("ui/crud", {"model": {"a": 1}}, 422), ("ui/crud", {"model": "Task", "fields": ["title"]}, 422),
+                ("ui/export", {}, 400), ("ui/export", {"file": "../x.lynpy"}, 400), ("ui/export", {"file": "ui/none.lynpy"}, 404), ("ui/export", {"file": 5}, 404), ("ui/export", {"file": ["a"]}, 422),
+                ("ui/export", {"file": "ui/pages/index.lynpy", "tags": ["a"]}, 422), ("ui/install", {}, 400), ("ui/install", {"bundle": {"name": "X"}}, 422),
+                ("nothing", None, 404), ("nothing", {}, 404),
+            ):  # fmt: skip
+                with self.subTest(action, body=body):
+                    res = st.ask("GET" if body is None else "POST", action, body)
+                    self.assertEqual((res.status, isinstance(data(res).get("error"), str)), (status, True), res.body_string)
+        for body in ("[]", "[1]", "null", '"text"', "5", "true"):
+            with self.subTest(body):
+                self.assertEqual(st.post("queue/retry", body.encode()), (400, {"error": "Send a JSON object"}))
+        self.assertEqual(st.post("queue/work", b" ")[0], 200)
+        self.assertEqual(Db.table("users").count(), 1)
 
 
 class DatabaseTest(StudioCase):
@@ -112,11 +149,22 @@ class DatabaseTest(StudioCase):
         conn = Connection(native=type("Wrapper", (), {"cursor": native.cursor, "commit": native.commit, "rollback": native.rollback})())
         conn.execute('INSERT INTO "order-items" VALUES (?, ?)', ("x", 1))
         cols = table_reader.columns(conn, "order-items")
-        self.assertEqual(cols, [{"name": "two words", "type": ""}, {"name": "id", "type": ""}])
+        unknown = {"type": "", "nullable": True, "default": None, "pk": False}
+        self.assertEqual(cols, [{"name": "two words", **unknown}, {"name": "id", **unknown}])
         self.assertEqual(table_reader.count(conn, "order-items"), 1)
         self.assertEqual(table_reader.rows(conn, "order-items", cols, 5, 0), [{"two words": "x", "id": 1}])
         with self.assertRaises(sqlite3.OperationalError):
             table_reader.columns(conn, "missing")
+
+    def test_what_is_told_of_a_column(self) -> None:
+        st = self.studio()
+        Db.connect(":memory:").execute("CREATE TABLE lines (shop INTEGER, n INTEGER NOT NULL, title TEXT DEFAULT 'none', PRIMARY KEY (shop, n))")
+        self.assertEqual(st.get("db/tables")["tables"][0]["columns"], [
+            {"name": "shop", "type": "INTEGER", "nullable": True, "default": None, "pk": True},
+            {"name": "n", "type": "INTEGER", "nullable": False, "default": None, "pk": True},
+            {"name": "title", "type": "TEXT", "nullable": True, "default": "'none'", "pk": False},
+        ])
+        self.assertEqual(st.get("db/rows?table=lines")["columns"], st.get("db/tables")["tables"][0]["columns"])
 
     def test_tables_and_columns_of_any_name(self) -> None:
         st = self.studio()
@@ -159,7 +207,7 @@ class DatabaseTest(StudioCase):
             {"n": str(BIG), "f": "inf", "t": "é\0</script>\n\"'\U0001f600", "b": "(2 bytes)", "password": "••••••••"},
             {"n": None, "f": None, "t": "A\ufffdB", "b": None, "password": None},
         ])  # fmt: skip
-        self.assertEqual((page["total"], page["lastPage"], page["page"]), (2, 1, 1))
+        self.assertEqual((page["total"], page["lastPage"], page["hasMore"], page["page"]), (2, 1, False, 1))
         rows = st.post("db/query", {"sql": "SELECT n, f, t FROM odd"})[1]["rows"]
         self.assertEqual([(r["n"], r["t"][:2]) for r in rows], [(str(BIG), "é\0"), (None, "A\ufffd")])
         # and text is strict again for the app
@@ -173,7 +221,7 @@ class DatabaseTest(StudioCase):
         self.assertEqual((st.get("db/rows?table=notes")["items"], st.get("db/rows?table=notes")["total"]), ([], 0))
         db.execute("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n < 260) INSERT INTO notes SELECT n, 'b' || n FROM t")
         first = st.get("db/rows?table=notes")
-        self.assertEqual((len(first["items"]), first["items"][0]["Id"], first["total"], first["lastPage"], first["perPage"]), (25, 260, 260, 11, 25))
+        self.assertEqual((len(first["items"]), first["items"][0]["Id"], first["total"], first["lastPage"], first["hasMore"], first["perPage"]), (25, 260, 260, 11, True, 25))
         for query, page, per, count in (("page=11", 11, 25, 10), ("page=99", 11, 25, 10), ("page=0", 1, 25, 25), ("page=-1", 1, 25, 25), ("page=x", 1, 25, 25),
                                         ("page=" + "9" * 30, 1, 25, 25), ("perPage=1000", 1, 100, 100), ("perPage=0", 1, 1, 1), ("page=%C2%B2", 1, 25, 25)):  # fmt: skip
             with self.subTest(query):
@@ -190,7 +238,7 @@ class DatabaseTest(StudioCase):
         self.assertIsInstance(out["durationMs"], float)
         self.assertEqual(st.post("db/query", {"sql": "INSERT INTO notes (body) VALUES ('a'), ('b')", "allowWrite": True})[1]["affected"], 2)
         self.assertEqual(st.post("db/query", {"sql": "SELECT nope FROM notes"}), (500, {"error": "no such column: nope"}))
-        for empty in ("", "  \n", None, 5, ["SELECT 1"]):
+        for empty in ("", "  \n", None):
             self.assertEqual(st.post("db/query", {"sql": empty}), (400, {"error": "SQL query is required"}))
 
 
@@ -335,14 +383,30 @@ class ImpersonationTest(StudioCase):
         st = self.studio()
         st.post("impersonation/start", {"id": 2})
         before = st.cookie
-        for body, status in (({"id": 99}, 404), ({"id": "007"}, 404), ({"id": "1 OR 1=1"}, 404), ({"id": BIG * 10**9}, 404), ({"id": True}, 404), ({"id": 2.0}, 404),
-                             ({"id": ["1"]}, 404), ({"id": "\0"}, 404), ({"email": "no@x.io"}, 404), ({"id": "", "email": ""}, 400), ({"email": ["x"]}, 400), ({}, 400)):  # fmt: skip
+        for body, status in (({"id": 99}, 404), ({"id": "007"}, 404), ({"id": "1 OR 1=1"}, 404), ({"id": BIG * 10**9}, 404), ({"id": True}, 422), ({"id": 2.0}, 422),
+                             ({"id": ["1"]}, 422), ({"id": "\0"}, 404), ({"email": "no@x.io"}, 404), ({"id": "", "email": " "}, 400), ({"email": ["x"]}, 422), ({}, 400)):  # fmt: skip
             with self.subTest(body):
                 status_now, out = st.post("impersonation/start", body)
                 self.assertEqual((status_now, "error" in out), (status, True))
                 self.assertEqual((st.cookie, st.get("impersonation")["currentUser"]["name"]), (before, "Mia"))
         with self.assertRaisesRegex(LynError, "no account"):
             Auth.impersonate(99)
+
+    def test_an_app_that_decides_itself_who_is_signed_in(self) -> None:
+        self.users(("Root", "admin"), ("Mia", "member"))
+        root = {"id": 1, "name": "Root", "role": "admin"}
+        for own in ("current_user_resolver", "auth_resolver"):
+            with self.subTest(own):
+                st = self.studio()
+                if own == "auth_resolver":
+                    st.app.project.config.auth_resolver = lambda request: root
+                else:
+                    Auth.configure(current_user_resolver=lambda: root)
+                self.addCleanup(Auth.configure, current_user_resolver=None)
+                status, out = st.post("impersonation/start", {"id": 2})
+                self.assertEqual((status, "decides itself" in out["error"], st.cookie), (409, True, ""))
+                self.assertEqual(st.post("impersonation/start", {"id": 99})[0], 404)
+                Auth.configure(current_user_resolver=None)
 
     def test_text_ids_and_another_key(self) -> None:
         Db.connect(":memory:").execute("CREATE TABLE people (uid TEXT PRIMARY KEY, email TEXT)")
@@ -478,7 +542,7 @@ class QueueTest(StudioCase):
     def test_ids_that_are_none(self) -> None:
         self.fail_one()
         st = self.studio()
-        for body, status in (({}, 400), ({"id": None}, 400), ({"id": 0}, 400), ({"id": ""}, 400), ({"id": True}, 400), ({"id": [1]}, 400), ({"id": 1.5}, 400),
+        for body, status in (({}, 400), ({"id": None}, 400), ({"id": 0}, 400), ({"id": ""}, 400), ({"id": True}, 422), ({"id": [1]}, 422), ({"id": 1.5}, 422),
                              ({"id": "nope"}, 404), ({"id": BIG}, 404), ({"id": "../../etc/passwd"}, 404)):  # fmt: skip
             for action in ("queue/retry", "queue/forget"):
                 with self.subTest(action, body=body):
@@ -492,7 +556,7 @@ class QueueTest(StudioCase):
         self.assertEqual(st.post("queue/retry", {"all": True})[1]["retried"], 3)
         Queue.define("mail", lambda payload, job: "sent", max_attempts=1)
         self.assertEqual(st.post("queue/work", {"maxJobs": 2})[1]["processed"], 2)
-        self.assertEqual(st.post("queue/work", {"maxJobs": "many"})[1]["processed"], 1)
+        self.assertEqual(st.post("queue/work", {"maxJobs": "0"})[1]["processed"], 1)  # at least one, at most 100
         self.fail_one()
         self.assertEqual(st.post("queue/forget", {"all": True})[1]["removed"], 1)
 
@@ -559,7 +623,9 @@ class CacheTest(StudioCase):
             self.assertEqual(st.post("cache/forget", {"key": "nope"}), (200, {"ok": True}))  # gone, as asked
             self.assertEqual(st.post("cache/flush"), (200, {"ok": True}))
             self.assertEqual(st.get("cache")["entries"], [])
-        for bad in ({}, {"key": ""}, {"key": 5}, {"key": None}):
+        Cache.put("5", 1)
+        self.assertEqual((st.post("cache/forget", {"key": 5}), Cache.get("5")), ((200, {"ok": True}), None))
+        for bad in ({}, {"key": ""}, {"key": ["5"]}, {"key": None}):
             self.assertEqual(st.post("cache/forget", bad)[0], 422)
 
     def test_a_store_that_cannot_list_or_fails(self) -> None:
@@ -595,8 +661,9 @@ class EnvTest(StudioCase):
             self.assertEqual((rows["LYN_OUTSIDE_SECRET"]["fromFile"], "from-the-shell-1234" in json.dumps(rows)), (False, False))
             self.assertNotIn("HOME_SWEET", rows)
             self.assertEqual(st.post("env/reveal", {"key": "STRIPE_KEY"}), (200, {"key": "STRIPE_KEY", "value": "sk_live_abcdefghijklmnop"}))
-            for key in ("LYN_OUTSIDE_SECRET", "HOME_SWEET", "PATH", "", None, 5, ["STRIPE_KEY"], "stripe_key"):
+            for key in ("LYN_OUTSIDE_SECRET", "HOME_SWEET", "PATH", "", None, 5, "stripe_key"):
                 self.assertEqual(st.post("env/reveal", {"key": key})[0], 404)
+            self.assertEqual(st.post("env/reveal", {"key": ["STRIPE_KEY"]})[0], 422)
             self.assertEqual(st.ask("GET", "env/reveal").status, 405)
             self.assertEqual(st.ask("POST", "env/reveal", {"key": "STRIPE_KEY"}, origin="https://evil.example").status, 404)
 
@@ -802,7 +869,7 @@ class RoutesTest(StudioCase):
             'from lyn import auth, rate_limit, route\n\n\n@auth("admin")\n@rate_limit(max=5, per=60)\n@route("/api/x/{id}", methods=["GET", "POST"])\ndef x(id: int, q: str = ""):\n    return id\n')})  # fmt: skip
         rows = st.get("routes")["endpoints"]
         self.assertEqual([(r["method"], r["path"], r["params"], r["attributes"]) for r in rows],
-                         [(m, "/api/x/{id}", ["id"], ["@auth('admin')", "@rate_limit(max=5, per=60)"]) for m in ("GET", "POST")])  # fmt: skip
+                         [(m, "/api/x/{id}", [{"name": "id", "type": "int", "optional": False}, {"name": "q", "type": "str", "optional": True}], ["@auth('admin')", "@rate_limit(max=5, per=60)"]) for m in ("GET", "POST")])  # fmt: skip
         self.assertEqual((rows[0]["file"], rows[0]["line"]), ("ui/api/x.lynpy", 7))
         matrix = st.get("middlewares")["routes"]
         self.assertEqual([(m["target"], m["protected"]) for m in matrix], [("/", False), ("/api/x/{id}", True)])

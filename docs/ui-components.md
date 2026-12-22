@@ -424,6 +424,10 @@ A bundle is one JSON file with the source and some facts about it. It uses Lyn P
 }
 ```
 
+A component that renders others of your project names them under `"requires": ["Avatar"]` when you export it in
+Studio. A bundle holds one file: export those too, and install them first. Studio's **Install Bundle** refuses a
+bundle whose required components your project doesn't have, and names them.
+
 Before writing anything, `ui:install` checks that:
 - the bundle is for lyn-python (bundles for Lyn PHP's `.lyn` or Java's `.lynj` are refused);
 - the source compiles and contains a component;

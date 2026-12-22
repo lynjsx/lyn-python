@@ -33,22 +33,37 @@ def any_text(conn: Any) -> Iterator[None]:
             raw.text_factory = before
 
 
+# Whether a column is in the table's primary key. (In PostgreSQL's own catalog: information_schema shows it to the owner only)
+_IN_KEY = {
+    "mysql": "c.column_key = 'PRI'",
+    "postgres": "EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace "
+    "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(i.indkey) "
+    "WHERE i.indisprimary AND n.nspname = c.table_schema AND t.relname = c.table_name AND a.attname = c.column_name)",
+}
+
+
 def columns(conn: Any, table: str) -> list[dict[str, Any]]:
     if conn.native is None:
         with any_text(conn):
             rows = conn.query(f"PRAGMA table_info({quote(table, conn.dialect)})")
-        return [{"name": str(r["name"]), "type": str(r["type"])} for r in rows]
+        return [_column(r["name"], r["type"], not r["notnull"], r["dflt_value"], r["pk"]) for r in rows]
     if conn._is_server:
         schema = "current_schema()" if conn.dialect == "postgres" else "database()"
         rows = conn.query(
-            "SELECT column_name AS name, data_type AS type FROM information_schema.columns "
-            f"WHERE table_schema = {schema} AND table_name = ? ORDER BY ordinal_position",
+            "SELECT c.column_name AS name, c.data_type AS type, c.is_nullable AS can_be_null, c.column_default AS given, "
+            f"{_IN_KEY[conn.dialect]} AS in_key FROM information_schema.columns c "
+            f"WHERE c.table_schema = {schema} AND c.table_name = ? ORDER BY c.ordinal_position",
             (table,),
         )
-        return [{"name": str(r["name"]), "type": str(r["type"])} for r in rows]
+        # (MariaDB writes the default of a column without one as NULL, and quotes texts)
+        return [_column(r["name"], r["type"], r["can_be_null"] == "YES", None if r["given"] == "NULL" else r["given"], r["in_key"]) for r in rows]
     cur = conn.native.cursor()
     cur.execute(f"SELECT * FROM {quote(table, conn.dialect)} LIMIT 0")
-    return [{"name": str(d[0]), "type": ""} for d in (cur.description or [])]
+    return [_column(d[0], "", d[6] is not False, None, False) for d in (cur.description or [])]
+
+
+def _column(name: Any, type: Any, nullable: bool, default: Any, key: Any) -> dict[str, Any]:
+    return {"name": str(name), "type": str(type), "nullable": nullable, "default": None if default is None else str(default), "pk": bool(key)}
 
 
 def count(conn: Any, table: str) -> int:

@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from ..compiler.file_compiler import FileCompiler
 from ..config import Config
@@ -97,11 +97,14 @@ class UiKit:
         return cls._write(entry["name"], cls.source(entry["name"]), dest_dir, overwrite, problem)
 
     @classmethod
-    def export(cls, lynpy_file: str, out_file: str | None = None, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    def export(
+        cls, lynpy_file: str, out_file: str | None = None, meta: dict[str, Any] | None = None, *, project: Any = None
+    ) -> dict[str, Any]:
         """Packages a `.lynpy` file as a shareable bundle, after checking that it compiles.
 
         meta may give name, version, description, author, license and tags. Writes the bundle to out_file
-        when one is given, and returns it either way.
+        when one is given, and returns it either way. `project`: the one the file is in; the bundle then names the
+        project's other components that it uses, under `requires`.
         """
         meta = dict(meta or {})
         if not os.path.isfile(lynpy_file):
@@ -128,6 +131,8 @@ class UiKit:
             "components": names,
             "source": source,
         }
+        if project is not None and (uses := cls._uses(project, lynpy_file)):
+            bundle["requires"] = uses
         if out_file:
             parent = os.path.dirname(os.path.abspath(out_file))
             os.makedirs(parent, exist_ok=True)
@@ -136,14 +141,24 @@ class UiKit:
                 fh.write("\n")
         return bundle
 
+    @staticmethod
+    def _uses(project: Any, lynpy_file: str) -> list[str]:
+        """The components of the project's other files that a file renders."""
+        parts = project.graph()["components"]
+        here = {p["id"] for p in parts if p["file"] == project.rel_path(lynpy_file)}
+        used = {r["component"] for p in parts if p["id"] in here for r in p["renders"]} - here
+        return sorted({p["name"] for p in parts if p["id"] in used})
+
     @classmethod
     def install(
-        cls, path_or_json: str, dest_dir: str, overwrite: bool = False, problem: Callable[[], str | None] | None = None
-    ) -> str:
+        cls, path_or_json: str, dest_dir: str, overwrite: bool = False, problem: Callable[[], str | None] | None = None,
+        have: Iterable[str] | None = None,
+    ) -> str:  # fmt: skip
         """Installs a `.lyn-ui.json` bundle (a file path or the JSON itself) into dest_dir.
 
         The bundle's source must compile as `.lynpy` before anything is written. Installing a component
         means its code will run in your app: install bundles only from people you trust. `problem`: see _write.
+        `have`: the components the app has, to refuse a bundle that needs others.
         """
         raw = str(path_or_json)
         if os.path.isfile(raw):
@@ -172,6 +187,11 @@ class UiKit:
         name = cls.sanitize_name(str(bundle.get("name") or ""))
         if not cls._component_names(source, name + EXTENSION):
             raise UiError(f"UI bundle '{name}' has no components (Capitalized functions)")
+        requires = bundle.get("requires")
+        if have is not None and isinstance(requires, list):
+            missing = [r for r in dict.fromkeys(map(str, requires)) if r not in set(have)]
+            if missing:
+                raise UiError(f"{name} needs {', '.join(missing)}, which this project doesn't have: install that first")
         return cls._write(name, source, dest_dir, overwrite, problem)
 
     @staticmethod
