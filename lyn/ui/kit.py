@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any
+from typing import Any, Callable
 
 from ..compiler.file_compiler import FileCompiler
 from ..config import Config
@@ -91,10 +91,10 @@ class UiKit:
             return fh.read()
 
     @classmethod
-    def add(cls, component: str, dest_dir: str, overwrite: bool = False) -> str:
-        """Copies a built-in component into dest_dir and returns the written file's path."""
+    def add(cls, component: str, dest_dir: str, overwrite: bool = False, problem: Callable[[], str | None] | None = None) -> str:
+        """Copies a built-in component into dest_dir and returns the written file's path. `problem`: see _write."""
         entry = cls.find(component)
-        return cls._write(entry["name"], cls.source(entry["name"]), dest_dir, overwrite)
+        return cls._write(entry["name"], cls.source(entry["name"]), dest_dir, overwrite, problem)
 
     @classmethod
     def export(cls, lynpy_file: str, out_file: str | None = None, meta: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -137,11 +137,13 @@ class UiKit:
         return bundle
 
     @classmethod
-    def install(cls, path_or_json: str, dest_dir: str, overwrite: bool = False) -> str:
+    def install(
+        cls, path_or_json: str, dest_dir: str, overwrite: bool = False, problem: Callable[[], str | None] | None = None
+    ) -> str:
         """Installs a `.lyn-ui.json` bundle (a file path or the JSON itself) into dest_dir.
 
         The bundle's source must compile as `.lynpy` before anything is written. Installing a component
-        means its code will run in your app: install bundles only from people you trust.
+        means its code will run in your app: install bundles only from people you trust. `problem`: see _write.
         """
         raw = str(path_or_json)
         if os.path.isfile(raw):
@@ -170,7 +172,7 @@ class UiKit:
         name = cls.sanitize_name(str(bundle.get("name") or ""))
         if not cls._component_names(source, name + EXTENSION):
             raise UiError(f"UI bundle '{name}' has no components (Capitalized functions)")
-        return cls._write(name, source, dest_dir, overwrite)
+        return cls._write(name, source, dest_dir, overwrite, problem)
 
     @staticmethod
     def components_dir(target: str | None = None) -> str:
@@ -207,15 +209,34 @@ class UiKit:
         return [c.name for c in compiled.components]
 
     @classmethod
-    def _write(cls, name: str, source: str, dest_dir: str, overwrite: bool) -> str:
+    def _write(
+        cls, name: str, source: str, dest_dir: str, overwrite: bool, problem: Callable[[], str | None] | None = None
+    ) -> str:
+        """`problem` is asked once the file is there: when it says why the app can't have it, all is as before."""
         safe = cls.sanitize_name(name)
         os.makedirs(dest_dir, exist_ok=True)
         path = os.path.join(dest_dir, safe + EXTENSION)
         # lexists: a dangling symlink counts too, or the component would be written wherever it points.
+        exists = UiError(f"Component already exists: {path} (pass --force to overwrite)")
         if os.path.lexists(path) and not overwrite:
-            raise UiError(f"Component already exists: {path} (pass --force to overwrite)")
+            raise exists
         if os.path.islink(path):
             raise UiError(f"{path} is a symlink: refusing to write through it")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(source)
+        before = None
+        if os.path.isfile(path):
+            with open(path, "rb") as old:
+                before = old.read()
+        try:
+            with open(path, "w" if overwrite else "x", encoding="utf-8") as fh:
+                fh.write(source)
+        except FileExistsError:  # made since the look above
+            raise exists from None
+        why = problem() if problem is not None else None
+        if why is not None:
+            if before is None:
+                os.unlink(path)
+            else:
+                with open(path, "wb") as back:
+                    back.write(before)
+            raise UiError(f"{safe} doesn't fit in this app, so it wasn't added: {why}")
         return path

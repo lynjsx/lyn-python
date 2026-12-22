@@ -670,6 +670,15 @@ class StudioApi:
         branch = str(values.get("branch") or "").strip() or DEFAULT_BRANCH
         return repo, branch
 
+    def _refresh(self) -> None:
+        """Takes up what was written. A file that didn't compile before is Diagnostics' to show, not this action's."""
+        from .errors import CompileError
+
+        try:
+            self._project.refresh()
+        except CompileError:
+            pass
+
     def _ui_errors(self, fn: Any) -> Any:
         from .errors import CompileError, LynError
 
@@ -741,9 +750,17 @@ class StudioApi:
         # Install the commit the user looked at, not wherever the branch points by now
         commit = commit if isinstance(commit, str) and _HEX_COMMIT.fullmatch(commit) else None
         res = self._ui_errors(
-            lambda: RemoteRegistry.install(file, self._components_dir(), repo, branch, overwrite=data.get("force") is True, commit=commit)
+            lambda: RemoteRegistry.install(
+                file,
+                self._components_dir(),
+                repo,
+                branch,
+                overwrite=data.get("force") is True,
+                commit=commit,
+                problem=self._project.new_problem(),
+            )
         )
-        self._project.refresh()
+        self._refresh()
         return {"ok": True, "path": self._rel(res["path"]), "namespace": "", "commit": res["commit"], "sha256": res["sha256"]}
 
     def ui_add(self, req: Request) -> dict[str, Any]:
@@ -753,8 +770,10 @@ class StudioApi:
         name = str(data.get("name") or "").strip()
         if not name:
             raise StudioError("Component name is required", 400)
-        path = self._ui_errors(lambda: UiKit.add(name, self._components_dir(), overwrite=data.get("force") is True))
-        self._project.refresh()
+        path = self._ui_errors(
+            lambda: UiKit.add(name, self._components_dir(), overwrite=data.get("force") is True, problem=self._project.new_problem())
+        )
+        self._refresh()
         return {"ok": True, "path": self._rel(path), "namespace": ""}
 
     def ui_crud(self, req: Request) -> dict[str, Any]:
@@ -778,7 +797,7 @@ class StudioApi:
                 overwrite=data.get("force") is True,
             )
         )
-        self._project.refresh()
+        self._refresh()
         return {
             "ok": True,
             "path": self._rel(res["path"]),
@@ -813,6 +832,8 @@ class StudioApi:
         if not raw.strip().startswith("{"):
             # The CLI accepts a path; Studio takes only the JSON, never a file on this machine
             raise StudioError("Paste the bundle's JSON, not a path", 400)
-        path = self._ui_errors(lambda: UiKit.install(raw, self._components_dir(), overwrite=data.get("force") is True))
-        self._project.refresh()
+        path = self._ui_errors(
+            lambda: UiKit.install(raw, self._components_dir(), overwrite=data.get("force") is True, problem=self._project.new_problem())
+        )
+        self._refresh()
         return {"ok": True, "path": self._rel(path), "namespace": ""}

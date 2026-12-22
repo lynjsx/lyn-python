@@ -81,6 +81,7 @@ class RemoteRegistry:
     _fetcher: Fetcher | None = None
     _commits: dict[str, tuple[str, float]] = {}
     _lock = threading.Lock()
+    _installing = threading.Lock()
 
     # --- Listing -----------------------------------------------------------------------------------------
 
@@ -372,13 +373,14 @@ class RemoteRegistry:
         overwrite: bool = False,
         lock_file: str | None = None,
         commit: str | None = None,
+        problem: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
         """Downloads a component, checks that it compiles, writes it into dest_dir and records it in the lock file.
 
         `commit` installs that commit (say, the one a listing was read at) without looking up where the branch
         points now; the lock still records `branch`. If the lock file already has this file from the same
         repository at the same commit, the download must hash the same: a commit's content never changes, so a
-        difference means the download was changed on the way, and nothing is written.
+        difference means the download was changed on the way, and nothing is written. `problem`: see UiKit._write.
         Returns path, repo, branch, commit, file, url, sourceSha256, sha256, installedAt and lockFile.
         """
         file = str(file).lstrip("/")
@@ -390,6 +392,13 @@ class RemoteRegistry:
         if commit is not None:
             prev["branch"] = cls.validate_branch(branch)
 
+        with cls._installing:  # one at a time: each reads the lock file, and writes it with its own entry added
+            return cls._install(prev, file, dest_dir, overwrite, lock_file, problem)
+
+    @classmethod
+    def _install(
+        cls, prev: dict[str, Any], file: str, dest_dir: str, overwrite: bool, lock_file: str | None, problem: Callable[[], str | None] | None
+    ) -> dict[str, Any]:
         lock_path = lock_file or os.path.join(cls.project_root(dest_dir), LOCK_FILE)
         lock = cls._read_lock(lock_path)
         for entry in lock["components"].values():
@@ -406,12 +415,12 @@ class RemoteRegistry:
 
         if prev["kind"] == "bundle":
             raw = json.dumps(prev["bundle"]) if prev["bundle"] is not None else prev["source"]
-            path = UiKit.install(raw, dest_dir, overwrite=overwrite)
+            path = UiKit.install(raw, dest_dir, overwrite=overwrite, problem=problem)
         else:
             name = UiKit.sanitize_name(cls._base_name(file))
             if not UiKit._component_names(prev["source"], name + EXTENSION):
                 raise UiError(f"{file} has no components (Capitalized functions)")
-            path = UiKit._write(name, prev["source"], dest_dir, overwrite)
+            path = UiKit._write(name, prev["source"], dest_dir, overwrite, problem)
 
         with open(path, "rb") as fh:
             installed_sha = hashlib.sha256(fh.read()).hexdigest()

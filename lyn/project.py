@@ -13,7 +13,7 @@ import sys
 import threading
 import types
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Callable
 
 from .compiler.analyzer import Analyzer, AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
 from .compiler.browser_components import BrowserComponents
@@ -315,6 +315,11 @@ class Project:
         # (not with a file missing: its components would be reported as unknown)
         return errors or BrowserComponents(compiled.values()).errors()
 
+    def new_problem(self) -> Callable[[], str | None]:
+        """For code that adds a file: a function that says what is wrong now and wasn't when new_problem() was called."""
+        known = {str(e) for e in self.check()}
+        return lambda: next((str(e) for e in self.check() if str(e) not in known), None)
+
     def graph(self) -> dict[str, Any]:
         """The component graph Lyn Studio draws: every component with its props, what it renders (and the props it
         passes), the pages and layouts, and the contexts each component reads or writes. A file that doesn't parse
@@ -546,8 +551,9 @@ class Project:
                     if d not in _HMR_SKIP_DIRS and os.path.abspath(os.path.join(dirpath, d)) != cache_path
                 ]
                 for fn in sorted(filenames):
-                    if fn.endswith(".lynpy"):
-                        found.append(os.path.abspath(os.path.join(dirpath, fn)))
+                    path = os.path.abspath(os.path.join(dirpath, fn))
+                    if fn.endswith(".lynpy") and os.path.isfile(path):  # (not a link to nowhere, as Emacs' locks are)
+                        found.append(path)
         return list(dict.fromkeys(found))
 
     def _load_compiled_module(self, cf: CompiledFile) -> types.ModuleType:

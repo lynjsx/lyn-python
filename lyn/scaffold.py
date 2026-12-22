@@ -858,7 +858,7 @@ def _generate_crud(
             raise ScaffoldError(f"The migration {waiting[0]} makes the table {crud.table}: run it first (lynpy migrate)")
         name = f"{stamp or datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_create_{crud.table}"
         made = os.path.join(directory, name + ".py")
-    known = {str(e) for e in project.check()}  # type: ignore[attr-defined]
+    problem = project.new_problem()  # type: ignore[attr-defined]
     before = None
     if os.path.isfile(path):
         with open(path, "rb") as fh:
@@ -867,9 +867,9 @@ def _generate_crud(
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as out:
             out.write(code)
-        new = [e for e in project.check() if str(e) not in known]  # type: ignore[attr-defined]
-        if new:
-            raise ScaffoldError(f"The page doesn't fit in this app, so it wasn't made: {new[0]}")
+        why = problem()
+        if why is not None:
+            raise ScaffoldError(f"The page doesn't fit in this app, so it wasn't made: {why}")
         if made is not None:
             os.makedirs(directory, exist_ok=True)
             with open(made, "x", encoding="utf-8") as out:

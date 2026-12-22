@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import copy
+import glob
 import json
 import logging
 import os
+import shutil
+import sys
 import tempfile
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 from lyn import App, Auth, Cache, Config, Db, Project, Queue
 from lyn.admin import Admin
@@ -86,6 +91,33 @@ class DevtoolsCase(unittest.TestCase):
             Db.table("users").insert(
                 {"name": name, "email": f"{name.lower()}@x.io", "password": stored, "role": role, "api_token": f"tok-{name}-9f8e7d"}
             )
+
+
+def measure_demos(test: unittest.TestCase) -> None:
+    """Under coverage.py, measures the processes demos run in too. They get none of this one's environment and write only
+    in their own folder, so the measuring is asked for there, and what it wrote is taken out before the folder goes."""
+    from lyn.ui import studio
+
+    module = sys.modules.get("coverage")
+    running = module.Coverage.current() if module is not None and hasattr(module, "Coverage") else None
+    if running is None or "COVERAGE_PROCESS_CONFIG" not in os.environ:
+        return
+    env, rmtree = studio._demo_env, shutil.rmtree
+    kept = os.path.dirname(os.path.abspath(running.config.data_file))
+
+    def demo_env(folder: str) -> dict[str, str]:
+        config = copy.copy(running.config)
+        config.data_file = os.path.join(folder, ".coverage")
+        return {**env(folder), "COVERAGE_PROCESS_CONFIG": config.serialize()}
+
+    def remove(folder: str, **options: Any) -> None:
+        for file in glob.glob(os.path.join(glob.escape(folder), ".coverage.*")):
+            shutil.move(file, kept)
+        rmtree(folder, **options)
+
+    for change in (patch.object(studio, "_demo_env", demo_env), patch.object(studio.shutil, "rmtree", remove)):
+        change.start()
+        test.addCleanup(change.stop)
 
 
 def call(app: App, method: str, path: str, headers: dict[str, str] | None = None, body: Any = None, peer: str = "127.0.0.1") -> Response:
