@@ -345,6 +345,7 @@ class Analyzer:
                 line=exc.lineno or 1,
                 col=exc.offset or 1,
             ) from exc
+        self._check_markup_syntax()
 
         self._module_names = {name for name, _ in stored_names(tree.body)}
         self._helpers = {st.name: st for st in tree.body if isinstance(st, ast.FunctionDef)}
@@ -977,6 +978,34 @@ class Analyzer:
             ):
                 return True
         return False
+
+    def _check_markup_syntax(self) -> None:
+        """Python's syntax error in a {...} of the markup, at its line: the compiled file has the expression as it
+        is written, so it wouldn't load (and the browser's copy of a handler couldn't be compiled)."""
+
+        def check(code: str, line: int, col: int) -> None:
+            try:
+                ast.parse("(" + code + "\n)", mode="eval")
+            except SyntaxError as exc:
+                raise CompileError(
+                    exc.msg or "Python syntax error",
+                    file=self._file,
+                    line=line + max(0, min(exc.lineno or 1, code.count("\n") + 1) - 1),  # (not the ")" added here)
+                    col=col,
+                ) from exc
+
+        def walk(node: Any) -> None:
+            if isinstance(node, ExprNode):
+                check(node.code, node.line, node.col)
+            if isinstance(node, (ElementNode, ComponentNode)):
+                for attr in node.attrs:
+                    if attr.kind == "expr":
+                        check(str(attr.value), attr.line, attr.col)
+            for child in getattr(node, "children", ()):
+                walk(child)
+
+        for node in self._jsx_nodes:
+            walk(node)
 
     def _contains_navigate(self, root: ast.AST) -> bool:
         for n in ast.walk(root):

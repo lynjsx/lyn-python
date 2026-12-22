@@ -8,12 +8,14 @@ from __future__ import annotations
 import json
 import re
 import sys
+import warnings
 from typing import Any, BinaryIO
 
 from ..compiler.analyzer import Analyzer
 from ..compiler.file_compiler import FileCompiler
 from ..errors import CompileError
 from ..version import VERSION
+from .pycheck import host_diagnostics
 
 COMPLETIONS: list[dict[str, Any]] = [
     {"label": "state", "kind": 3, "detail": "state(initial)", "documentation": "Declare reactive island state variable"},
@@ -47,6 +49,7 @@ class LspServer:
         self._out = out or sys.stdout.buffer
         self._documents: dict[str, str] = {}
         self._shutdown = False
+        self._logged: set[str] = set()
 
     def run(self) -> None:
         while True:
@@ -120,8 +123,9 @@ class LspServer:
     def analyze_diagnostics(self, uri: str, text: str) -> list[dict[str, Any]]:
         file_path = re.sub(r"^file://", "", uri)
         try:
-            FileCompiler.compile_source(text, file=file_path)  # all of it: the browser code has errors of its own
-            return []
+            with warnings.catch_warnings():  # (Python's warnings are reported below, at their lines)
+                warnings.simplefilter("ignore")
+                compiled = FileCompiler.compile_source(text, file=file_path)  # all of it: the browser code has errors of its own
         except CompileError as exc:
             line = max(0, exc.line - 1)
             col = max(0, exc.col - 1)
@@ -136,6 +140,20 @@ class LspServer:
                     "message": exc.raw_message,
                 }
             ]
+        except Exception as exc:  # noqa: BLE001 - a bug in the compiler mustn't stop the server
+            self._log_once("compile", f"lynpy lsp: the compiler failed on {file_path}: {type(exc).__name__}: {exc}")
+            return []
+        # What Python says about the module Lyn compiled the file to: syntax it rejects, names nothing defines
+        try:
+            return host_diagnostics(compiled.python_code, text, file_path)
+        except Exception as exc:  # noqa: BLE001
+            self._log_once("python", f"lynpy lsp: the Python check failed on {file_path}: {type(exc).__name__}: {exc}")
+            return []
+
+    def _log_once(self, key: str, message: str) -> None:
+        if key not in self._logged:
+            self._logged.add(key)
+            print(message, file=sys.stderr, flush=True)
 
     def document_symbols(self, uri: str) -> list[dict[str, Any]]:
         text = self._documents.get(uri, "")

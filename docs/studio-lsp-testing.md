@@ -162,7 +162,12 @@ lynpy lsp
 ```
 
 Capabilities:
-- Real-time JSX + Python `ast` diagnostics on `didOpen` and `didChange`
+- Real-time JSX + Python `ast` diagnostics on `didOpen` and `didChange`, for the text in the editor
+- What Python itself says about the module the file compiles to, at the `.lynpy` line: syntax `compile()` rejects
+  (`'return' outside function`, a `nonlocal` with no binding...), its `SyntaxWarning`s as warnings, and every name
+  that nothing defines (`name 'nosuchvar' is not defined`), checked like pyflakes does: builtins, imports, the
+  file's own functions and constants, and the helpers Lyn gives every file count as defined. A star import of
+  another module (`from models import *`) turns the name check off for that file.
 - `documentSymbol` for components (static vs interactive), server RPCs, endpoints, and pure helpers
 - `completion` for `state`, `context`, `live`, `call`, `navigate`, `Page.*`, `z_index*`, `validate`, `@route`, `@auth`, `@admin`, `@permission`, `is_allowed`, `isAllowed`, `@rate_limit`, `@service`
 - `hover` Markdown documentation

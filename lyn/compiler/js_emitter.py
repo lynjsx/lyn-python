@@ -135,7 +135,12 @@ class JsEmitter:
         )
 
     def _parse(self, code: str, line: int) -> ast.expr:
-        tree = ast.parse(code, mode="eval")
+        try:
+            tree = ast.parse(code, mode="eval")
+        except SyntaxError as exc:  # (the Analyzer reports these first)
+            raise CompileError(
+                exc.msg or "Python syntax error", file=self._file, line=max(1, int(line or 1)) + max(0, (exc.lineno or 1) - 1)
+            ) from exc
         ast.increment_lineno(tree, max(0, int(line or 1) - 1))
         return tree.body
 
