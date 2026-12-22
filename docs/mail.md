@@ -98,6 +98,13 @@ Mail.deliver(to=Mail.address(user["name"], user["email"]), subject="Welcome", te
 `to` is one address, or a list of them. `Mail.deliver(to="a@x.io, b@y.io")` raises `ValueError`, so a form field can't
 add recipients. `from_addr` is checked the same way.
 
+## Seeing mail in development
+
+[Lyn Studio](studio-lsp-testing.md#the-activity-tab) → **Activity → Sent Mail** shows the last 50 mails that the app sent, or failed to
+send, from the server and from `lynpy queue:work`. Without a driver, mail only goes to the log: it is listed as `logged`, so you can
+follow its links without sending it. Nothing is kept in production, nor in tests
+([what is kept](studio-lsp-testing.md#what-is-kept-for-these-pages)).
+
 ## Testing Emails (`Mail.fake()`)
 
 ```python

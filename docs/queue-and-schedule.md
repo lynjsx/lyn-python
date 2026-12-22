@@ -106,7 +106,9 @@ Schedule.every_minute("sync", lambda: sync_crm(), without_overlapping=True)
 Schedule.job("nightly_export", "0 3 * * *", "export_csv", {"project_id": 1})   # runs in lynpy queue:work
 ```
 
-`without_overlapping` skips a run while the one before goes on, in all processes that share a `Cache` store. A task that
+`without_overlapping` skips a run while the one before goes on, in all processes that share a `Cache` store
+([a folder or Redis](cache.md)): with the default store, which is each process's own, `schedule:work`, the system's cron and
+**Run now** don't know of each other. A task that
 raises is logged, and the others still run.
 
 ```bash
@@ -114,6 +116,10 @@ lynpy schedule:work         # keeps running, and checks every minute
 lynpy schedule:list         # the tasks, and when each runs next
 * * * * * cd /srv/app && lynpy schedule:run     # or from the system's cron
 ```
+
+In development, [Lyn Studio](studio-lsp-testing.md#the-activity-tab) → **Activity → Schedules** shows the tasks with their next and last
+run, and **Run now** runs one, due or not, in a process of its own. `lynpy serve` doesn't run tasks when they are due: keep
+`lynpy schedule:work` open for that.
 
 Expressions are read as wall-clock time in the timezone of the datetime they are checked against: the server's
 local time for `schedule:run`, or the zone of an aware datetime passed to `Schedule.run_due(dt)` /

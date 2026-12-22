@@ -78,19 +78,24 @@ Studio is never on in production, guard or not.
 
 Studio and the Admin Console are the same pages in every Lyn port (`lyn/devui/`, byte for byte lyn-php's
 `src/Dev/ui`), answering the same JSON API (lyn-php's
-[docs/studio-api.md](https://github.com/lynjsx/lyn-php/blob/main/docs/studio-api.md)). lyn-python has every
-section of it. Where it differs from the contract, it is stricter:
+[docs/studio-api.md](https://github.com/lynjsx/lyn-php/blob/main/docs/studio-api.md)). lyn-python has every section of
+it but two of the Activity tab, Workflows and Traces: Lyn for Python has neither.
 
-- A refused request (another machine, a `Host` that isn't allowed, another site, `Origin: null`) gets
-  `404 Not Found` with no body, not the contract's `403` with a reason: a stranger learns nothing, not even that
-  Studio runs here. The reason is logged on the `lyn.studio` logger. A request from Studio's own machine and
-  site that is only missing the header, or uses the wrong method, gets the contract's `403` / `405` / `415`.
-- The UI kit's remote demo frame, and its error, is served with `Content-Security-Policy: sandbox allow-scripts;
-  frame-ancestors 'self'; form-action 'none'; base-uri 'none'` (no `allow-same-origin`), so code fetched from GitHub
-  runs in an opaque origin and can't call Studio.
-- Queue jobs have string ids in lyn-python (`job_3f…`). Retry and forget take a job's own id. While the shared page
-  still turns ids into numbers before it sends them, the lists give each job a stable number, which is taken too.
-  Lyn has one queue, `default`.
+Where it differs from the contract, it is stricter:
+
+- A refused request (another machine, a `Host` that isn't allowed, another site) gets `404 Not Found` with no body, not
+  the contract's `403` with a reason: a stranger learns nothing, not even that Studio runs here. The reason is logged on
+  the `lyn.studio` logger. A request from Studio's own machine and site that is only missing the header, or uses the
+  wrong method, gets the contract's `403` / `405` / `415`.
+- A header that shows a proxy and doesn't say for whom it connects (`X-Forwarded-Proto`, `Via`, `Forwarded: proto=https`,
+  or those of a CDN: `CF-Ray`, `CDN-Loop`) closes Studio. The contract only looks at the addresses that are named.
+- Behind a WSGI or ASGI server every address header closes it, also one that says `127.0.0.1`: those servers may change
+  what a visitor wrote.
+- `Origin: null` is another site, whatever `Sec-Fetch-Site` says.
+- `X-Lyn-Studio: 1` is asked of reads too.
+
+A proxy or gateway in front of a demo site on purpose needs a `guard`, and has to take those headers out of the requests
+for `/_lyn/studio`.
 
 The tabs:
 
@@ -98,15 +103,71 @@ The tabs:
 - **Routes**: pages, JSON endpoints, server functions (with who calls them) and remote services, and a playground that calls a server function with JSON arguments.
 - **Components**: the component graph (see [below](#the-components-tab-the-component-graph)).
 - **Auth**: impersonation (sign in as another user, with a banner to stop), the matrix of who may open what (`@auth`, `@permission`), the global middleware from `lyn.json` and the built-in middleware.
-- **Database**: every table and its rows (columns that look like a password, token or secret are masked), the SQL Runner, the migrations (run the pending ones, roll back the last batch) and the queue (work, retry, forget). The SQL Runner only runs what reads: a statement that writes is refused unless you tick **Allow write queries**, and even a read runs in a read-only transaction that is rolled back (`PRAGMA query_only` on SQLite, `READ ONLY` on PostgreSQL and MySQL). It shows the first 200 rows.
+- **Database**: every table and its rows (columns that look like a password, token or secret are masked), the SQL Runner, the migrations (run the pending ones, roll back the last batch) and the queue (work, retry, forget). The SQL Runner only runs what reads: a statement that writes is refused unless you tick **Allow write queries**, and even a read runs in a read-only transaction that is rolled back (`PRAGMA query_only` on SQLite, `READ ONLY` on PostgreSQL and MySQL). It shows the first 200 rows. An app with several connections gets a list to choose from (see [below](#several-database-connections)).
+- **Activity**: live events, scheduled tasks and sent mail (see [below](#the-activity-tab)).
 - **UI Kit**: the built-in components (DataTable, Pagination, VirtualList, CrudPanel),
   the **Online Explorer** for component libraries on GitHub, with source, docs and live demos (default
   [lynjsx/python-components](https://github.com/lynjsx/python-components)), the CRUD generator (`lynpy make:crud`
   from a table), and bundle export and install. See
   [Built-in & Shareable UI Components](ui-components.md#4-the-ui-kit-tab-in-lyn-studio).
 - **Profiler**: the last requests and server-function calls with status, time, the SQL they ran, the user (and who impersonated them).
-- **Diagnostics** (`lynpy check`): each file's problems, with their line.
+- **Diagnostics** (`lynpy check`): every file that was checked, those with problems first, and each problem's line.
 - **Admin** in the topbar opens `/_lyn/admin`.
+
+No message of an error, statement or header that Studio shows has a password in it: the user and password of an address
+(`redis://app:S3cr/et@1@cache:6379`), `password=...`, and the values of the secret keys of your `.env` are replaced by dots.
+
+### The Activity tab
+
+**Live Hub** lists the channels that have a guard (`Live.channel("orders:{id}", ...)`) and those with events, and the last 50
+events with their payload. **Send** publishes a test event as `Live.notify()` does, so every page that follows the channel
+gets it; Studio says so when no guard matches the channel, which means that no page can follow it. Events of other
+processes are there only with a [shared transport](live.md#several-processes); without one the page says that it shows
+this process alone. Lyn doesn't count who follows a channel, and its events have no names.
+
+**Schedules** lists each task of `Schedule` with its expression, its time zone, when it runs next (within four years) and how
+its last run went, whether `lynpy schedule:work`, `schedule:run` or this page ran it. **Run now** runs one, due or not:
+
+- in a process of its own (`lynpy schedule:run`, with the same `lyn.json`), as from the scheduler: nobody is signed in, there is
+  no request, and a task that ends its process or crashes doesn't take the server along. What it prints is in the server's
+  log. The task has to be registered in the file that `"bootstrap"` in `lyn.json` names;
+- it doesn't count as this minute's run. `without_overlapping` is kept, and a second **Run now** of a task that still runs is
+  skipped;
+- Studio waits 30 seconds for the end, or 3 under a WSGI or ASGI server, whose only worker may be the one that waits. A
+  longer task goes on by itself, and its result is in the list later. A server that is stopped doesn't end it.
+
+**Sent Mail** lists the mails that the app handed to its driver, or couldn't, with every recipient, the headers, the text, and the
+HTML as it looks. The links of a mail are listed next to it to be copied: they don't work inside its picture, pictures from
+the web aren't loaded, and no script runs. Mail sent by `lynpy queue:work` is there too.
+
+#### What is kept for these pages
+
+The last 50 mails (8 MB in all, 256 KiB of each body, for 24 hours) and each task's last run are kept in `.lyn-cache/studio`,
+in files only your own account can read, so all worker processes and commands of the app show the same. (On Windows the
+folder has the access rules of the one around it.) Events are read from where they are already.
+
+Mails hold sign-in links and people's addresses, so nothing is kept
+
+- in production (`LYN_ENV` or `APP_ENV`);
+- in tests (`unittest`, `pytest`, `manage.py test`), where `Mail.fake()` keeps them for you;
+- by a script that is neither the app's server nor a `lynpy` command;
+- when nobody has used Studio for 24 hours, or on another computer than the one the server was started on (the folder may
+  have been copied to a server). What was kept is deleted when the 24 hours are over.
+
+Two containers of one app, a server and a worker, have a host name each, so the worker's mail isn't kept: give both the same
+`hostname:`.
+
+### Several database connections
+
+An app with more than one connection (`Db.register(..., name="reports")`) gets a list above the tables. Tables, rows, SQL and
+migrations are then those of the chosen one, and every heading and message names it. Studio counts the rows of the default
+connection only: another may be a warehouse with billions of them.
+
+**Run Migrations** and **Rollback** on another connection ask once more. While they run, that connection stands in for the default
+one, so a migration's `Schema.create(...)` makes its table there. The jobs in the queue are always the default connection's.
+
+A database that can't be reached shows the driver's reason, without the password. How long that takes is up to the function you
+register, so give it a limit: `psycopg.connect(..., connect_timeout=5)`, `pymysql.connect(..., connect_timeout=5)`.
 
 ### The Components tab: the component graph
 
@@ -142,10 +203,27 @@ The tabs:
    shows a working table in a frame: search, sort and tick rows in it. **+ Install** also records what you installed
    in `lyn-ui.lock.json`.
 
-Demos run component code on your machine, so each runs in a process of its own: without your app's environment
-variables, in a temporary folder, with no network, other programs or files outside that folder, for at most 10 seconds.
-Its page is shown in a sandboxed frame that can't reach Studio. A demo runs only when you click **Demo**. It is still
-somebody else's code: look at the source of one from a repository you don't know before you run it.
+### What a demo can do on your machine
+
+A demo is a stranger's Python code, and it runs on your machine when you click **Demo**. It runs in a process of its own, in an empty
+temporary folder, for at most 10 seconds, without your app's environment variables. What else holds depends on the system,
+because Python alone can't confine Python code: a check inside the interpreter (an audit hook here, or a list of allowed
+modules) stops the usual ways, not code written to get around it.
+
+| | Network, other programs | Writing files | Reading your files |
+| --- | --- | --- | --- |
+| **macOS** | refused by the system (`sandbox-exec`) | refused by the system | refused by the system, but for Python, Lyn, and the system's own files |
+| **Linux** on x86-64 or ARM64 | refused by the kernel (seccomp) | refused by the kernel | **only refused by Python's hook** |
+| Linux on other machines, or where the kernel or a container has no seccomp | only refused by Python's hook | only refused by Python's hook | only refused by Python's hook |
+| **Windows** | only refused by Python's hook | only refused by Python's hook | only refused by Python's hook |
+
+So on Linux a hostile demo that gets around the hook could read files of yours, and the page it makes could send them away; on
+Windows it could do what you can. Names of files, their size and their dates aren't secret on any of them.
+
+The page of a demo is shown in a sandboxed frame with an origin of its own (`Content-Security-Policy: sandbox allow-scripts`), so its
+JavaScript can't call Studio or your app, but it can reach the web. Look at the **Source** of a component
+from a repository you don't know before you run its demo, and before you install it: an installed component is part of your
+app, with all that your app may do.
 
 ## Application Admin Console (`/_lyn/admin`)
 

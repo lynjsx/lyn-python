@@ -17,6 +17,20 @@ Db.connect(":memory:")
 Db.connect("data/app.sqlite3", wal=True, foreign_keys=True)
 ```
 
+### More than one database
+
+```python
+Db.register(lambda: Db.Connection(native=psycopg.connect(Env.require("REPORTS_URL"), connect_timeout=5)),
+            name="reports", dialect="postgres")
+
+Db.connection("reports").query("SELECT * FROM visits")
+with Db.as_default("reports"):           # in this block, and this thread or task alone
+    Db.table("visits").count()
+```
+
+`dialect` (`"sqlite"`, `"postgres"` or `"mysql"`) tells [Lyn Studio](studio-lsp-testing.md#several-database-connections) what a
+connection is before anything has opened it.
+
 ## PostgreSQL and MySQL
 
 ```python

@@ -269,6 +269,7 @@ Schedule.cron("who", "* * * * *", lambda: note(repr(Auth.user())))
 Schedule.cron("open", "* * * * *", leaves_open)
 Schedule.cron("time", "* * * * *", lambda now: note(now.isoformat()), timezone="UTC")
 Schedule.cron("sends", "* * * * *", sends)
+Schedule.cron("about", "* * * * *", lambda: note(repr((os.getsid(0) == os.getpid(), os.fstat(0).st_rdev == os.stat(os.devnull).st_rdev, os.fstat(1).st_ino == os.fstat(2).st_ino))))
 """
 
 
@@ -319,6 +320,8 @@ class SchedulesTest(ActivityCase):
         self.assertIn("isn't a cron expression", tasks[0]["problem"])
         self.assertEqual((tasks[0]["nextRun"], tasks[3]["problem"]), (None, None))
         self.assertNotIn("S3cr", tasks[1]["problem"])
+        with patch.object(Schedule, "next_runs", side_effect=OverflowError):
+            self.assertEqual(self.tasks()["who"]["problem"], "OverflowError")
 
     def test_the_next_run(self) -> None:
         def following(expression: str, after: datetime) -> str | None:
@@ -449,12 +452,36 @@ class SchedulesTest(ActivityCase):
         with socket.create_server(("127.0.0.1", port)):  # (free at once, though the task still runs)
             self.assertTrue(self.tasks()["waits"]["running"])
 
+    @unittest.skipIf(os.name == "nt", "Windows has no sessions")
+    def test_what_its_process_has(self) -> None:
+        """A session of its own, nothing to read, and everything it prints where the server's errors go. It finds Lyn
+        though the server was started elsewhere, by a program that has it on its own path."""
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.folder())
+        with patch.dict(os.environ):
+            os.environ.pop("PYTHONPATH", None)
+            self.assertEqual(self.run_now("about")[1]["status"], "ran")
+        self.assertEqual(self.notes(), ["(True, True, True)"])
+
+    def test_nothing_is_left_of_a_long_one(self) -> None:
+        def answers() -> list[str]:
+            return [name for name in os.listdir(_fs.private_temp("task-runs")) if name.endswith(".json")]
+
+        for name in ("waits", "fine"):
+            with patch.object(task_runs, "WAIT", 0.0):
+                self.assertEqual(self.run_now(name)[1]["status"], "running")
+            self.assertEqual(len(answers()), 1)
+            self.write("go", "")
+            self.until(lambda: not answers())
+
     def test_a_process_that_can_not_be_started(self) -> None:
         for where, error in (("python", lambda: "/no/such/python"), ("private_temp", self.raises(PermissionError("somebody else's")))):
             with patch.object(task_runs, where, error):
                 out = self.run_now("fine")[1]
             self.assertEqual((out["ok"], out["status"]), (False, "failed"))
             self.assertRegex(out["error"], "The task's process can't be started: .*(No such file|somebody else's)")
+        self.assertEqual(os.listdir(_fs.private_temp("task-runs")), [])
 
     @staticmethod
     def raises(error: Exception) -> Any:
@@ -469,17 +496,18 @@ class SchedulesTest(ActivityCase):
 
     def test_a_result_that_nobody_waits_for(self) -> None:
         folder = _fs.private_temp("task-runs")
-        old, new, unused = os.path.join(folder, "0ld.json"), os.path.join(folder, "n3w.json"), os.path.join(folder, "0ld.lock")
-        for path in (old, new, unused):
+        old, new, unused, other = (os.path.join(folder, name) for name in ("0ld.json", "n3w.json", "0ld.lock", "other"))
+        for path in (old, new, unused, other):
             self.write(path, "{}")
             self.addCleanup(lambda p=path: os.path.exists(p) and os.remove(p))
         os.utime(old, (1, 1))
         os.utime(unused, (1, 1))
+        os.utime(other, (1, 1))
         gone = os.path.join(folder, "g0ne.json")
         os.symlink(os.path.join(self.root, "nothing"), gone)  # as one that another process removes at the same moment
         self.addCleanup(os.remove, gone)
         self.assertEqual(self.run_now("fine")[1]["status"], "ran")
-        self.assertEqual((os.path.exists(old), os.path.exists(new), os.path.exists(unused)), (False, True, False))
+        self.assertEqual([os.path.exists(path) for path in (old, new, unused, other)], [False, True, False, True])
         (used,) = [os.path.join(folder, name) for name in os.listdir(folder) if name.endswith(".lock")]
         os.utime(used, (1, 1))
         task_runs.child(self.root, self.write("run.json", json.dumps({"id": "0:fine"})))
@@ -503,6 +531,15 @@ class SchedulesTest(ActivityCase):
             if store is not None:
                 self.assertFalse(Cache.add("lyn:schedule:x", 1), "this process's own lock isn't that of the one that died")
 
+    def test_the_lock_of_a_task_that_ended_is_left_alone(self) -> None:
+        """It has given it back itself, and the one there now is another run's."""
+        Cache.use(Cache.FileStore(os.path.join(self.root, "cache")))
+        Cache.add("lyn:schedule:x", 1)
+        task_runs._taken_back(self.write("r.json", '{"lock": "lyn:schedule:x", "status": "ran"}'))
+        self.assertFalse(Cache.add("lyn:schedule:x", 1))
+        task_runs._taken_back(self.write("r.json", '{"lock": "lyn:schedule:x"}'))
+        self.assertTrue(Cache.add("lyn:schedule:x", 1))
+
     def test_a_lock_whose_store_is_down(self) -> None:
         Schedule.reset()
         ran = []
@@ -514,6 +551,8 @@ class SchedulesTest(ActivityCase):
 
     def test_the_python_that_runs_it(self) -> None:
         self.assertEqual(task_runs.python(), sys.executable)
+        with patch.object(sys, "executable", None):
+            self.assertTrue(os.path.isfile(task_runs.python()))
         with patch.object(sys, "executable", "/usr/sbin/uwsgi"):
             self.assertRegex(os.path.basename(task_runs.python()), "^python")
             self.assertTrue(os.path.isfile(task_runs.python()))
@@ -531,7 +570,7 @@ class SchedulesTest(ActivityCase):
             with patch.object(sys, "argv", ["lynpy"]):
                 self.assertEqual(Cli.run(["schedule:run", self.root, f"--studio={path}"]), 0)
             self.assertEqual(json.loads(self.read(path))["status"], wanted)
-        self.assertFalse(Db.connection().in_transaction())
+            self.assertFalse(Db.connection().in_transaction(), name)
         path = self.write("run.json", json.dumps({"id": "5:none"}))
         task_runs.child(self.root, path)
         self.assertEqual(json.loads(self.read(path))["status"], "failed")
@@ -577,6 +616,22 @@ class RunsKeptTest(ActivityCase):
         # A task that is gone is forgotten when another one ends
         store.run_ended(again, "failed", 1, "", ["b" * 40])
         self.assertEqual(store.runs(), {})
+
+    def test_its_lock_goes_with_it(self) -> None:
+        store = self.store()
+        for end in (lambda run: store.run_ended(run, "ran", 1, None, [self.KEY]), store.run_lost):
+            run = store.run_started(self.KEY)
+            other = os.dup(run.fd)  # as a program has it that the task started and that goes on
+            self.addCleanup(os.close, other)
+            path = run.file + "2"
+            os.link(run.file, path)
+            end(run)
+            with self.assertRaises(OSError):
+                os.fstat(run.fd)
+            with open(path, "rb+") as fh:
+                self.assertTrue(_fs.try_lock(fh.fileno()))
+            os.remove(path)
+        self.assertEqual((store.reason(None), store.reason("x")), ("The task failed", "x"))
 
     def test_the_newest_start_counts(self) -> None:
         store = self.store()
@@ -647,6 +702,29 @@ class RunsKeptTest(ActivityCase):
             store._marks()
             store.run_ended(run, "ran", 1, None, [self.KEY])
         self.assertEqual(store.runs(), {})
+
+    @unittest.skipUnless(os.path.isdir("/dev/fd"), "no list of open files")
+    def test_no_file_stays_open(self) -> None:
+        store = self.store()
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(3):
+            going = store.run_started("b" * 40)
+            store.run_lost(store.run_started("c" * 40))
+            store.run_ended(store.run_started(self.KEY), "ran", 1, None, [self.KEY])
+            store.runs()
+            store.run_ended(going, "ran", 1, None, [self.KEY])
+            with patch.object(activity_store, "try_lock", lambda fd, shared=False: False):
+                store.run_started(self.KEY)
+        self.assertEqual(len(os.listdir("/dev/fd")), before)
+
+    def test_two_readers_at_once(self) -> None:
+        """Each only asks whether the run's process has the lock: neither takes the other for it."""
+        store = self.store()
+        run = store.run_started(self.KEY)
+        store.run_lost(run)
+        with open(run.file, "rb+") as reader:
+            self.assertTrue(_fs.try_lock(reader.fileno(), shared=True))
+            self.assertFalse(store.runs()[self.KEY]["running"])
 
     def test_tasks_keep_their_key(self) -> None:
         Schedule.cron("a", "* * * * *", lambda: None)
@@ -802,8 +880,9 @@ class MailTest(ActivityCase):
         self.assertEqual((stat.S_IMODE(os.stat(self.studio_dir("mail")).st_mode), len(self.listed())), (0o700, 2))
         os.rename(self.studio_dir("mail"), self.studio_dir("mail2"))
         os.symlink(self.studio_dir("mail2"), self.studio_dir("mail"))
+        os.chmod(self.studio_dir("mail2"), 0o755)
         Mail.deliver(to="a@example.com", subject="x", text="y")
-        self.assertEqual(len(os.listdir(self.studio_dir("mail2"))), 2)
+        self.assertEqual((len(os.listdir(self.studio_dir("mail2"))), stat.S_IMODE(os.stat(self.studio_dir("mail2")).st_mode)), (2, 0o755))
 
     def test_what_is_never_kept(self) -> None:
         def send() -> None:
@@ -840,6 +919,34 @@ class MailTest(ActivityCase):
         send()
         self.assertEqual(kept(), 0)
 
+    def test_when_the_store_is_there(self) -> None:
+        store, on = ActivityStore._keep_in, self.studio_dir("on.json")
+        self.assertIs(ActivityStore.keeping(), store)
+        os.chmod(self.studio_dir(), 0o755)
+        self.assertIsNone(ActivityStore.keeping(), "others can look into it")
+        os.chmod(self.studio_dir(), 0o700)
+        soon = int(time.time()) + 86_400
+        for held, kept in (({"until": soon - 90_000}, None), ({"until": soon}, store), ({"until": soon, "machine": "another-machine"}, None)):
+            self.write(on, json.dumps({"machine": socket.gethostname(), **held}))
+            self.assertIs(ActivityStore.keeping(), kept, held)
+        # A folder that came from another machine a moment ago, or with a file that means nothing, is taken up at once
+        for held in ({"machine": "another-machine", "until": soon}, {"machine": socket.gethostname(), "until": "soon"}, {"machine": socket.gethostname(), "until": None}):
+            self.write(on, json.dumps(held))
+            store.renew()
+            self.assertIs(ActivityStore.keeping(), store, held)
+        for name in ("LYN_ENV", "APP_ENV"):
+            os.remove(on)
+            with patch.dict(os.environ, {name: "production"}):
+                store.renew()
+            self.assertFalse(os.path.exists(on), name)
+            store.renew()
+
+    def test_a_mail_with_one_kind_of_body(self) -> None:
+        Mail.deliver(to="a@example.com", subject="x", html="<p>x</p>")
+        self.assertIsNone(self.shown(self.listed()[0]["id"])["text"])
+        Mail.deliver(to="a@example.com", subject="x", text="y")
+        self.assertIsNone(self.shown(self.listed()[0]["id"])["html"])
+
     def test_studio_keeps_it_going(self) -> None:
         def until() -> int:
             return json.loads(self.read(self.studio_dir("on.json")))["until"]
@@ -860,9 +967,13 @@ class MailTest(ActivityCase):
         self.addCleanup(os.chmod, self.studio_dir("mail"), 0o700)
         Mail.deliver(to="a@example.com", subject="x", text="y")
         self.assertEqual(len(Mail.sent()), 1)
+        os.chmod(self.studio_dir("mail"), 0o700)
+        with patch.object(activity_store.os, "replace", side_effect=OSError("full")):
+            Mail.deliver(to="a@example.com", subject="x", text="y")
+        self.assertEqual(os.listdir(self.studio_dir("mail")), [])
         with patch.object(ActivityStore, "_folder", side_effect=RuntimeError):
             Mail.deliver(to="a@example.com", subject="x", text="y")
-        self.assertEqual((len(Mail.sent()), self.listed()), (2, []))
+        self.assertEqual((len(Mail.sent()), self.listed()), (3, []))
         with patch.object(activity_store, "is_private", lambda path: path.endswith("studio")):
             self.assertIsNone(ActivityStore._keep_in._folder("mail"))
 
@@ -924,7 +1035,7 @@ class MailTest(ActivityCase):
     def test_a_test_run_keeps_nothing(self) -> None:
         self.assertTrue(in_tests())
         ActivityStore.keep_in(self.root)
-        self.assertIsNone(ActivityStore.keeping())
+        self.assertIsNone(ActivityStore._keep_in)
         main = sys.modules["__main__"]
         for spec, argv, env, wanted in (
             ("unittest.__main__", ["x"], {}, True), ("pytest.__main__", ["x"], {}, True), (None, ["/venv/bin/pytest"], {}, True), (None, ["/venv/bin/py.test"], {}, True),
@@ -1012,6 +1123,8 @@ class LocksTest(DevtoolsCase):
     def test_a_folder_without_locks_keeps_no_runs(self) -> None:
         store = ActivityStore(self.root)
         with patch.object(activity_store, "try_lock", lambda fd: False):
+            self.assertIsNone(store.run_started("a" * 40))
+        with patch.object(activity_store.os, "open", ActivityRaises(OSError("full"))):
             self.assertIsNone(store.run_started("a" * 40))
         store.run_ended(None, "ran", 1, None, [])
         self.assertEqual([name for _, _, names in os.walk(self.root) for name in names if name.endswith(".run")], [])

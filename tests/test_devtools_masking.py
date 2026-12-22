@@ -122,6 +122,17 @@ class ColumnsTest(unittest.TestCase):
             ("DELETE FROM t WHERE password IS NOT ? AND replace(a, ?, ?) = ?", ["password", None, None, "a"]),
             ("SELECT $$ ? $$, $x$ ? $x$, ? WHERE [secret] = ?", [None, "secret"]),
             ("SELECT CASE WHEN secret = ? THEN ? ELSE ? END", ["secret", None, None]),
+            ("SELECT * FROM t WHERE n %s = ? AND b = ?", ["n", "b"]),
+            ("UPDATE t SET secret = ? || salt", ["secret"]),
+            ("SELECT * FROM t WHERE secret = ?1 LIMIT ?1", ["secret"]),
+            ("SELECT * FROM t WHERE token BETWEEN lower(?) AND ?", ["token", "token"]),
+            ("INSERT INTO t (a, secret) SELECT a, b FROM x WHERE n > 1 LIMIT ?", [None]),
+            ("SELECT * FROM u WHERE concat(secret, 'x') = ?", ["secret"]),
+            ("INSERT LOW_PRIORITY IGNORE INTO t (a, secret) VALUES (?, ?)", ["a", "secret"]),
+            ("WITH x AS (INSERT INTO t (a, secret) VALUES (?, ?) RETURNING a) SELECT * FROM x WHERE a = ?", ["a", "secret", "a"]),
+            ("INSERT INTO t (a, secret) (VALUES (?, ?))", ["*", "*"]),
+            ("INSERT INTO t (a, secret) VALUES ((?), ?)", ["a", "secret"]),
+            ("SELECT * FROM t WHERE (id, token) IN ((?, ?), (?, ?)) AND a = ?", ["*", "*", "*", "*", "a"]),
             (")))?", [None]), ("INSERT INTO t (a", []), ("INSERT INTO", []), ("data ->> ? = ?", [None, "data"]), ("", []),
         ):  # fmt: skip
             with self.subTest(sql):
