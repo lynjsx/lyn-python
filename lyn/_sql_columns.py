@@ -78,7 +78,7 @@ def placeholder_columns(sql: str) -> list[str | None]:
             found[number] = column if found.get(number) is None else found[number]
         elif text == "(" and kind == "mark":
             slots, tuple_columns = tuple_columns, None
-            if in_values and here is root:
+            if here is root and into is not None and (in_values or (here.column is None and _text(tokens, i).upper() in ("SELECT", "WITH"))):
                 slots = into
             levels.append(_Level(here.column, slots))
         elif text == ")" and kind == "mark" and len(levels) > 1:

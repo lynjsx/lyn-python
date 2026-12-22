@@ -53,9 +53,12 @@ def secrets(text: str) -> str:
     known |= {quote(v, safe="") for v in known}
     for value in sorted(known, key=len, reverse=True):
         text = text.replace(value, MASK)
-    if "://" in text and "@" in text:
-        text = _WORD_WITH_ADDRESS_RE.sub(_without_user, text)
-    return _PASSWORD_RE.sub(lambda m: m.group(1) + m.group(2) + MASK, text)
+    return _PASSWORD_RE.sub(lambda m: m.group(1) + m.group(2) + MASK, addresses(text))
+
+
+def addresses(text: str) -> str:
+    """`text` without the user and password of the addresses in it."""
+    return _WORD_WITH_ADDRESS_RE.sub(_without_user, text) if "://" in text and "@" in text else text
 
 
 def _without_user(word: re.Match[str]) -> str:

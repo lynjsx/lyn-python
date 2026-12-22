@@ -34,6 +34,7 @@ import uuid
 from typing import Any, Callable
 from urllib.parse import quote, unquote, urlsplit
 
+from . import _masking
 from ._masking import message
 from .activity_store import ActivityStore
 from ._sql_columns import ANY, placeholder_columns
@@ -186,7 +187,7 @@ class RequestProfiler:
             "queryCount": len(queries),
             "totalSqlMs": round(total_sql, 2),
             "queries": [self._redact_query(q, secrets_seen) for q in queries[:50]],
-            "error": self._scrub(error, secrets_seen) if error else error,
+            "error": _masking.secrets(self._scrub(error, secrets_seen)) if error else error,
         }
         with self._lock:
             self._entries.insert(0, entry)
@@ -314,10 +315,11 @@ class RequestProfiler:
 
     @staticmethod
     def _scrub(text: str, found: set[str]) -> str:
-        """`text` without the secrets seen in the request (not ones too short to be told from ordinary text)."""
+        """`text` without the secrets seen in the request (not ones too short to be told from ordinary text) and without
+        the passwords in addresses."""
         for secret in sorted((s for s in found if len(s) >= 4), key=len, reverse=True):
             text = text.replace(secret, MASK).replace(quote(secret, safe=""), MASK)
-        return text
+        return _masking.addresses(text)
 
     @classmethod
     def _scrub_value(cls, value: Any, found: set[str]) -> Any:

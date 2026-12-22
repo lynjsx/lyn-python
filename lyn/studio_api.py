@@ -409,12 +409,8 @@ class StudioApi:
         connection = self._connection_name(req.query.get("connection", ""))
         if not Db.has_connection(connection):
             return {"connected": False, "tables": []}
-        try:
-            conn = Db.connection(connection)
-            names = conn.tables()
-        except Exception as exc:
-            # A database that can't be reached: the page says it isn't connected, and why
-            return {"connected": False, "tables": [], "error": message(exc)}
+        conn = Db.connection(connection)  # one that can't be reached: the page shows the error
+        names = conn.tables()
         tables: list[dict[str, Any]] = []
         for name in names:
             try:

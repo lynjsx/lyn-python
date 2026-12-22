@@ -1,0 +1,281 @@
+"""What Studio and the console never show or link to: the password in an error's message, a value that goes to a column of
+passwords, an address of another site. And roles that are saved whole or not at all."""
+
+from __future__ import annotations
+
+import json
+import os
+import unittest
+from typing import Any
+from unittest.mock import patch
+
+from devtools_base import DevtoolsCase, Studio, call, data
+from test_devtools_studio import together
+from lyn import _masking
+from lyn import App, Auth, Cache, Db, LiveHub, Queue, Schedule
+from lyn._sql_columns import placeholder_columns
+from lyn.admin_panel import AdminPanel
+from lyn.db import Connection
+from lyn.env import Env
+from lyn.http.response import Response, is_external_url, shown_address, without_controls
+from lyn.permissions import Permissions
+from lyn.runtime.live_transports import RedisTransport
+from lyn.ui.registry import RemoteRegistry
+
+PASSWORD = "S3cr/et@1"
+ADDRESS = f"redis://app:{PASSWORD}@cache.internal:6379/0"
+SHOWN = "redis://••••••••@cache.internal:6379/0"
+
+
+class TextsTest(DevtoolsCase):
+    def test_what_is_hidden(self) -> None:
+        for text, wanted in (
+            (f"can't reach {ADDRESS}", f"can't reach {SHOWN}"),
+            (f"{ADDRESS}\n{ADDRESS}", f"{SHOWN}\n{SHOWN}"),
+            (f"('{ADDRESS}',)", f"('{SHOWN}',)"),
+            ("mysql+pymysql://root@db/x", "mysql+pymysql://••••••••@db/x"),
+            ("https://token@api.example/a?b=c@d", "https://••••••••@d"),  # (rather too much than half a password)
+            ("host=db password=hunter2 user=app", "host=db password=•••••••• user=app"), ("PASSWORD = 'a b c', x", "PASSWORD = ••••••••, x"), ('Pwd="a;b";x', "Pwd=••••••••;x"),
+            ("password='half", "password=••••••••"),
+            ("https://example.com/a", "https://example.com/a"), ("write to ann@example.com", "write to ann@example.com"), ("ann@example.com: see https://x.io", "ann@example.com: see https://x.io"),
+            ("no password given", "no password given"), ("", ""), ("a \ud800 b", "a \ufffd b"),
+        ):  # fmt: skip
+            with self.subTest(text):
+                self.assertEqual(_masking.message(text), wanted)
+
+    def test_settings_of_the_env_file(self) -> None:
+        self.write(".env", "MAIL_PASSWORD=pa ss/wörd\nAPP_KEY=abc\nAPP_NAME=Mailer\nDEEP_TOKEN=pa ss/wörd and more\n")
+        Env.load(os.path.join(self.root, ".env"))
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("MAIL_PASSWORD", "APP_KEY", "APP_NAME", "DEEP_TOKEN")])
+        self.assertEqual(_masking.message("Mailer: login pa ss/wörd refused"), "Mailer: login •••••••• refused")
+        self.assertEqual(_masking.message("token pa ss/wörd and more"), "token ••••••••")
+        self.assertEqual(_masking.message("GET /?p=pa%20ss%2Fw%C3%B6rd"), "GET /?p=••••••••")
+        self.assertEqual(_masking.message("abc"), "abc")  # (too short to be told from a word)
+
+    def test_lengths(self) -> None:
+        self.assertEqual(_masking.message("x" * 1000), "x" * 1000)
+        self.assertEqual(_masking.message("x" * 1001), "x" * 1000 + "…")
+        self.assertEqual(_masking.message("x" * 990 + " " + ADDRESS), "x" * 990 + " redis://•" + "…")
+        self.assertEqual(len(_masking.message("x " * 10_000_000)), 1001)
+        for text, most, wanted in (("abc", 3, ("abc", False)), ("abcd", 3, ("abc…", True)), ("éé", 3, ("é…", True)), ("éé", 4, ("éé", False)), ("\ud800b", 4, ("\ufffdb", False)), ("", 0, ("", False))):
+            self.assertEqual(_masking.start(text, most), wanted)
+
+    def test_everywhere_studio_says_what_went_wrong(self) -> None:
+        class Down:
+            prefix = "lyn:"
+
+            def __getattr__(self, name: str) -> Any:
+                def fail(*args: Any, **kwargs: Any) -> Any:
+                    raise ConnectionError(f"no answer from {ADDRESS}")
+
+                return fail
+
+        def job(payload: Any, job: Any) -> None:
+            job.progress(5, f"asking {ADDRESS}")
+            raise ConnectionError(f"no answer from {ADDRESS}")
+
+        st = Studio(self.app(files={"ui/api/x.lynpy": f'@route("/x")\ndef x():\n    raise ValueError({ADDRESS!r})\n'}))
+        Queue.define("mail", job, max_attempts=1)
+        Queue.dispatch("mail")
+        st.post("queue/work")
+        queue = st.get("queue")
+        self.assertEqual((queue["failed"][0]["error_message"], queue["progress"][0]["error"]), (f"no answer from {SHOWN}",) * 2)
+        Queue.define("again", job, max_attempts=2)
+        Queue.dispatch("again")
+        st.post("queue/work", {"maxJobs": 1})
+        self.assertEqual(st.get("queue")["jobs"][0]["lastError"], f"no answer from {SHOWN}")
+        Cache.use(Down())
+        LiveHub.use_transport(RedisTransport(Down()))
+        Db.register(lambda: Down().open())
+        self.assertEqual((st.get("cache")["error"], st.get("live")["error"]), (f"no answer from {SHOWN}",) * 2)
+        call(st.app, "GET", "/x")
+        answers = [st.ask("GET", action).body_string for action in ("queue", "cache", "live", "live/send", "overview", "db/tables", "db/connections", "db/rows?table=x", "migrations", "impersonation", "ui/catalog", "diagnostics", "schedules", "mail", "services", "profiler")]
+        for action, body in (("live/send", {"channel": "a"}), ("cache/flush", {}), ("cache/forget", {"key": "a"}), ("db/query", {"sql": "SELECT 1"}), ("db/query", {"sql": f"SELECT '{ADDRESS}'"}), ("migrations/run", {}), ("impersonation/start", {"id": 1})):
+            res = st.ask("POST", action, body)
+            self.assertGreaterEqual(res.status, 400, action)
+            answers.append(res.body_string)
+        for text in answers:
+            self.assertNotIn("S3cr", text)
+            self.assertNotIn("et@1", text)
+
+
+class ColumnsTest(unittest.TestCase):
+    def test_which_column_a_value_belongs_to(self) -> None:
+        for sql, wanted in (
+            ("INSERT INTO t (a, secret, b) VALUES (1, ?, ?)", ["secret", "b"]),
+            ("INSERT INTO t VALUES (?, ?)", ["*", "*"]),
+            ("insert or replace into main.t (a, `secret`) values (?, lower(?)), (?, ?)", ["a", "secret", "a", "secret"]),
+            ("INSERT INTO t AS x (a, secret) VALUES (coalesce(?, ?), ?) ON CONFLICT (a) DO UPDATE SET secret = ?, a = ? RETURNING *", ["a", "a", "secret", "secret", "a"]),
+            ("INSERT INTO t (a, secret) SELECT ?, ? FROM x WHERE token = ? AND b = ?", ["a", "secret", "token", "b"]),
+            ("INSERT INTO t SELECT ?, ? FROM x WHERE z = ?", ["*", "*", "z"]),
+            ("INSERT INTO t (SELECT ? LIMIT ?)", ["*", "*"]),
+            ("UPDATE users SET name = ?, password = COALESCE(?, password) WHERE id = ?", ["name", "password", "id"]),
+            ("SELECT * FROM u WHERE lower(email) = ? AND id IN (?, ?) LIMIT ? OFFSET ?", ["email", "id", "id", None, None]),
+            ("SELECT * FROM u WHERE token BETWEEN ? AND ? AND a LIKE ?", ["token", "token", "a"]),
+            ("SELECT * FROM u WHERE ? = password OR data->>'api_key' = ?", ["password", "api_key"]),
+            ('SELECT * FROM u WHERE "token"::text = ? AND CAST(secret AS TEXT) <> ?', ["token", "secret"]),
+            ("UPDATE t SET (a, secret) = (?, ?) WHERE x = ?", ["a", "secret", "x"]),
+            ("SELECT 'it''s ?' -- ? \n , ? /* ? */ FROM a WHERE b ?? 'x' AND token=?", [None, "token"]),
+            ("SELECT * FROM u WHERE a = %s AND secret = %s", ["a", "secret"]),
+            ("SELECT * FROM u WHERE secret = ?2 AND a = ?1", ["a", "secret"]),
+            ("INSERT INTO t (a) VALUES (?), (?, ?)", ["a", "a", "*"]),
+            ("DELETE FROM t WHERE password IS NOT ? AND replace(a, ?, ?) = ?", ["password", None, None, "a"]),
+            ("SELECT $$ ? $$, $x$ ? $x$, ? WHERE [secret] = ?", [None, "secret"]),
+            ("SELECT CASE WHEN secret = ? THEN ? ELSE ? END", ["secret", None, None]),
+            (")))?", [None]), ("INSERT INTO t (a", []), ("INSERT INTO", []), ("data ->> ? = ?", [None, "data"]), ("", []),
+        ):  # fmt: skip
+            with self.subTest(sql):
+                self.assertEqual(placeholder_columns(sql), wanted)
+
+
+class BindingsTest(DevtoolsCase):
+    PAGE = "from lyn import Db\n\n\ndef Index():\n    db = Db.connection()\n    db.execute({sql!r}, {params!r})\n    return <p>1</p>\n"
+
+    def shown(self, sql: str, params: list[Any]) -> list[Any]:
+        Db.connect(":memory:").execute("CREATE TABLE IF NOT EXISTS t (a, password, b)")
+        st = Studio(self.app(files={"ui/pages/index.lynpy": self.PAGE.format(sql=sql, params=params)}))
+        self.assertEqual(call(st.app, "GET", "/").status, 200)
+        return next(q["bindings"] for q in st.get("profiler")["entries"][0]["queries"] if q["sql"] == sql)
+
+    def test_secrets_in_statements_of_every_form(self) -> None:
+        for sql, params, wanted in (
+            ("UPDATE t SET a = ?, password = coalesce(?, password) WHERE b = ?", ["x", "hunter2", 5], ["x", "••••••••", 5]),
+            ("INSERT INTO t VALUES (?, ?, ?)", ["ann", b"hunter2", 5], ["••••••••", "••••••••", 5]),  # which is which isn't said
+            ("INSERT INTO t (a, password) SELECT ?, ?", ["ann", "hunter2"], ["ann", "••••••••"]),
+        ):
+            with self.subTest(sql):
+                self.assertEqual(self.shown(sql, params), wanted)
+
+    def test_one_that_was_read_otherwise_than_the_database_reads_it(self) -> None:
+        with patch("lyn.studio.placeholder_columns", lambda sql: ["a"]):
+            self.assertEqual(self.shown("INSERT INTO t (a, b) VALUES (?, ?)", ["ann", 5]), ["••••••••", 5])
+
+
+class AddressesTest(DevtoolsCase):
+    AWAY = ("//evil.example", "/\\evil.example", "\\\\evil.example", "\\/evil.example", "/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "\t//evil.example", "\x01//evil.example", "\x1f/\\evil.example",
+            "\0//evil.example", " //evil.example", "http:/evil.example", "http:evil.example", "HTTPS://evil.example", "\x02https://evil.example", "java\nscript:alert(1)", "data:text/html,x", "ht\ttp://evil.example")  # fmt: skip
+    HERE = ("/next?a=1", "next", "?a=1", "#a", "", "/a//b", "/\x01/evil.example", "/a:b", "./a:b", "/http://evil.example", "/é")
+
+    def test_redirects_stay_here(self) -> None:
+        for address in self.AWAY:
+            with self.subTest(address):
+                self.assertTrue(is_external_url(address))
+                with self.assertRaisesRegex(ValueError, "allow_external"):
+                    Response.redirect(address)
+        for address in self.HERE:
+            with self.subTest(address):
+                self.assertFalse(is_external_url(address))
+                self.assertNotRegex(Response.redirect(address).headers["location"], "[\r\n\0]")
+
+    def test_an_answer_with_one(self) -> None:
+        app = self.app(files={"ui/api/go.lynpy": "from lyn import Response, route\n\n\n@route('/go')\ndef go(to: str):\n    return Response.redirect(to)\n"})
+        from urllib.parse import quote
+
+        for address in self.AWAY:
+            res = call(app, "GET", f"/go?to={quote(address, safe='')}")
+            self.assertEqual((res.status, res.headers.get("location")), (500, None), address)
+        self.assertEqual(call(app, "GET", "/go?to=%2Fa%0D%0AX-A%3A%201").headers["location"], "/a%0D%0AX-A: 1")
+
+    def test_what_a_page_may_link_to(self) -> None:
+        for address in self.AWAY:
+            if not address.startswith("HTTPS://"):
+                self.assertIsNone(shown_address(address), address)
+        for address in ("/_lyn/studio", "http://localhost:9/x", "HTTPS://acme.example"):
+            self.assertEqual(shown_address(address), address)
+        for address in (None, "", 5, "studio", "http:///x", "https://a b", "/a b", "/a\x7f", "/\u0085"):
+            self.assertIsNone(shown_address(address), address)
+        self.assertEqual(without_controls("/a\t\x00\x7f\x85é b"), "/a%09%00%7F%C2%85é b")
+
+    def test_links_from_a_component_library(self) -> None:
+        for url, kept in (("https://acme.example/a", True), ("http://acme.example", True), ("https:///x", False), ("https://.x", False), ("javascript:alert(1)", False), ("https://a\nb", False), ("/a", False), ("https://a/\x01", False)):
+            self.assertEqual(RemoteRegistry.sanitize_http_url(url), url if kept else None, url)
+
+    def test_the_consoles_own_addresses(self) -> None:
+        project = self.app().project
+
+        def prefix_of(given: str) -> str:
+            return AdminPanel(project, prefix=given).prefix
+
+        self.assertEqual(prefix_of("//evil.example"), "/evil.example")
+        for prefix in ("/\\evil.example", "/a\nb", "/a b", "/\t/evil.example"):
+            with self.assertRaisesRegex(ValueError, "must be a path of this site"):
+                prefix_of(prefix)
+        self.assertEqual((prefix_of("console/"), prefix_of("/")), ("/console", "/_lyn/admin"))
+        for given, wanted in (("javascript:alert(1)", None), ("//evil.example", None), ("/_lyn/studio", "/_lyn/studio"), ("http://localhost:9/", "http://localhost:9/")):
+            app = self.app()
+            app.admin()
+            app._admin.studio_url = given
+            schema = data(call(app, "GET", "/_lyn/admin/api/schema", {"x-lyn-admin": "1"}))
+            self.assertEqual(schema["studioUrl"], wanted, given)
+
+    def test_what_the_consoles_schema_says_of_a_route(self) -> None:
+        app = self.app(files={"ui/api/a.lynpy": (
+            'from lyn import route, admin\n\n\n@route("/users/:id/{more}")\n@admin("Users", type="table")\ndef users(id: int, more: str):\n    return []\n\n\n'
+            '@route("/all")\n@admin("Users", type="table")\ndef everybody():\n    return []\n\n\n'
+            '@route("/none")\n@admin("Users", type="table", auto_load=False)\ndef nobody():\n    return []\n\n\n'
+            '@route("/pay", method="POST")\n@admin("Users", type="form", auto_load=True)\ndef pay():\n    return {}\n'
+        )})  # fmt: skip
+        app.admin()
+        items = {i["path"]: i for i in data(call(app, "GET", "/_lyn/admin/api/schema", {"x-lyn-admin": "1"}))["items"]}
+        self.assertEqual({"/users/{id}/{more}", "/all", "/none", "/pay"}, set(items))
+        self.assertEqual({k: v["autoLoad"] for k, v in items.items()}, {"/users/{id}/{more}": False, "/all": True, "/none": False, "/pay": False})
+
+
+class RolesTest(DevtoolsCase):
+    """A change of roles or groups happens as a whole or not at all."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.users(("Root", "admin"), ("Mia", "member"))
+        self.role = Permissions.create_role("Desk", permissions=["tickets.read", "tickets.write"])
+
+    def state(self) -> str:
+        return json.dumps([Permissions.list_roles(), Permissions.list_user_groups()], sort_keys=True)
+
+    def test_one_that_breaks_off_leaves_nothing(self) -> None:
+        group = Permissions.create_user_group("Night", role_ids=[self.role["id"]], member_ids=[1])
+        before = self.state()
+        execute = Connection.execute
+        left = [0]
+
+        def breaks(conn: Any, sql: str, params: Any = ()) -> Any:
+            if sql.lstrip().upper().startswith(("INSERT", "DELETE", "UPDATE")):
+                left[0] -= 1
+                if left[0] < 0:
+                    raise OSError("disk full")
+            return execute(conn, sql, params)
+
+        rid, gid = self.role["id"], group["id"]
+        for name, change, writes in (
+            ("create_role", lambda: Permissions.create_role("New", permissions=["a.b", "a.c"]), 3), ("update_role", lambda: Permissions.update_role(rid, name="Other", permissions=["x.y"]), 3),
+            ("delete_role", lambda: Permissions.delete_role(rid), 3), ("create_user_group", lambda: Permissions.create_user_group("New", role_ids=[rid], member_ids=[2]), 3),
+            ("update_user_group", lambda: Permissions.update_user_group(gid, name="Other", role_ids=[], member_ids=[2]), 3), ("delete_user_group", lambda: Permissions.delete_user_group(gid), 2),
+            ("set_user_roles", lambda: Permissions.set_user_roles(2, [rid]), 2),
+        ):  # fmt: skip
+            for after in range(1, writes):
+                left[0] = after
+                with self.subTest(name, after=after), patch.object(Connection, "execute", breaks), patch.object(Connection, "insert", lambda c, sql, params=(): breaks(c, sql, params)), \
+                        patch.object(Connection, "execute_rowcount", lambda c, sql, params=(): breaks(c, sql, params)), self.assertRaises(OSError):  # fmt: skip
+                    change()
+                self.assertEqual(self.state(), before, f"{name} after {after}")
+        self.assertEqual(Permissions.roles_for_user({"id": 2}) if hasattr(Permissions, "roles_for_user") else [], [])
+
+    def test_a_role_nobody_made(self) -> None:
+        before = self.state()
+        for change in (lambda: Permissions.create_user_group("New", role_ids=[self.role["id"], 999]), lambda: Permissions.set_user_roles(2, [999]), lambda: Permissions.set_role_permissions(999, ["a.b"])):
+            with self.assertRaisesRegex(ValueError, "Role #999 not found."):
+                change()
+        self.assertEqual(self.state(), before)
+
+    def test_two_saves_at_once(self) -> None:
+        def save(keys: list[str]) -> Any:
+            return Permissions.update_role(self.role["id"], name="Desk", permissions=keys)
+
+        a, b = [f"a.p{n}" for n in range(20)], [f"b.p{n}" for n in range(20)]
+        out = together(*[lambda keys=keys: save(keys) for keys in (a, b) * 3])
+        self.assertFalse([o for o in out if isinstance(o, Exception)], out)
+        self.assertIn(sorted(Permissions.get_role(self.role["id"])["permissions"]), (sorted(a), sorted(b)))
+
+
+if __name__ == "__main__":
+    unittest.main()

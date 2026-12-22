@@ -55,7 +55,7 @@ class StudioCase(DevtoolsCase):
 class BodiesTest(StudioCase):
     ACTIONS = ("env/reveal", "impersonation/start", "impersonation/stop", "db/query", "migrations/run", "migrations/rollback", "queue/work",
                "queue/retry", "queue/forget", "cache/forget", "cache/flush", "profiler/clear", "ui/add", "ui/crud", "ui/export", "ui/install",
-               "ui/remote/install")  # fmt: skip
+               "ui/remote/install", "live/send", "schedules/run", "mail/clear")  # fmt: skip
 
     def test_no_body_is_an_answer_not_a_crash(self) -> None:
         st = self.studio()
@@ -142,7 +142,7 @@ class DatabaseTest(StudioCase):
             raise ConnectionError("no such host")
 
         Db.register(broken)
-        self.assertEqual((st.get("db/tables")["connected"], st.get("db/tables")["error"]), (False, "no such host"))
+        self.assertEqual((st.ask("GET", "db/tables").status, st.get("db/tables")), (500, {"error": "no such host"}))
         self.assertEqual(st.get("overview")["dbDriver"], None)
         self.assertEqual(st.get("ui/catalog")["tables"], [])
 
