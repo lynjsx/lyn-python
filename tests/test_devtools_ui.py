@@ -427,20 +427,30 @@ class DemoTest(UiCase):
 
     @unittest.skipIf(os.name == "nt", "process groups")
     def test_what_it_started_goes_with_it(self) -> None:
-        """Were a demo to get a child of its own past the hook, the whole group is killed."""
-        pids = os.path.join(self.folder(), "pid")
-        script = f"import os, time\npid = os.fork()\nif pid == 0:\n    time.sleep(60)\nopen({pids!r}, 'w').write(str(pid))\ntime.sleep(60)\n"
-        with patch.object(ui_studio, "_demo_command", lambda folder: [sys.executable, "-I", "-c", script]), patch.object(ui_studio, "DEMO_SECONDS", 2):
-            self.assertIn("longer than", self.run_demo("pass"))
-        pid = int(open(pids).read())
-        for _ in range(50):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.1)
-        os.kill(pid, signal.SIGKILL)
-        self.fail("the demo's child is still there")
+        """Were a demo to get a child of its own past the hook, the whole group is killed; and one that even left the
+        group doesn't keep the server waiting."""
+        for leaves in (False, True):
+            pids = os.path.join(self.folder(), "pid")
+            script = (f"import os, time\npid = os.fork()\nif pid == 0:\n    {'os.setsid()' if leaves else 'pass'}\n    time.sleep(30)\n    os._exit(0)\n"
+                      f"open({pids!r}, 'w').write(str(pid))\ntime.sleep(30)\n")  # fmt: skip
+            started = time.monotonic()
+            with patch.object(ui_studio, "_demo_command", lambda folder, script=script: [sys.executable, "-I", "-c", script]), patch.object(ui_studio, "DEMO_SECONDS", 2):
+                self.assertIn("longer than", self.run_demo("pass"))
+            self.assertLess(time.monotonic() - started, 15)
+            with open(pids) as fh:
+                pid = int(fh.read())
+            self.assertGreater(pid, 1)
+            alive = True
+            for _ in range(1 if leaves else 50):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.1)
+            if alive:
+                os.kill(pid, signal.SIGKILL)
+            self.assertEqual(alive, leaves)
 
     def test_a_page_that_is_too_big(self) -> None:
         self.assertIn("bigger than 2 MB", self.run_demo("out = 'x' * 3_000_000"))

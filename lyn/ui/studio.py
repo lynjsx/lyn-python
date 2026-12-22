@@ -91,8 +91,8 @@ def _run_demo(folder: str) -> str:
         _kill_group(proc)
         proc.wait()
         reader.join(1)
-        if proc.stdout is not None:
-            proc.stdout.close()
+        if proc.stdout is not None and not reader.is_alive():
+            proc.stdout.close()  # (it would wait for the reader, as long as something that left the group holds the pipe)
     if late:
         raise UiError(f"The demo took longer than {DEMO_SECONDS} seconds and was stopped")
     out = got[0] if got else b""
