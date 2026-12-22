@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -128,7 +129,8 @@ class NewTest(DevtoolsCase):
         for preset in PRESETS:
             Db.reset()
             root = os.path.join(self.root, f"my {preset} é's app")
-            self.lynpy("new", root, f"--preset={preset}")
+            said = self.lynpy("new", root, f"--preset={preset}")
+            self.assertEqual(shlex.split(said.split("Run: ")[1]), ["lynpy", "serve", root])  # to copy into a shell
             self.assertIn("No problems", self.lynpy("check", root))
             self.lynpy("migrate", root)
             app = App.from_config(root, hot=True)

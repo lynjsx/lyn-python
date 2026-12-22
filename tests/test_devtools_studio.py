@@ -110,9 +110,14 @@ class BodiesTest(StudioCase):
                 with self.subTest(action, body=body):
                     res = st.ask("GET" if body is None else "POST", action, body)
                     self.assertEqual((res.status, isinstance(data(res).get("error"), str)), (status, True), res.body_string)
-        for body in ("[]", "[1]", "null", '"text"', "5", "true"):
-            with self.subTest(body):
-                self.assertEqual(st.post("queue/retry", body.encode()), (400, {"error": "Send a JSON object"}))
+        for action in self.ACTIONS:  # those that take no fields too
+            for body in ("[]", "[1]", "null", '"text"', "5", "true"):
+                with self.subTest(action, body=body):
+                    self.assertEqual(st.post(action, body.encode()), (400, {"error": "Send a JSON object"}))
+            for body in (b"{bad", b"\xff\xfe", b"[" * 70 + b"]" * 70, b"{\"a\": NaN}"):
+                with self.subTest(action, body=body):
+                    status, out = st.post(action, body)
+                    self.assertEqual((status, out["error"].startswith("Invalid JSON payload")), (400, True), out)
         self.assertEqual(st.post("queue/work", b" ")[0], 200)
         self.assertEqual(Db.table("users").count(), 1)
 

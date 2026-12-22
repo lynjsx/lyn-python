@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import signal
 import sys
 import threading
@@ -178,8 +179,8 @@ class Cli:
                 raise UsageError(f"Can't write {path}: {exc.strerror}") from exc
         print(f"Created lyn-python app in {target} (the layout: docs/project-structure.md)")
         if preset == "saas":
-            print(f"Make its tables: lynpy migrate {pos[0]}")
-        print(f"Run: lynpy serve {pos[0]}")
+            print(f"Make its tables: lynpy migrate {shlex.quote(pos[0])}")
+        print(f"Run: lynpy serve {shlex.quote(pos[0])}")
         return 0
 
     @staticmethod

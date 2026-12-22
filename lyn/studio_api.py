@@ -78,9 +78,8 @@ class _Fields:
     makes of it (str() of a list is a name nobody typed)."""
 
     def __init__(self, req: Request) -> None:
-        self.fields = req.json if req.body.strip() else {}
-        if not isinstance(self.fields, dict):
-            raise StudioError("Send a JSON object", 400)
+        # (Studio._api refuses a body that is something other than an object)
+        self.fields: dict[str, Any] = req.json if req.body.strip() else {}
 
     def text(self, key: str) -> str:
         """Text (or a number, as text); "" when it is missing or null."""

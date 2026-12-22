@@ -658,6 +658,8 @@ class Studio:
         if refused is not None:
             return refused
         try:
+            if kind == self.MUTATION and req.body.strip() and not isinstance(req.json, dict):
+                raise StudioError("Send a JSON object", 400)
             out = fn(req)
         except StudioError as exc:
             return _err(str(exc), exc.status)
