@@ -18,6 +18,7 @@ The answer is one line of JSON on the standard output: {"html"} or {"error"}.
 from __future__ import annotations
 
 import html
+import importlib.util
 import json
 import os
 import re
@@ -194,6 +195,10 @@ def main(root: str, folder: str, *, writes: bool = False) -> None:
     os.dup2(2, 1)
     _limits((16 << 20) if writes else 0)
     sys.path.insert(0, root)
+    if (made := importlib.util.spec_from_file_location("lyn", os.path.join(root, "lyn", "__init__.py"))) and made.loader:
+        # Not found through the path: that lists the folder Lyn is in, which Linux refuses here
+        sys.modules["lyn"] = package = importlib.util.module_from_spec(made)
+        made.loader.exec_module(package)
     import lyn.http.app  # noqa: F401 (before the folder of an app that vendors lyn stops being readable)
     from lyn.runtime.browser_runtime import DIST_DIR  # in a checkout of Lyn it isn't in the package's folder
 
