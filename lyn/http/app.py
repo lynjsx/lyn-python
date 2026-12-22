@@ -596,7 +596,8 @@ class App:
                 from ..admin_panel import AdminPanel
 
                 self.project.boot()  # it looks the account up, and the bootstrap connects the database
-                user = AdminPanel.decode_session(adm_tok)
+                quick = self._admin is not None and self._admin._is_local_dev_quick_login_allowed(req)
+                user = AdminPanel.decode_session(adm_tok, quick=quick)
         if user is None:
             user = Auth.user()
         if req.user is None and user is not None:

@@ -493,7 +493,8 @@ class HardeningRound2Test(unittest.TestCase):
         res = call(app, "POST", "/_lyn/admin/api/dev-login", ADMIN_HDRS, json.dumps({"id": 1}))
         self.assertEqual(res.status, 200, res.body_string)
         token = res.headers["set-cookie"].split(";", 1)[0].split("=", 1)[1]
-        self.assertEqual(AdminPanel.decode_session(token)["email"], "root@x.io")
+        self.assertEqual(AdminPanel.decode_session(token, quick=True)["email"], "root@x.io")
+        self.assertIsNone(AdminPanel.decode_session(token))
         Auth.set_secret(Auth.secret())
         os.environ["LYN_ENV"] = "production"
         self.assertIsNone(AdminPanel.decode_session(token))
@@ -755,6 +756,9 @@ class HardeningRound2Test(unittest.TestCase):
         evil = {**ADMIN_HDRS, "host": "evil.example", "origin": "http://evil.example", "sec-fetch-site": "same-origin"}
         self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", evil, json.dumps({"id": 1})).status, 403)
         self.assertNotIn("root@x.io", call(app, "GET", "/_lyn/admin/login", {"host": "evil.example"}).body_string)
+        # With a password set there is no quick sign-in at all
+        self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", ADMIN_HDRS, json.dumps({"id": 1})).status, 403)
+        del os.environ["LYN_ADMIN_PASSWORD"]
         self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", ADMIN_HDRS, json.dumps({"id": 1})).status, 200)
 
     def test_h53_login_in_a_host_app_view_is_for_that_request(self) -> None:

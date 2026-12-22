@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .app import App
-from .request import PayloadTooLarge, Request
+from .request import PayloadTooLarge, Request, add_header
 from .response import Response
 
 
@@ -42,6 +42,11 @@ class _LynHTTPServer(ThreadingHTTPServer):
         except (ImportError, OSError, ValueError):
             return self.max_connections
         return max(1, min(self.max_connections, soft // 2)) if soft > 0 else self.max_connections
+
+    def verify_request(self, request: Any, client_address: Any) -> bool:
+        """False drops the connection: one without an address (the system may give none for a connection that was
+        reset before it was accepted) comes from nobody knows where. Its request must not be carried out either."""
+        return bool(client_address and client_address[0])
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._slots.acquire(blocking=False):
@@ -278,13 +283,15 @@ class DevServer:
                     self.close_connection = True
                 else:
                     body = self._read_body(length)
-                    hdrs = {k.lower(): v for k, v in self.headers.items()}
+                    hdrs: dict[str, str] = {}
+                    for k, v in self.headers.items():
+                        add_header(hdrs, k, v)
                     req = Request.build(
                         method=self.command,
                         path=self.path,
                         headers=hdrs,
                         body=body,
-                        remote_ip=self.client_address[0] if self.client_address else "127.0.0.1",
+                        remote_ip=self.client_address[0],
                     )
                     if (
                         req.method == "GET"
@@ -346,10 +353,12 @@ class DevServer:
         if not self.quiet:
             cfg = self.app.project.config
             print(f"lyn-python dev server listening on http://{self.host}:{actual_port}")
+            # They are for this computer, at a name of it, also when the server listens on every address
+            here = f"http://{'localhost' if self.host in ('', '0.0.0.0', '::') else self.host}:{actual_port}"
             if cfg.studio_enabled():
-                print(f"Lyn Studio UI: http://{self.host}:{actual_port}{cfg.studio_path}")
+                print(f"Lyn Studio UI: {here}{cfg.studio_path}")
             if getattr(self.app, "_admin", None) is not None:
-                print(f"Lyn Admin UI:  http://{self.host}:{actual_port}{self.app._admin.prefix}")
+                print(f"Lyn Admin UI:  {here}{self.app._admin.prefix}")
 
         if background:
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

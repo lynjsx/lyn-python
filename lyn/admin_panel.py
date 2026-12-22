@@ -33,7 +33,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from ._net import rate_limit_address
+from ._net import host_name, is_local_host, is_local_visitor, is_loopback, rate_limit_address, remote_header
 from .admin import Admin
 from .auth import Auth
 from .cache import Cache
@@ -48,10 +48,6 @@ from .runtime.server_registry import check_auth, check_permissions, declared_gua
 
 _ADMIN_ROLES = frozenset({"admin", "super", "superadmin", "super_admin", "owner"})
 log = logging.getLogger("lyn")
-
-_LOOPBACK_STRINGS = frozenset({"127.0.0.1", "::1", "localhost"})
-# Headers a reverse proxy adds: the localhost-only dev console never answers through one.
-_PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
 
 
 class _LoginLimiter:
@@ -194,18 +190,20 @@ class AdminPanel:
 
     @classmethod
     def encode_session(cls, user: dict[str, Any], *, ttl: int = 86_400, source: dict[str, Any] | None = None) -> str:
-        """`source` names the credential the login used (see `_credential`): the session ends when it changes."""
+        """`source` names the credential the login used (see `_credential`): the session ends when it changes. Without
+        one, the app itself vouched for the user (`authenticate`)."""
         now = time.time()
         data = {"user": user, "_exp": int(now) + int(ttl), "_iat": now, "_sid": secrets.token_hex(16)}
-        if source is not None:
-            data["src"] = source
+        data["src"] = source if source is not None else {"kind": "app"}
         raw = json.dumps(data, separators=(",", ":"), default=str).encode("utf-8")
         b64 = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
         sig = hmac.new(Auth.derived_key("admin_session"), b64.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{b64}.{sig}"
 
     @classmethod
-    def decode_session(cls, token: str | None) -> dict[str, Any] | None:
+    def decode_session(cls, token: str | None, *, quick: bool = False) -> dict[str, Any] | None:
+        """The user of a session token. `quick`: also of one from the quick sign-in, which is only for requests that
+        could sign in that way themselves."""
         if not token or "." not in str(token):
             return None
         try:
@@ -226,7 +224,7 @@ class AdminPanel:
             user = parsed.get("user")
             if not isinstance(user, dict) or Auth.is_cut_off(user.get("id"), parsed.get("_iat")):
                 return None
-            return user if parsed.get("src") is None else cls._recheck(user, parsed["src"])
+            return cls._recheck(user, parsed.get("src"), quick)
         except LynError:
             raise
         except Exception:
@@ -264,15 +262,17 @@ class AdminPanel:
         return cls._credential("db", cls._stored_password(dict(fresh)), col=id_col, id=row[id_col], **extra)
 
     @classmethod
-    def _recheck(cls, user: dict[str, Any], source: Any) -> dict[str, Any] | None:
+    def _recheck(cls, user: dict[str, Any], source: Any, quick: bool = False) -> dict[str, Any] | None:
         """The session's user as of now, or None when the account is gone or its password has changed since. A role
         taken away in the database counts at the next request, not when the session ends a day later."""
         if not isinstance(source, dict):
-            return None
+            return None  # an older one that doesn't say how it was made: maybe without a password
+        if source.get("kind") == "app":
+            return user
         if source.get("kind") == "env":
             same = hmac.compare_digest(cls._env_credential()["mark"], str(source.get("mark")))
             return user if same and cls.has_env_credentials() else None
-        if source.get("kind") != "db" or (source.get("dev") and Env.is_production()):
+        if source.get("kind") != "db" or (source.get("dev") and not quick):
             return None
         row = Db.table(Auth.table_name()).where(str(source["col"]), source["id"]).first()
         if row is None:
@@ -289,14 +289,6 @@ class AdminPanel:
             return False
         Auth.revoke_sid(sid, exp)
         return True
-
-    @staticmethod
-    def _dev_peer_ok(request: Request, raw_peer: str | None) -> bool:
-        """The localhost-only dev mode: a loopback socket peer, reached directly (no reverse proxy in between)."""
-        peer = raw_peer if raw_peer is not None else request.remote_ip
-        if not AdminPanel._is_loopback_ip(peer):
-            return False
-        return not any(request.header(h) for h in _PROXY_HEADERS)
 
     @classmethod
     def session_cookie(cls, token: str, *, secure: bool = False, clear: bool = False) -> str:
@@ -327,16 +319,9 @@ class AdminPanel:
             and self.authenticate is None
             and not self.has_env_credentials()
         ):
-            if not self._dev_peer_ok(request, raw_peer):
-                return self._with_security_headers(
-                    Response.json(
-                        {
-                            "ok": False,
-                            "error": "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured",
-                        },
-                        status=403,
-                    )
-                )
+            refused = self._local_only_error(request, raw_peer)
+            if refused is not None:
+                return self._with_security_headers(refused)
 
         # Built-in login page and auth endpoints (accessible before admin session exists)
         if sub == "/login":
@@ -1300,15 +1285,7 @@ class AdminPanel:
             return None
 
         if self.allow_loopback_dev:
-            if not self._dev_peer_ok(request, raw_peer):
-                return Response.json(
-                    {
-                        "ok": False,
-                        "error": "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured",
-                    },
-                    status=403,
-                )
-            return None
+            return self._local_only_error(request, raw_peer)
 
         return Response.json({"ok": False, "error": "Forbidden"}, status=403)
 
@@ -1347,7 +1324,7 @@ class AdminPanel:
         tok = request.cookies.get(self.COOKIE_NAME)
         if not tok:
             return None
-        return self.decode_session(tok)
+        return self.decode_session(tok, quick=self._is_local_dev_quick_login_allowed(request))
 
     def _active_non_admin_user(self, request: Request) -> dict[str, Any] | None:
         u = request.user
@@ -1552,30 +1529,33 @@ class AdminPanel:
                 status=403,
             )
 
+        source = self._db_credential(picked, dev=True)
+        if source is None:  # deleted this moment: never a session without the quick sign-in's mark
+            return Response.json({"ok": False, "error": "Admin account not found"}, status=403)
         Auth.login(picked)
         user = self._normalize_user(picked) or {"id": target_id, "role": "admin"}
         Auth.clear_cache()
-        token = self.encode_session(user, source=self._db_credential(picked, dev=True))
+        token = self.encode_session(user, source=source)
         cookie = self.session_cookie(token, secure=request.is_secure or Env.is_production())
         return Response.json({"ok": True, "user": user}, status=200, headers={"set-cookie": cookie})
 
-    def _is_local_dev_quick_login_allowed(self, request: Request, raw_peer: str | None) -> bool:
-        if not self.allow_loopback_dev:
-            return False
-        if Env.is_production():
-            return False
-        # Whatever else guards the console: a website whose name resolves to 127.0.0.1 is on localhost too.
-        # (Browsers always send a Host.)
-        host = request.header("host").strip()
-        if host and not self._is_local_host_name(host):
-            return False
-        return self._dev_peer_ok(request, raw_peer)
+    def _is_local_dev_quick_login_allowed(self, request: Request, raw_peer: str | None = None) -> bool:
+        """Signing in without a password: only in the dev console that nothing else protects, for a browser at this
+        computer that opened it as localhost. A name that was merely allowed (LYN_ADMIN_HOSTS) doesn't do: it may be
+        a tunnel's, or a website whose name resolves to 127.0.0.1."""
+        return self._asks_for_this_computer(request) and self._is_unguarded_developer(request, raw_peer)
 
-    def _is_local_host_name(self, raw: str) -> bool:
-        name = self._host_name(raw)
-        return name is not None and (
-            name == "localhost" or name.endswith(".localhost") or self._is_valid_ip(name) or name in self._allowed_host_names()
-        )
+    @staticmethod
+    def _asks_for_this_computer(request: Request) -> bool:
+        host = request.header("host").strip()  # (every browser and tunnel sends one)
+        return not host or is_local_host(host)
+
+    def _is_unguarded_developer(self, request: Request, raw_peer: str | None) -> bool:
+        if not self.allow_loopback_dev or Env.is_production():
+            return False
+        if self.guard is not None or self.ability is not None or self.authenticate is not None or self.has_env_credentials():
+            return False
+        return is_local_visitor(request, raw_peer)
 
     def _dev_admin_accounts(self, request: Request, raw_peer: str | None) -> list[dict[str, Any]]:
         if not self._is_local_dev_quick_login_allowed(request, raw_peer):
@@ -1600,6 +1580,17 @@ class AdminPanel:
     # -------------------------------------------------------------------------
     # Security & Host Checks
 
+    @staticmethod
+    def _local_only_error(request: Request, raw_peer: str | None) -> Response | None:
+        """The console of an app without a way to sign in is for the developer at this computer."""
+        if is_local_visitor(request, raw_peer):
+            return None
+        error = "Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured"
+        forwarded = remote_header(request.headers, through_server=request.through_server)
+        if forwarded and is_loopback(request.remote_ip if raw_peer is None else raw_peer):
+            error += f" (this request came through a proxy or tunnel, {forwarded})"
+        return Response.json({"ok": False, "error": error}, status=403)
+
     def _require_admin_call(self, request: Request) -> Response | None:
         if request.header(self.HEADER) != "1":
             return Response.json({"ok": False, "error": f"Missing {self.HEADER} header"}, status=403)
@@ -1616,18 +1607,17 @@ class AdminPanel:
 
     def _host_error(self, request: Request) -> Response | None:
         allowed = self._allowed_host_names()
-        guarded = (
-            self.guard is not None
-            or self.ability is not None
-            or self.authenticate is not None
-            or self.has_env_credentials()
-        )
+        guarded = self.guard is not None or self.ability is not None or self.authenticate is not None
+        if not guarded and self.has_env_credentials():
+            # A password in .env protects a deployed console under any name. It doesn't make the developer's own server
+            # one that answers to every name (DNS rebinding, tunnels)
+            guarded = Env.is_production() or not self.project.config.hot_reload
         if guarded and not allowed:
             return None
         raw = request.header("host").strip()
         if not raw:
             return None
-        name = self._host_name(raw)
+        name = host_name(raw)
         if name is not None and name in allowed:
             return None
         if name is not None and not guarded and (
@@ -1650,7 +1640,7 @@ class AdminPanel:
             raw_list.extend(env_val.split(","))
         names: list[str] = []
         for h in raw_list:
-            nm = self._host_name(h)
+            nm = host_name(h)
             if nm and nm not in names:
                 names.append(nm)
         return names
@@ -1677,36 +1667,10 @@ class AdminPanel:
         return v.strip() if isinstance(v, str) and v.strip() else None
 
     @staticmethod
-    def _host_name(host: str) -> str | None:
-        h = str(host or "").strip().lower()
-        if not h:
-            return None
-        if h.startswith("["):
-            end = h.find("]")
-            return None if end <= 1 else h[1:end]
-        if h.count(":") > 1:
-            return h
-        if ":" in h:
-            h = h.rsplit(":", 1)[0]
-        return h or None
-
-    @staticmethod
     def _is_valid_ip(val: str) -> bool:
         try:
             ipaddress.ip_address(val)
             return True
-        except ValueError:
-            return False
-
-    @staticmethod
-    def _is_loopback_ip(ip: str) -> bool:
-        s = str(ip or "").strip().lower()
-        if s in _LOOPBACK_STRINGS:
-            return True
-        try:
-            addr = ipaddress.ip_address(s.split("%", 1)[0])
-            mapped = getattr(addr, "ipv4_mapped", None)
-            return addr.is_loopback or bool(mapped is not None and mapped.is_loopback)
         except ValueError:
             return False
 
@@ -1896,6 +1860,9 @@ class AdminPanel:
                 f'<div class="dev-list">{"".join(rows)}</div>'
                 "</div>"
             )
+        elif request is not None and self._is_unguarded_developer(request, raw_peer) and self._has_db_users_table():
+            if not self._asks_for_this_computer(request):  # at a name such as myapp.test
+                dev_picker_html = '<div class="dev-box">To sign in without a password, open this page at <code>localhost</code>.</div>'
 
         return (
             _ADMIN_LOGIN_HTML.replace("__BASE_JSON__", base_json)
@@ -3267,7 +3234,7 @@ def SprintAnalyticsCard(project_id: int):
             <tr><td><code>GET ${esc(schema.prefix)}</code></td><td>Admin Console SPA (or Login page when unauthenticated)</td><td>Host allow-list + Auth/Guard + <code>no-store</code> + <code>X-Frame-Options: DENY</code></td></tr>
             <tr><td><code>GET ${esc(schema.prefix)}/login</code></td><td>Standalone Studio-styled Sign-In screen (+ Localhost Admin Picker in dev)</td><td>Host allow-list + Loopback check</td></tr>
             <tr><td><code>POST ${esc(schema.prefix)}/api/login</code></td><td>Email/username + password authentication</td><td><code>X-Lyn-Admin: 1</code> + Same-Origin + Rate Limit (<code>10 / 60s</code> per IP) + Signed HttpOnly cookie</td></tr>
-            <tr><td><code>POST ${esc(schema.prefix)}/api/dev-login</code></td><td>One-click localhost sign-in for <code>admin</code>-role accounts</td><td><strong>Strictly disabled in production</strong> + loopback IP + admin-role verification</td></tr>
+            <tr><td><code>POST ${esc(schema.prefix)}/api/dev-login</code></td><td>One-click localhost sign-in for <code>admin</code>-role accounts</td><td><strong>Strictly disabled in production</strong> + only at this computer, opened as <code>localhost</code> + admin-role verification</td></tr>
             <tr><td><code>POST ${esc(schema.prefix)}/api/logout</code></td><td>Clears Admin &amp; <code>Auth</code> session</td><td><code>X-Lyn-Admin: 1</code> + Same-Origin</td></tr>
             <tr><td><code>GET ${esc(schema.prefix)}/api/schema</code></td><td>Returns groups, items, params, and session metadata</td><td><code>X-Lyn-Admin: 1</code> + Same-Origin + Auth/Guard + Per-item ability filter</td></tr>
             <tr><td><code>POST ${esc(schema.prefix)}/api/invoke</code></td><td>Invokes admin-only <code>.lynpy</code> functions &amp; <code>Admin.register()</code> callables</td><td><code>X-Lyn-Admin: 1</code> + Same-Origin + Auth/Guard + Per-item ability + target <code>@auth</code>/<code>@permission</code>/<code>@rate_limit</code></td></tr>
@@ -3286,7 +3253,7 @@ def SprintAnalyticsCard(project_id: int):
           </ol>
 
           <div class="doc-callout warn">
-            <strong>Localhost Dev Quick Admin Sign-In:</strong> On <code>127.0.0.1</code> / <code>::1</code> when <code>APP_ENV</code> / <code>LYN_ENV</code> is not <code>production</code>, the login screen lists database accounts whose <code>role</code> is in <code>("admin", "super", "superadmin", "super_admin", "owner")</code> for one-click sign-in. Non-admin roles are excluded and rejected with 403, and the endpoint is completely disabled in production.
+            <strong>Localhost Dev Quick Admin Sign-In:</strong> When you open the console at this computer as <code>localhost</code>, <code>*.localhost</code>, <code>127.0.0.1</code> or <code>[::1]</code>, <code>APP_ENV</code> / <code>LYN_ENV</code> is not <code>production</code>, and no <code>LYN_ADMIN_PASSWORD</code>, <code>ability</code>, <code>guard</code> or <code>authenticate</code> is set, the login screen lists database accounts whose <code>role</code> is in <code>("admin", "super", "superadmin", "super_admin", "owner")</code> for one-click sign-in. Non-admin roles are excluded and rejected with 403, and the endpoint is completely disabled in production.
           </div>
 
           <div class="doc-sub">${svgIcon('shield', 14)}<span>Production Configuration (4 Supported Patterns)</span></div>
