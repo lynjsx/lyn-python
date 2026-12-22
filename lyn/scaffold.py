@@ -676,6 +676,7 @@ def new_project(preset: str, stamp: str, name: str = "My App") -> dict[str, str]
     starts the name of its first migration."""
     config = {
         "name": name,
+        "sources": ["ui"],
         "pages": "ui/pages",
         "components": "ui/components",
         "public": "public",

@@ -191,7 +191,13 @@ class App:
                 allow_loopback_dev=True,
                 rpc_path=cfg.rpc_path,
                 studio_url=lambda: cfg.studio_path if cfg.studio_enabled() else None,
+                title=self._admin_title(),
             )
+
+    def _admin_title(self) -> str:
+        """`<name> Admin` when lyn.json has a name, else `Lyn Admin`."""
+        name = (self.project.config.name or "").strip()
+        return f"{name} Admin" if name else "Lyn Admin"
 
     def hot(self, enabled: bool = True) -> App:
         """Enables hot reload, Lyn Studio (`/_lyn/studio`), and dev Lyn Admin (`/_lyn/admin`)."""
@@ -219,7 +225,7 @@ class App:
         guard: Callable[[Request], bool] | None = None,
         ability: str | None = None,
         authenticate: Callable[..., Any] | None = None,
-        title: str = "Lyn Admin",
+        title: str | None = None,
         built_in_login: bool = True,
         require_login: bool | None = None,
         auto_discover: bool = True,
@@ -248,7 +254,7 @@ class App:
         cfg = self.project.config
         self._admin = AdminPanel(
             project=self.project,
-            title=title,
+            title=title if title is not None else self._admin_title(),
             guard=guard,
             ability=ability,
             authenticate=authenticate,
