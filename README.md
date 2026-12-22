@@ -42,8 +42,8 @@ That's the whole model:
 Requires **Python 3.10+** (zero PyPI dependencies, Node.js is not required at runtime).
 
 ```bash
-# Install editable or from PyPI
-pip install lyn-python
+# Lyn is released on GitHub, not on PyPI
+pip install "git+https://github.com/lynjsx/lyn-python@v0.7.1"
 
 # Scaffold a new project
 lynpy new my-app
