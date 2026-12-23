@@ -419,7 +419,8 @@ class Connection:
                 cur.execute(f"SELECT 1 FROM {self.quote_ident(clean)} LIMIT 0")
                 cur.fetchall()
                 return True
-            except Exception:
+            except Exception as exc:
+                self._still_answers(exc)
                 return False
 
     def tables(self) -> list[str]:
@@ -458,8 +459,22 @@ class Connection:
                 cur = self.native.cursor()
                 cur.execute(f"SELECT * FROM {self.quote_ident(clean)} LIMIT 0")
                 return [{"name": str(d[0]), "type": ""} for d in (cur.description or [])]
-            except Exception:
+            except Exception as exc:
+                self._still_answers(exc)
                 return []
+
+    def _still_answers(self, error: Exception) -> None:
+        """After a failed look at a table on a driver Lyn doesn't know: raises `error` when nothing else gets an answer either.
+        The table isn't missing then; the database is away."""
+        for sql in ("SELECT 1", "SELECT 1 FROM dual"):
+            try:
+                cur = self.native.cursor()
+                cur.execute(sql)
+                cur.fetchall()
+                return
+            except Exception:
+                continue
+        raise error
 
     def query(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         started = time.perf_counter()

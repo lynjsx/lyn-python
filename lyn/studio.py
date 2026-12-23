@@ -310,7 +310,7 @@ class RequestProfiler:
     @classmethod
     def _scrub_value(cls, value: Any, found: set[str]) -> Any:
         if isinstance(value, str):
-            return _masking.field(_masking.tokens(cls._scrub(value, found)))
+            return _masking.tokens(cls._scrub(value, found))
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return MASK if len(str(value)) >= 4 and str(value) in found else value
         if isinstance(value, dict):

@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import html
 import os
+import sqlite3
 import unittest
 from typing import Any
 from unittest.mock import patch
 
 from devtools_base import PASSWORD, DevtoolsCase, Studio, call, cookies, data
 from lyn import Auth, Db
+from lyn.admin_panel import AdminPanel
+from lyn.db import Connection
 from lyn.permissions import Permissions
 
 ADMIN = {"x-lyn-admin": "1", "origin": "http://localhost:8080", "sec-fetch-site": "same-origin"}
 PAGE = {"accept": "text/html"}
+REAL = {name: getattr(Connection, name) for name in ("query", "query_one") if hasattr(Connection, name)}
 SAID = "can't connect to postgres://app:S3cret@db.internal/shop"
 
 
@@ -87,6 +91,8 @@ class ConsoleTest(DevtoolsCase):
                 with self.assertLogs("lyn", "ERROR") as logged:
                     self.closed(call(app, method, path, headers, sent), "/api/" in path)
                 self.assertIn("ConnectionError: can't connect", logged.output[0])
+        errors = {e["error"] for e in Studio(app).get("profiler")["entries"]}
+        self.assertEqual({e.partition(" (")[0] for e in errors}, {"ConnectionError: can't connect to postgres://••••••••@db.internal/shop"})
         self.assertEqual(call(app, "HEAD", "/_lyn/admin", PAGE).status, 403)
         self.closed(call(app, "GET", "/_lyn/admin", {"accept": "application/json"}), True)
 
@@ -98,6 +104,15 @@ class ConsoleTest(DevtoolsCase):
             body = {"email": "root@x.io", "password": PASSWORD}
             res = call(app, "POST", "/_lyn/admin/api/login", {**ADMIN, "host": "console.example", "origin": "http://console.example"}, body, peer="192.0.2.7")
         self.closed(res, True)
+
+    def test_a_driver_whose_connection_ended(self) -> None:
+        native = sqlite3.connect(":memory:", check_same_thread=False)
+        native.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password TEXT, role TEXT)")
+        Db.connect(native=native)
+        app = self.app()
+        self.assertEqual(call(app, "GET", "/_lyn/admin/api/schema", ADMIN).status, 401)
+        native.close()
+        self.closed(call(app, "GET", "/_lyn/admin/api/schema", ADMIN), True)
 
     def test_a_session_whose_account_can_not_be_read(self) -> None:
         """Not `signed out`, and not `no administrator`: with a sign-in that is always asked for, with an ability, and in the
@@ -119,13 +134,32 @@ class ConsoleTest(DevtoolsCase):
     def test_a_database_that_goes_away_during_the_sign_in(self) -> None:
         app = self.app()
         self.users(("Root", "admin"))
-        body = {"email": "root@x.io", "password": PASSWORD}
-        for path, sent, reads in (
-            ("login", body, (Db, "columns")), ("login", body, (Db, "table")), ("dev-login", {"id": 1}, (Db, "table")), ("dev-login", {"id": 1}, (Auth, "impersonatable_accounts")),
+        cookie = cookies(call(app, "POST", "/_lyn/admin/api/login", ADMIN, {"email": "root@x.io", "password": PASSWORD}))
+        for method, path, sent, more, wanted in (
+            ("POST", "login", {"email": "root@x.io", "password": PASSWORD}, {}, 5), ("POST", "login", {"email": "root@x.io", "password": "wrong"}, {}, 3),
+            ("POST", "dev-login", {"id": 1}, {}, 3), ("GET", "schema", None, {"cookie": cookie}, 2),
         ):  # fmt: skip
-            with self.subTest(path, reads=reads[1]), patch.object(*reads, side_effect=ConnectionError(SAID)):
-                self.closed(call(app, "POST", f"/_lyn/admin/api/{path}", ADMIN, sent), True)
-        self.assertEqual(call(app, "POST", "/_lyn/admin/api/login", ADMIN, body).status, 200)
+            # It answers a few questions, and none after them: one more each time, until the answer is there
+            for answered in range(50):
+                asked = 0
+
+                def ask(real: Any, *args: Any) -> Any:
+                    nonlocal asked
+                    asked += 1
+                    if asked > answered:
+                        raise ConnectionError(SAID)
+                    return real(*args)
+
+                with patch.object(Connection, "query", lambda *a: ask(REAL["query"], *a)), patch.object(Connection, "query_one", lambda *a: ask(REAL["query_one"], *a)):
+                    AdminPanel.reset_login_limiter()
+                    Auth.clear_cache()
+                    res = call(app, method, f"/_lyn/admin/api/{path}", {**ADMIN, **more}, sent)
+                if asked <= answered:
+                    break
+                with self.subTest(path, answered=answered):
+                    if res.status not in (200, 401):  # (what comes after the decision, such as a count of the roles, may fail)
+                        self.closed(res, True)
+            self.assertGreaterEqual(answered, wanted, path)
 
     def test_a_console_that_asks_for_no_sign_in_goes_on(self) -> None:
         tool = 'from lyn import admin, auth\n\n\n@admin(title="Ping")\ndef ping():\n    return "pong"\n\n\n@auth\n@admin(title="Mine")\ndef mine():\n    return "mine"\n'
@@ -157,6 +191,9 @@ class ConsoleTest(DevtoolsCase):
         res = call(app, "POST", "/_lyn/admin/api/login", ADMIN, {"email": "ops@x.io", "password": "a long enough password"})
         self.assertEqual(res.status, 200)
         self.assertEqual(call(app, "GET", "/_lyn/admin/api/schema", {**ADMIN, "cookie": cookies(res)}).status, 200)
+        with patch.object(Permissions, "has_tables", return_value=True):  # (it went away a moment later)
+            out = data(call(app, "GET", "/_lyn/admin/api/schema", {**ADMIN, "cookie": cookies(res)}))
+        self.assertEqual((out["rbacSummary"]["roles"], out["rbacSummary"]["groups"]), (0, 0))
 
     def test_an_action_that_raises(self) -> None:
         """The developer reads why; somebody a password let in from elsewhere doesn't."""

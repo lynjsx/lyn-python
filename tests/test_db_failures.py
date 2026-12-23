@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -144,6 +145,40 @@ class RefusedStatementTest(Case):
                     if real.in_transaction:
                         real.rollback()
                 self.assertEqual(self.conn.transaction_level(), 0)
+
+
+class OtherDriverTest(Case):
+    def test_a_missing_table_isn_t_a_database_that_is_away(self) -> None:
+        """With a driver that Lyn doesn't know, which can't be asked for its list of tables."""
+        real = sqlite3.connect(":memory:")
+        self.addCleanup(real.close)
+        real.execute("CREATE TABLE users (id INTEGER)")
+
+        class Driver:
+            refused = ""
+
+            def cursor(self) -> Any:
+                return self
+
+            description = (("id",),)
+
+            def execute(self, sql: str) -> None:
+                if re.fullmatch(self.refused, sql):
+                    raise ConnectionError("the server is gone")
+                real.execute(sql.replace(" FROM dual", ""))
+
+            def fetchall(self) -> list[Any]:
+                return []
+
+        driver = Driver()
+        conn = Db.connect(native=driver, name="other")
+        self.assertEqual((conn.has_table("users"), conn.columns("users")), (True, [{"name": "id", "type": ""}]))
+        for driver.refused in ("", "SELECT 1", "SELECT 1 FROM dual"):  # (Oracle has no SELECT without FROM)
+            self.assertEqual((conn.has_table("nothing"), conn.columns("nothing")), (False, []))
+        driver.refused = ".*"
+        for ask in (conn.has_table, conn.columns):
+            with self.assertRaisesRegex(ConnectionError, "gone"):
+                ask("users")
 
 
 class OpeningTest(Case):
