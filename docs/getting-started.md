@@ -7,7 +7,7 @@
 Lyn is released on GitHub, not on PyPI:
 
 ```bash
-pip install "git+https://github.com/lynjsx/lyn-python@v0.7.3"
+pip install "git+https://github.com/lynjsx/lyn-python@v0.7.4"
 ```
 
 To update, run the same command with the number of the [latest release](https://github.com/lynjsx/lyn-python/releases), and restart your servers.
@@ -104,5 +104,7 @@ port = Env.int("PORT", 8080)
 debug = Env.bool("LYN_DEBUG", False)
 secret = Env.require("LYN_APP_SECRET") # raises KeyError if missing
 ```
+
+A value may be in double or single quotes, and a comment may follow it: `APP_ENV="production"  # the live server`.
 
 Inside any `.lynpy` file, `env("KEY", default)` is available directly as a built-in helper.
