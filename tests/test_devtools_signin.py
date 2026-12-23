@@ -75,6 +75,23 @@ class WhoItIsTest(Base):
         self.assertEqual(data(res)["user"], {"id": 2, "name": "Mia", "email": "mia@x.io", "role": "member"})
         self.assertEqual(self.api(app, cookies(res), "GET", "schema")[1]["user"]["id"], 2)
 
+    def test_administrators_behind_many_customers(self) -> None:
+        self.two()
+        rows = "WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 1009) SELECT i, i, 'C' || i, 'c' || i || '@x.io', 'x', 'member' FROM n"
+        Db.connection().execute(f"INSERT INTO users (uid, id, name, email, password, role) {rows}")
+        stored = Auth.hash_password(PASSWORD, iterations=1000)
+        Db.table("users").insert({"uid": 5000, "id": 1, "name": "Zoe", "email": "zoe@x.io", "password": stored, "role": "admin"})
+        app = self.app()
+        page = call(app, "GET", "/_lyn/admin/login").body_string
+        self.assertIn("devAccounts", page)
+        listed = json.loads(page.partition('"devAccounts":')[2].partition("]")[0] + "]")
+        self.assertEqual([(a["id"], a["name"]) for a in listed], [("1", "Root"), ("3", "Olaf"), ("5000", "Zoe")])
+        res = self.quick(app, id=5000)
+        self.assertEqual((res.status, data(res)["user"]["name"]), (200, "Zoe"))
+        self.assertEqual(self.quick(app, id=500).status, 403)
+        Db.connection().execute("ALTER TABLE users DROP COLUMN role")  # (an app may keep no roles there)
+        self.assertEqual(self.quick(app, id=5000).status, 403)
+
     def test_the_quick_sign_in_and_the_lists(self) -> None:
         self.two()
         app = self.app()

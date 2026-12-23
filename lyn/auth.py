@@ -17,7 +17,7 @@ import secrets
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from .env import Env
 from .errors import LynError
@@ -541,7 +541,8 @@ class Auth:
         return cls.public_user(dict(row)) if row is not None else None
 
     @classmethod
-    def impersonatable_accounts(cls, limit: int = 50) -> list[dict[str, Any]]:
+    def impersonatable_accounts(cls, limit: int = 50, roles: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        """The first accounts, for Studio and the console in development; with `roles`, only those with one of them."""
         from .db import Db
 
         if not Db.has_connection() or not Db.has_table(cls._table):
@@ -549,8 +550,13 @@ class Auth:
         from .table_reader import any_text
 
         with any_text(Db.connection()):
+            columns = {c["name"] for c in Db.columns(cls._table)}
+            if roles is not None and "role" not in columns:
+                return []
             found = Db.table(cls._table).limit(int(limit))
-            if any(c["name"] == cls._id_column for c in Db.columns(cls._table)):
+            if roles is not None:
+                found = found.where_in("role", roles)
+            if cls._id_column in columns:
                 found = found.order_by(cls._id_column, "asc")
             rows = found.get()
         out: list[dict[str, Any]] = []

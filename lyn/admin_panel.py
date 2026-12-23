@@ -1736,6 +1736,12 @@ class AdminPanel:
             return []
         with _accounts():
             all_accs = Auth.impersonatable_accounts(500)
+            if len(all_accs) == 500:  # (the first ones may all be customers)
+                from .studio import with_id
+
+                seen = {str(with_id(acc).get("id")) for acc in all_accs}
+                more = Auth.impersonatable_accounts(50, sorted(_ADMIN_ROLES))
+                all_accs += [acc for acc in more if str(with_id(acc).get("id")) not in seen]
         admins: list[dict[str, Any]] = []
         for acc in all_accs:
             if not isinstance(acc, dict):
