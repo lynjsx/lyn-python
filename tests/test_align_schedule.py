@@ -318,8 +318,13 @@ class SystemZoneTest(EmptySchedule):
             ("30 2 * * *", datetime(2027, 3, 14, 3, 0), True), ("30 2 * * *", datetime(2027, 3, 14, 3, 1), False), ("30 2 * * *", datetime(2027, 3, 15, 3, 0), False),
             ("30 1 * * *", datetime(2027, 11, 7, 1, 30), True), ("30 1 * * *", datetime(2027, 11, 7, 1, 30, fold=1), False), ("*/30 * * * *", datetime(2027, 11, 7, 1, 30, fold=1), True),
             ("* 1 * * *", datetime(2027, 11, 7, 1, 30, fold=1), True), ("30 * * * *", datetime(2027, 11, 7, 1, 30, fold=1), True),
+            ("*/30 2 * * *", datetime(2027, 3, 14, 3, 0), False),
         ):  # fmt: skip
             self.assertEqual(Schedule.matches(expression, at), due, f"{expression} {at!r}")
+
+    def test_the_minute_it_is_now(self) -> None:
+        self.assertTrue(Schedule.matches("* * * * *"))
+        self.assertFalse(Schedule.matches(f"* * * {datetime.now().month % 12 + 1} *"))
 
     def test_the_next_runs(self) -> None:
         Schedule.cron("x", "30 2 * * *", lambda: None)

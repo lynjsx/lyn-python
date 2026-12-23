@@ -569,13 +569,17 @@ class SchedulesTest(ActivityCase):
         gone = subprocess.Popen([sys.executable, "-c", ""])
         gone.wait()
         dead, alive, fresh, odd = (os.path.join(folder, f"{pid}-{n}ab.json") for n, pid in enumerate((gone.pid, os.getpid(), gone.pid, "9" * 40)))
-        for path in (dead, alive, fresh, odd):
+        lock, other = os.path.join(folder, f"{gone.pid}-4ab.lock"), os.path.join(folder, "notes-5ab.json")
+        for path in (dead, alive, fresh, odd, lock, other):
             self.write(path, "{}")
             self.addCleanup(task_runs._remove, path)
-        for path in (dead, alive, odd):
+        for path in (dead, alive, odd, lock, other):
             os.utime(path, (time.time() - 90,) * 2)
         task_runs._remove_old(folder)
-        self.assertEqual([os.path.exists(path) for path in (dead, alive, fresh, odd)], [False, True, True, False])
+        self.assertEqual([os.path.exists(path) for path in (dead, alive, fresh, odd, lock, other)], [False, True, True, False, True, True])
+        os.utime(lock, (time.time() - 8 * 86_400,) * 2)
+        task_runs._remove_old(folder)
+        self.assertFalse(os.path.exists(lock))
 
     def test_a_task_that_removes_the_temporary_files(self) -> None:
         status, out = self.run_now("cleans")

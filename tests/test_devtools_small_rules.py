@@ -64,6 +64,34 @@ class AccountTest(StudioCase):
             with self.assertRaises(LynError):
                 self.impersonate(wrong)
 
+    def test_an_account_by_its_address(self) -> None:
+        self.assertIsNone(Auth.account_by_email("ann@x.io"))  # (no database)
+        db = Db.connect(":memory:")
+        self.assertIsNone(Auth.account_by_email("ann@x.io"))
+        db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password TEXT)")
+        for email in ("ann@x.io", "Bob@x.io", ""):
+            db.table("users").insert({"email": email, "password": "hash"})
+        for asked, found in (("ann@x.io", 1), (" Ann@X.io ", 1), ("Bob@x.io", 2), ("bob@x.io", None), ("", None), ("  ", None)):
+            self.assertEqual((Auth.account_by_email(asked) or {}).get("id"), found, asked)
+        self.assertEqual(Auth.account_by_email("ann@x.io"), {"id": 1, "email": "ann@x.io"})
+
+    def test_an_app_without_a_users_table(self) -> None:
+        """Its accounts are somewhere else: the id is all there is. The mark goes over https only where the page came so."""
+        from lyn.http.request import Request
+
+        for secure in (False, True):
+            with Auth.request_scope(lambda: Request.build(method="GET", path="/", scheme="https" if secure else "http")):  # noqa: B023
+                Auth.set_secret(SECRET)
+                self.assertEqual((Auth.is_impersonating(), Auth.impersonator_id()), (False, None))
+                Auth.impersonate(5)
+                self.assertEqual(Auth.user(), {"id": 5})
+                Auth.impersonate(6)
+                self.assertEqual((Auth.user(), Auth.is_impersonating(), Auth.impersonator_id()), ({"id": 6}, True, None))
+                mark = next(c for c in Auth.take_response_cookies() if c.startswith(Auth.IMPERSONATION_COOKIE))
+                self.assertEqual("; Secure" in mark, secure, mark)
+                Auth.stop_impersonating()
+                self.assertEqual((Auth.user(), Auth.is_impersonating()), (None, False))
+
     def impersonate(self, who: Any) -> None:
         from lyn.http.request import Request
 
