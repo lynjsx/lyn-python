@@ -422,6 +422,8 @@ class _Reader:
         if self.aliases:
             todo = list(told)
             for name in todo:  # (which grows as another name stands for others)
+                if UNKNOWN in told and len(told) >= _MOST:
+                    break  # (full: any more would say the same)
                 for other in self.aliases.get(str(name).upper(), ()):
                     if other not in told:
                         before = len(told)

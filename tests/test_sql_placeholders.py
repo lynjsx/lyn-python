@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import unittest
 
-from lyn._sql_columns import DEEPEST, LONGEST, Placeholder, placeholders
+from lyn._sql_columns import DEEPEST, LONGEST, UNKNOWN, Placeholder, placeholders
 
 # A statement, and the columns of each placeholder ("?" where the statement doesn't tell), those of one with a +
 CASES = (
@@ -157,6 +157,10 @@ class PlaceholdersTest(unittest.TestCase):
                  "VALUES (?),": "", "(VALUES (?)) AS s (a) ": "", "CASE a WHEN ? END ": "", "UNION SELECT ?, ? ": "INSERT INTO t (a, b) SELECT 1, 2 ", "?,": "a = (" * 490, "b": "? " * 40_000, "/*": "", "\\'": "'", "''": "'"}  # fmt: skip
         statements = [start + part * ((LONGEST - len(start)) // len(part)) for part, start in parts.items()]
         statements += ["".join(f"a{i} = (" for i in range(490)) + names, " ".join(f"$a{i}$" for i in range(12_000))]
+        # Fifty names that stand for fifty others each, before thousands of values
+        fifty = ", ".join("+".join(f"c{k}x{c}" for c in range(50)) + f" AS k{k}" for k in range(50))
+        statements.append(f"SELECT {fifty} WHERE " + "+".join(f"k{k}" for k in range(50)) + " = " + "+".join(f"(b{i} = ?)" for i in range(4000)))
+        self.assertIn(UNKNOWN, placeholders(statements[-1])[-1].columns)
         for sql in statements:
             self.assertLessEqual(len(sql), LONGEST)
             began = time.process_time()
