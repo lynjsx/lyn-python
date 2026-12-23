@@ -113,6 +113,26 @@ Lyn Studio shares the unified LynJSX dashboard layout with dark/light theme supp
 Demos run component code on your machine, in a throwaway project, and are shown in a sandboxed frame that can't
 reach Studio. Online demos only run when you click **Run demo**.
 
+### What a demo can do on your machine
+
+The demo of an online component is a stranger's Python code, and it runs on your machine when you click **Run demo**. It
+runs in a process of its own, in an empty temporary folder, for at most 10 seconds, without your app's environment
+variables. Python alone can't confine Python code, so the system has to, and where it can't, the demo isn't run:
+
+| | Network, other programs, writing files | Reading your files |
+| --- | --- | --- |
+| **macOS** | refused by the system (`sandbox-exec`) | refused by the system, but for Python, Lyn, and the system's own files |
+| **Linux** 5.13 or later, on x86-64 or ARM64 | refused by the kernel (seccomp) | refused by the kernel (Landlock), but for Python, Lyn, and the system's own files |
+| **Windows**, other Linux systems, and containers that allow neither | the demo isn't run | the demo isn't run |
+
+Names of files, their size and their dates aren't secret on any of them. (`cat /sys/kernel/security/lsm` says whether a
+Linux has `landlock`.)
+
+The page of a demo is shown in a sandboxed frame with an origin of its own (`Content-Security-Policy: sandbox
+allow-scripts`), so its JavaScript can't call Studio or your app, but it can reach the web. Look at the **Source** of a
+component from a repository you don't know before you run its demo, and before you install it: an installed component is
+part of your app, with all that your app may do.
+
 ## Application Admin Console (`/_lyn/admin`)
 
 While Lyn Studio (`/_lyn/studio`) is a loopback-only development tool, **Lyn Admin (`/_lyn/admin`)** is a built-in application admin portal designed for **both development and production** (fail-closed in production unless `ability`, `guard`, `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured).

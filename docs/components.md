@@ -216,6 +216,11 @@ name; compiled markup names its tags in its source, so this only matters to hand
 `<textarea value={text}>` works like `<input value={...}>`: the server renders the value as the textarea's content,
 and the browser keeps it in step with the state.
 
+What a visitor typed or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts.
+The component's next update shows the state again, so give the field a handler that stores what it holds: the first
+one that runs gets what was typed before from `e.target`. In a condition or a list row, a `<select>` shows the state
+from the start.
+
 A keyed row (`<li key={t["id"]}>`) that moves when its list changes keeps the focus and the caret of the input in it:
 typing in a row that a re-sort moves goes on where it was.
 
