@@ -126,6 +126,7 @@ class PlaceholdersTest(unittest.TestCase):
         # Both can be: a value has the columns of either
         self.assertEqual(shown(placeholders("INSERT INTO t (a, secret, b) VALUES ('x\\',\\'', ?, 1) ON CONFLICT DO UPDATE SET c = ?", 2)), "b+secret c")
         self.assertEqual(shown(placeholders("INSERT INTO t (a, secret, b) VALUES ('x\\',\\'', :v, 1)")), ":v=b :v=secret")
+        self.assertEqual(shown(placeholders("INSERT INTO t (a, secret, b, token) VALUES ('x\\',\\'', ?, 1, :v)")), ":v=? :v=token b+secret")
 
     def test_statements_that_can_not_be_read(self) -> None:
         for sql in (
@@ -139,6 +140,7 @@ class PlaceholdersTest(unittest.TestCase):
                 marks = sql.count("?")
                 self.assertEqual([p.columns for p in placeholders(sql, marks)], [["?"]] * marks)
         self.assertEqual(shown(placeholders("SELECT 1 WHERE a = ?", 3)), "? ? ?")  # another number of values
+        self.assertEqual(placeholders("SELECT 1 WHERE secret = ?200000"), [])  # (no list of 200,000 for one value)
         self.assertEqual(shown(placeholders("INSERT INTO t (a, secret) VALUES (? END], ?)", 2)), "a secret")
         self.assertEqual(shown(placeholders("SELECT 1 WHERE secret = " + "f(" * (DEEPEST - 1) + "?" + ")" * (DEEPEST - 1))), "secret")
 

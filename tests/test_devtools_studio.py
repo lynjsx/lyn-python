@@ -256,6 +256,48 @@ class SqlGuardTest(StudioCase):
                 with self.subTest(f"{dialect}: {sql!r}"):
                     self.assertIsNotNone(sql_guard.problem(sql, dialect))
 
+    # The reason tells which rule it was: a statement that one rule misses is often refused by another
+    RULES = (
+        ("sqlite", "SELECT 1; SELECT 2", "one statement"),
+        ("sqlite", "SELECT 1 -- it's 'so'", None),
+        ("sqlite", "SELECT 5--1", None),
+        ("sqlite", "SELECT 'a\\b'", None),
+        ("sqlite", "SELECT a\u00a0INTO t", "not an ordinary one"),
+        ("sqlite", "SELECT a\x85INTO t", "not an ordinary one"),
+        ("sqlite", "WITH x AS (SELECT 1 AS [a]]) DELETE FROM notes WHERE [a]", "DELETE is not"),
+        ("postgres", "SELECT data #> '{a}' FROM t", None),
+        ("postgres", "SELECT $1", None),
+        ("postgres", "SELECT a$b FROM t", None),
+        ("postgres", "SELECT a[nextval('s')] FROM t", "NEXTVAL"),
+        ("mysql", "SELECT 1$t, $$ FROM t", None),
+        ("mysql", "SELECT sleep, dayinto FROM naps", None),
+        ("mysql", "SELECT 1 # x", "# comment"),
+        ("mysql", "SELECT 5--1", "arithmetic"),
+    )
+
+    def test_which_rule_refuses_a_statement(self) -> None:
+        for dialect, sql, why in self.RULES:
+            with self.subTest(f"{dialect}: {sql!r}"):
+                found = sql_guard.problem(sql, dialect)
+                self.assertIsNone(found) if why is None else self.assertIn(why, found or "nothing")
+
+    def test_rows_of_other_drivers(self) -> None:
+        class Rows:
+            description: Any = None
+
+            def __init__(self, *rows: Any) -> None:
+                self.parts = [list(rows), []]
+
+            def fetchmany(self, size: int) -> list[Any]:
+                if self.description is None:
+                    raise RuntimeError("no result to fetch")
+                return self.parts.pop(0)
+
+        self.assertEqual(sql_guard._first_rows(Rows(), 200), ([], 0))  # (SET and the like answer without columns)
+        rows = Rows({"id": 1, "name": "Ada"})
+        rows.description = [("id",), ("name",)]
+        self.assertEqual(sql_guard._first_rows(rows, 200), ([{"id": 1, "name": "Ada"}], 1))
+
     def test_a_refused_statement_does_not_run(self) -> None:
         st = self.studio()
         db = Db.connect(":memory:")
@@ -380,7 +422,7 @@ class SqlGuardTest(StudioCase):
         db = Db.connect(os.path.join(self.root, "app.sqlite3"), foreign_keys=True)
         db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
         for sql in ("BEGIN", "begin immediate", " -- x\n SAVEPOINT a", "/* a */ COMMIT", "END", "ROLLBACK", "RELEASE a", "PRAGMA foreign_keys = OFF", "PRAGMA main.query_only = 1",
-                    "PRAGMA case_sensitive_like(1)", "ATTACH ':memory:' AS other", "BEGIN /* open"):  # fmt: skip
+                    "PRAGMA case_sensitive_like(1)", "ATTACH ':memory:' AS other", "BEGIN /* open", "; BEGIN"):  # fmt: skip
             with self.subTest(sql):
                 status, out = st.post("db/query", {"sql": sql, "allowWrite": True})
                 self.assertEqual((status, "changes the connection" in out["error"], db.in_transaction()), (422, True, False), out)
@@ -388,7 +430,8 @@ class SqlGuardTest(StudioCase):
         self.assertEqual(db.query("PRAGMA user_version"), [{"user_version": 7}])
         for sql in ("SET autocommit = 0", "START TRANSACTION", "LOCK TABLES t WRITE", "USE other"):
             self.assertIsNotNone(sql_guard.connection_problem(sql, "mysql"), sql)
-        for sql in ("UPDATE t SET a = 1", "INSERT INTO t VALUES ('BEGIN')", ""):
+        self.assertIn("foreign_keys", sql_guard.connection_problem("PRAGMA main.foreign_keys = 0", "sqlite") or "")
+        for sql in ("UPDATE t SET a = 1", "INSERT INTO t VALUES ('BEGIN')", "PRAGMA main.user_version = 5", ""):
             self.assertIsNone(sql_guard.connection_problem(sql, "mysql"), sql)
         db.table("notes").insert({"id": 1})
         other = sqlite3.connect(os.path.join(self.root, "app.sqlite3"))
