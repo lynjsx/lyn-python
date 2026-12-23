@@ -9,6 +9,7 @@ from typing import Any, Callable
 from .._json import dumps as json_dumps
 
 from ..errors import LynError
+from .live_hub import LiveHub
 from .raw_html import RawHtml
 
 _island_seq: ContextVar[int] = ContextVar("lyn_island_seq", default=0)
@@ -24,6 +25,7 @@ class ComponentContext:
         _island_seq.set(0)
         _islands_var.set([])
         _resolver_var.set(resolver)
+        LiveHub.begin_page()
 
     @classmethod
     def next_island_id(cls) -> str:

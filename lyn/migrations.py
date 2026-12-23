@@ -15,12 +15,13 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Union
 
-from ._dialects import DbError
+from ._dialects import DbError, tidy_up
 from .schema import Schema
 
 if TYPE_CHECKING:
@@ -31,6 +32,7 @@ Step = Union[str, Callable[..., Any], None]
 _DOWN_RE = re.compile(r"^--\s*down\s*$", re.IGNORECASE | re.MULTILINE)
 # The advisory lock on PostgreSQL that one migrator holds while it works ("lyn" and a number)
 _PG_LOCK = 0x6C796E01
+_BUSY = "Another migration of this database is still running"
 
 
 @dataclass
@@ -58,7 +60,19 @@ def statements(sql: str) -> list[str]:
     return [s.strip() for s in [*out, cur] if s.strip()]
 
 
+def _name_it(exc: Exception, name: str) -> None:
+    """Puts the migration's name in front of the error's message (the driver's own says only what was wrong)."""
+    told = f"Migration {name}: "
+    # (pymysql: a number and the text; most others: the text)
+    at = next((i for i, part in enumerate(exc.args[:2]) if isinstance(part, str)), None)
+    if at is not None and not exc.args[at].startswith("Migration "):
+        exc.args = (*exc.args[:at], told + exc.args[at], *exc.args[at + 1 :])
+
+
 class Migrator:
+    # Seconds to wait for another process that migrates the same database
+    LOCK_WAIT = 60
+
     def __init__(self, conn: Connection | None = None) -> None:
         if conn is None:
             from .db import Db
@@ -84,7 +98,7 @@ class Migrator:
                 with self._conn.transaction(immediate=True):
                     if self._applied(str(name)):
                         continue  # by another process, since the list above was read
-                    self._step(step)
+                    self._step(step, str(name))
                     self._conn.execute(
                         "INSERT INTO _lyn_migrations (name, applied_at, batch) VALUES (?, ?, ?)",
                         (str(name), datetime.now(timezone.utc).isoformat(), batch),
@@ -101,19 +115,23 @@ class Migrator:
             if not conn._is_server:
                 yield
             elif conn.dialect == "postgres":
-                conn.query("SELECT pg_advisory_lock(?)", [_PG_LOCK])
+                until = time.monotonic() + self.LOCK_WAIT
+                while not (conn.query_one("SELECT pg_try_advisory_lock(?) AS got", [_PG_LOCK]) or {}).get("got"):
+                    if time.monotonic() >= until:
+                        raise DbError(_BUSY)
+                    time.sleep(0.1)
                 try:
                     yield
                 finally:
-                    conn.query("SELECT pg_advisory_unlock(?)", [_PG_LOCK])
+                    tidy_up("a migration", lambda: conn.query("SELECT pg_advisory_unlock(?)", [_PG_LOCK]))
             else:
-                got = conn.query_one("SELECT GET_LOCK(LEFT(CONCAT('lyn_migrations.', DATABASE()), 64), 60) AS got")
-                if not (got or {}).get("got"):
-                    raise DbError("Another migration of this database is still running")
+                lock = "LEFT(CONCAT('lyn_migrations.', DATABASE()), 64)"
+                if not (conn.query_one(f"SELECT GET_LOCK({lock}, {int(self.LOCK_WAIT)}) AS got") or {}).get("got"):
+                    raise DbError(_BUSY)
                 try:
                     yield
                 finally:
-                    conn.query("SELECT RELEASE_LOCK(LEFT(CONCAT('lyn_migrations.', DATABASE()), 64)) AS freed")
+                    tidy_up("a migration", lambda: conn.query(f"SELECT RELEASE_LOCK({lock}) AS freed"))
 
     def _applied(self, name: str) -> bool:
         return self._conn.query_one("SELECT 1 AS ok FROM _lyn_migrations WHERE name = ?", [name]) is not None
@@ -157,7 +175,7 @@ class Migrator:
                     with self._conn.transaction(immediate=True):
                         if not self._applied(name):
                             continue  # another process undid it meanwhile
-                        self._step(downs[name])
+                        self._step(downs[name], name)
                         self._conn.execute("DELETE FROM _lyn_migrations WHERE name = ?", [name])
                     undone.append(name)
         return undone
@@ -171,18 +189,22 @@ class Migrator:
         files = [{**nothing, **rows.pop(m.name, {}), "name": m.name} for m in self.files(directory)]
         return files + list(rows.values())
 
-    def _step(self, step: Step) -> None:
-        if callable(step):
-            step(Schema(self._conn), self._conn)
-            return
-        for sql in statements(str(step)):
-            self._conn.execute(sql)
+    def _step(self, step: Step, name: str) -> None:
+        try:
+            if callable(step):
+                step(Schema(self._conn), self._conn)
+                return
+            for sql in statements(str(step)):
+                self._conn.execute(sql)
+        except Exception as exc:
+            _name_it(exc, name)
+            raise
 
     def _ensure_table(self) -> None:
-        # (VARCHAR: MySQL can't index a TEXT key)
-        self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS _lyn_migrations (name VARCHAR(255) PRIMARY KEY, applied_at TEXT NOT NULL, "
-            "batch INTEGER NOT NULL DEFAULT 1)"
-        )
+        if not self._conn.has_table("_lyn_migrations"):  # (VARCHAR: MySQL can't index a TEXT key)
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS _lyn_migrations (name VARCHAR(255) PRIMARY KEY, applied_at TEXT NOT NULL, "
+                "batch INTEGER NOT NULL DEFAULT 1)"
+            )
         if "batch" not in {c["name"] for c in self._conn.columns("_lyn_migrations")}:  # a table of an older version
             self._conn.execute("ALTER TABLE _lyn_migrations ADD COLUMN batch INTEGER NOT NULL DEFAULT 1")

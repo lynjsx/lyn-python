@@ -201,10 +201,11 @@ class DbCoverageTest(unittest.TestCase):
         with self.assertRaises(DbError):
             Widget._assignable({"!!!": "bad"})
 
-        # Db.has_table / Db.columns / Db.reset exception tolerance
-        with patch.object(Db, "connection", side_effect=RuntimeError("boom")):
-            self.assertFalse(Db.has_table("widgets"))
-            self.assertEqual(Db.columns("widgets"), [])
+        # A database that can't be reached is an error, not a table that isn't there
+        for ask in (Db.has_table, Db.columns):
+            with patch.object(Db, "connection", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+                ask("widgets")
+        # Db.reset() goes on when a connection can't be closed
         broken = MagicMock()
         broken.close.side_effect = RuntimeError("close boom")
         Db._connections["broken"] = broken

@@ -275,7 +275,7 @@ class SqlGuardTest(StudioCase):
                     with self.assertRaises(sqlite3.Error):
                         sql_guard.select(conn, sql)
                 conn.execute("INSERT INTO notes VALUES (2)")
-                self.assertEqual([dict(r) for r in sql_guard.select(conn, "SELECT id FROM notes")], [{"id": 2}])
+                self.assertEqual(sql_guard.select(conn, "SELECT id FROM notes"), ([{"id": 2}], 1))
                 # A connection the app made read-only stays so
                 conn.query("PRAGMA query_only = ON")
                 sql_guard.select(conn, "SELECT 1")
@@ -300,11 +300,15 @@ class SqlGuardTest(StudioCase):
 
             def execute(self, sql: str, params: Any = ()) -> None:
                 said.append(sql)
-                if sql == "SELECT boom":
-                    raise RuntimeError("boom")
+                self.rows = [(1,)]
+                if sql == "SELECT boom" or sql == "ROLLBACK" and driver.fails:
+                    raise RuntimeError("boom" if sql == "SELECT boom" else "gone")
 
-            def fetchall(self) -> list[Any]:
-                return [(1,)]
+            rows: list[Any] = []
+
+            def fetchmany(self, size: int) -> list[Any]:
+                found, self.rows = self.rows, []
+                return found
 
         class Driver:
             autocommit = False
@@ -315,8 +319,12 @@ class SqlGuardTest(StudioCase):
             def commit(self) -> None:
                 said.append("commit")
 
+            fails = False
+
             def rollback(self) -> None:
                 said.append("rollback")
+                if self.fails:
+                    raise ConnectionError("gone")
 
         for dialect, autocommit, begin in (("mysql", False, "START TRANSACTION READ ONLY"), ("postgres", True, "BEGIN READ ONLY"),
                                            ("postgres", False, "SET TRANSACTION READ ONLY")):  # fmt: skip
@@ -327,12 +335,64 @@ class SqlGuardTest(StudioCase):
                 conn = Connection(native=driver, dialect=dialect, paramstyle="format")
                 # A driver in autocommit mode ignores rollback(): the statement itself has to end the transaction
                 end = "ROLLBACK" if autocommit else "rollback"
-                self.assertEqual(sql_guard.select(conn, "SELECT 1"), [{"n": 1}])
+                self.assertEqual(sql_guard.select(conn, "SELECT 1"), ([{"n": 1}], 1))
                 self.assertEqual(said, [begin, "SELECT 1", end])
                 said.clear()
                 with self.assertRaises(RuntimeError):
                     sql_guard.select(conn, "SELECT boom")
                 self.assertEqual(said[-1], end)
+                # The connection is gone: what was wrong first is told
+                driver.fails = True
+                with self.assertLogs("lyn.db", "WARNING"), self.assertRaisesRegex(RuntimeError, "boom"):
+                    sql_guard.select(conn, "SELECT boom")
+                driver.fails = False
+                # In a transaction of the app's it would write, and take the app's work away at its end
+                conn.execute("BEGIN")
+                said.clear()
+                with self.assertRaisesRegex(Db.Error, "transaction is open"):
+                    sql_guard.select(conn, "SELECT 1")
+                self.assertEqual(said, [])
+
+    def test_two_columns_of_the_same_name_are_both_shown(self) -> None:
+        conn = Db.connect(":memory:")
+        self.assertEqual(sql_guard.select(conn, "SELECT 1 AS id, 2 AS name, 3 AS id, 4 AS id"), ([{"id": 1, "name": 2, "id (2)": 3, "id (3)": 4}], 1))
+
+    def test_a_big_table_isn_t_loaded_for_the_rows_that_are_shown(self) -> None:
+        conn = Db.connect(":memory:")
+        sizes: list[int] = []
+
+        class Rows:
+            description = [("n",)]
+            left = 1300
+
+            def fetchmany(self, size: int) -> list[Any]:
+                sizes.append(size)
+                found, self.left = min(self.left, size), max(0, self.left - size)
+                return [(1,)] * found
+
+        rows, count = sql_guard._first_rows(Rows(), 200)
+        self.assertEqual((len(rows), count, max(sizes)), (200, 1300, 500))
+        self.assertEqual(sql_guard.select(conn, "SELECT 1 WHERE 0"), ([], 0))
+
+    def test_what_would_change_the_app_s_connection_is_refused(self) -> None:
+        st = self.studio()
+        db = Db.connect(os.path.join(self.root, "app.sqlite3"), foreign_keys=True)
+        db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+        for sql in ("BEGIN", "begin immediate", " -- x\n SAVEPOINT a", "/* a */ COMMIT", "END", "ROLLBACK", "RELEASE a", "PRAGMA foreign_keys = OFF", "PRAGMA main.query_only = 1",
+                    "PRAGMA case_sensitive_like(1)", "ATTACH ':memory:' AS other", "BEGIN /* open"):  # fmt: skip
+            with self.subTest(sql):
+                status, out = st.post("db/query", {"sql": sql, "allowWrite": True})
+                self.assertEqual((status, "changes the connection" in out["error"], db.in_transaction()), (422, True, False), out)
+        self.assertEqual(st.post("db/query", {"sql": "PRAGMA user_version = 7", "allowWrite": True})[0], 200)
+        self.assertEqual(db.query("PRAGMA user_version"), [{"user_version": 7}])
+        for sql in ("SET autocommit = 0", "START TRANSACTION", "LOCK TABLES t WRITE", "USE other"):
+            self.assertIsNotNone(sql_guard.connection_problem(sql, "mysql"), sql)
+        for sql in ("UPDATE t SET a = 1", "INSERT INTO t VALUES ('BEGIN')", ""):
+            self.assertIsNone(sql_guard.connection_problem(sql, "mysql"), sql)
+        db.table("notes").insert({"id": 1})
+        other = sqlite3.connect(os.path.join(self.root, "app.sqlite3"))
+        self.addCleanup(other.close)
+        self.assertEqual(other.execute("SELECT count(*) FROM notes").fetchone(), (1,))
 
 
 class ImpersonationTest(StudioCase):
@@ -700,9 +760,12 @@ class MigrationsTest(StudioCase):
             _lock = threading.RLock()
             _is_server = True
             dialect = "postgres"
+            breaks = False
 
             def query(self, sql: str, params: Any = ()) -> list[Any]:
                 said.append(sql.split("(")[0])
+                if self.breaks and ("unlock" in sql or "RELEASE_LOCK" in sql):
+                    raise ConnectionError("gone")
                 return []
 
             def query_one(self, sql: str, params: Any = ()) -> Any:
@@ -710,23 +773,48 @@ class MigrationsTest(StudioCase):
                 return answer
 
         server = Server()
-        for dialect, lock, unlock in (("postgres", "SELECT pg_advisory_lock", "SELECT pg_advisory_unlock"), ("mysql", "SELECT GET_LOCK", "SELECT RELEASE_LOCK")):
+        for dialect, lock, unlock in (("postgres", "SELECT pg_try_advisory_lock", "SELECT pg_advisory_unlock"), ("mysql", "SELECT GET_LOCK", "SELECT RELEASE_LOCK")):
             said.clear()
             server.dialect = dialect
             with self.assertRaises(ZeroDivisionError), Migrator(server)._alone():  # type: ignore[arg-type]
                 said.append("work")
                 raise ZeroDivisionError
             self.assertEqual(said, [lock, "work", unlock])
+            # Giving it back fails: the migration's own error is the one that is told
+            server.breaks = True
+            with self.assertLogs("lyn.db", "WARNING"), self.assertRaises(ZeroDivisionError), Migrator(server)._alone():  # type: ignore[arg-type]
+                raise ZeroDivisionError
+            server.breaks = False
         answer["got"] = 0
-        with self.assertRaisesRegex(Exception, "still running"), Migrator(server)._alone():  # type: ignore[arg-type]
-            self.fail("ran without the lock")
+        for server.dialect in ("postgres", "mysql"):
+            said.clear()
+            with patch.object(Migrator, "LOCK_WAIT", 0.25), self.assertRaisesRegex(Db.Error, "still running"), Migrator(server)._alone():  # type: ignore[arg-type]
+                self.fail("ran without the lock")
+            self.assertGreater(len(said), 1 if server.dialect == "postgres" else 0)  # (MySQL waits by itself)
 
     def test_one_that_fails_leaves_nothing(self) -> None:
         Db.connect(":memory:")
         st = self.studio(files={**self.FILES, "database/migrations/003_bad.sql": "CREATE TABLE bad (id INTEGER); SELECT * FROM nope;"})
-        self.assertEqual(st.post("migrations/run"), (500, {"error": "no such table: nope"}))
+        self.assertEqual(st.post("migrations/run"), (500, {"error": "Migration 003_bad: no such table: nope"}))
         self.assertEqual(sorted(Db.connection().tables()), ["_lyn_migrations", "more", "notes"])
         self.assertEqual([m["status"] for m in st.get("migrations")["migrations"]], ["ran", "ran", "pending"])
+
+    def test_the_error_of_a_migration_names_it_and_stays_what_it_was(self) -> None:
+        db = Db.connect(":memory:")
+
+        class Teapot(Exception):
+            status = 418
+
+        def raises(exc: Exception) -> Any:
+            def up(schema: Any, conn: Any) -> None:
+                raise exc
+
+            return up
+
+        for exc, told in ((Teapot("short"), "Migration 001: short"), (KeyError("x"), "'Migration 001: x'"), (sqlite3.IntegrityError(1062, "twice"), "(1062, 'Migration 001: twice')"), (Teapot(), "")):
+            with self.subTest(told), self.assertRaises(type(exc)) as caught:
+                Migrator(db).run([("001", raises(exc))])
+            self.assertEqual((str(caught.exception), getattr(caught.exception, "status", None)), (told, getattr(exc, "status", None)))
 
     def test_no_down_part_and_an_older_table(self) -> None:
         db = Db.connect(":memory:")

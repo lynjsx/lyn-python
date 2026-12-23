@@ -2,19 +2,29 @@
 hears the others' events: web workers, `lynpy queue:work`, cron scripts.
 
 A transport has `publish(channel, payload, ts) -> id`, `cursor()`, `since(after, channels, upto=None, limit=...)` (all
-channels when None) and `recent(limit)`; ids only ever grow. Studio's Live Hub also asks for `listing(events, among)`: the
+channels when None) and `recent(limit)`. Ids only ever grow, also when the server starts again, the table is a new one or
+Redis was emptied: a page that is open asks for what is newer than the last it has seen. So an id is the clock's
+milliseconds, or one more than the last. Studio's Live Hub also asks for `listing(events, among)`: the
 newest `events` events, each payload as the start of its JSON text, and the channels of the newest `among`.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any
 
 from .._json import dumps as json_dumps
 
+log = logging.getLogger("lyn")
+
 Event = dict[str, Any]  # {"id", "channel", "payload", "ts"}
+
+
+def clock() -> int:
+    """Now, in milliseconds."""
+    return time.time_ns() // 1_000_000
 
 
 def _decode(text: Any) -> Any:
@@ -59,7 +69,9 @@ class DatabaseTransport:
 
         conn = Db.connection(self._name)
         if self._ready is not conn:
-            Db.Schema(conn).create_missing(self.TABLE, self._columns)
+            if not conn.has_table(self.TABLE):
+                Db.Schema(conn).create_missing(self.TABLE, self._columns)
+                self._start_at_the_clock(conn)
             if not conn.in_transaction():  # (a rollback would take the new table away again)
                 self._ready = conn
         return conn
@@ -72,22 +84,47 @@ class DatabaseTransport:
         t.big_integer("created_at").index()
         t.index("channel", "id")
 
-    def publish(self, channel: str, payload: Any, ts: int) -> int:
-        conn = self._conn()
-        row = {"channel": channel, "payload": None if payload is None else json_dumps(payload), "created_at": int(ts)}
-        if conn.in_transaction():
-            # Its number would be taken now and seen only after the commit, when readers may be past it. (Not seen at
-            # all after a rollback: what it tells of didn't happen.)
-            conn.after_commit(lambda: self._insert(conn, row))
-            return 0
-        return self._insert(conn, row)
+    def _start_at_the_clock(self, conn: Any) -> None:
+        """PostgreSQL and MySQL number the rows themselves (SQLite: see _insert)."""
+        if conn.dialect == "postgres":
+            conn.query(f"SELECT setval(pg_get_serial_sequence('{self.TABLE}', 'id'), ?)", [clock()])
+        elif conn.dialect == "mysql":  # (which commits an open transaction, as the CREATE TABLE before it did)
+            conn.execute(f"ALTER TABLE {conn.quote_ident(self.TABLE)} AUTO_INCREMENT = {clock()}")
 
-    def _insert(self, conn: Any, row: dict[str, Any]) -> int:
-        new_id = int(conn.table(self.TABLE).insert(row))
+    def publish(self, channel: str, payload: Any, ts: int, *, written_on: Any = None) -> int:
+        """`written_on`: the connection of the write that this tells of, when it is done and committed."""
+        from ..db import Db, LiveNotice
+
+        conn = Db.connection(self._name)
+        row = {"channel": channel, "payload": None if payload is None else json_dumps(payload), "created_at": int(ts)}
+        with conn._lock:  # (another thread's transaction isn't this event's)
+            if conn.in_transaction():
+                # Its number would be taken now and seen only after the commit, when readers may be past it. (Not seen at
+                # all after a rollback: what it tells of didn't happen, unless that was a write on another connection.)
+                wait = conn.after_commit if written_on is None or written_on is conn else conn.after_transaction
+                wait(LiveNotice(lambda: self._insert(row)))
+                return 0
+            return self._insert(row)
+
+    def _insert(self, row: dict[str, Any]) -> int:
+        conn = self._conn()
+        if conn.dialect == "sqlite":
+            # In one step with the clock: AUTOINCREMENT alone begins at 1 again in a new database
+            table = conn.quote_ident(self.TABLE)
+            new_id = conn.insert(
+                f"INSERT INTO {table} (id, channel, payload, created_at) "
+                "VALUES (MAX(?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM sqlite_sequence WHERE name = ?)), ?, ?, ?)",
+                [clock(), self.TABLE, row["channel"], row["payload"], row["created_at"]],
+            )
+        else:
+            new_id = conn.table(self.TABLE).insert(row)
         if time.time() - self._last_prune >= 60:
             self._last_prune = time.time()
-            conn.table(self.TABLE).where("created_at", "<", int(time.time()) - self._retention).delete()
-        return new_id
+            try:
+                conn.table(self.TABLE).where("created_at", "<", int(time.time()) - self._retention).delete()
+            except Exception:
+                log.exception("old live events can't be removed")  # (the new one is stored)
+        return int(new_id)
 
     def cursor(self) -> int:
         return int(self._conn().table(self.TABLE).max("id") or 0)
@@ -139,9 +176,11 @@ class RedisTransport:
     # In one step: a reader that sees an event has seen every one numbered before it.
     _PUBLISH = (
         "local id = redis.call('INCR', KEYS[1]) "
+        "if id < tonumber(ARGV[3]) then id = tonumber(ARGV[3]) redis.call('SET', KEYS[1], ARGV[3]) end "
+        "id = string.format('%.0f', id) "
         "redis.call('ZADD', KEYS[2], id, id .. ' ' .. ARGV[1]) "
         "redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -1 - tonumber(ARGV[2])) "
-        "return id"
+        "return tonumber(id)"
     )
 
     def __init__(self, store: Any, *, max_events: int = 1000) -> None:
@@ -152,7 +191,7 @@ class RedisTransport:
 
     def publish(self, channel: str, payload: Any, ts: int) -> int:
         body = json_dumps({"channel": channel, "payload": payload, "ts": int(ts)})
-        return int(self._store.command("EVAL", self._PUBLISH, "2", self._cursor_key, self._events_key, body, str(self._max)))
+        return int(self._store.command("EVAL", self._PUBLISH, "2", self._cursor_key, self._events_key, body, str(self._max), str(clock())))
 
     def cursor(self) -> int:
         return int(self._store.command("GET", self._cursor_key) or 0)

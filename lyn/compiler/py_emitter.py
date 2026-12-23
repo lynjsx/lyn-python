@@ -354,6 +354,8 @@ class PyEmitter:
             compiled.append("__lyn_state = {}")
             compiled.append("__lyn_live = {}")
             compiled.append("__lyn_props = {}")
+            if comp.live_vars:
+                compiled.append("__LynLiveHub.page_cursor()")  # before anything it shows is read
             compiled.append(_SETUP_MARK)
 
         state_var_names = self._state_var_names(comp)

@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 from devtools_base import call, together
 from test_align_database import _options
@@ -97,6 +98,33 @@ class ServerCases(StudioCase):
         self.assertEqual(sorted(n for o in out for n in o), ["001_notes", "002_more"], out)
         out = together(*[lambda c=self.another(): Migrator(c).rollback(folder) for _ in range(2)])
         self.assertEqual(sorted(n for o in out for n in o), ["001_notes", "002_more"], out)
+
+    def test_a_migrator_doesn_t_wait_for_ever(self) -> None:
+        other = Migrator(self.another())
+        with Migrator(self.conn)._alone(), patch.object(Migrator, "LOCK_WAIT", 1), self.assertRaisesRegex(Db.Error, "still running"):
+            other.run([("001", "CREATE TABLE late (id INTEGER)")])
+        self.assertEqual(other.run([("001", "CREATE TABLE late (id INTEGER)")]), ["001"])
+
+    def test_the_sql_runner_waits_for_the_end_of_an_open_transaction(self) -> None:
+        st = self.studio()
+        self.conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+        self.conn.execute("BEGIN")
+        self.conn.execute("INSERT INTO notes VALUES (1)")
+        status, out = st.post("db/query", {"sql": "SELECT id FROM notes"})
+        self.assertEqual((status, "transaction is open" in out["error"]), (500, True), out)
+        self.conn.execute("COMMIT")
+        self.assertEqual(self.another().table("notes").count(), 1)
+        self.assertEqual(st.post("db/query", {"sql": "SELECT id AS n, id + 1 AS n FROM notes"})[1]["rows"], [{"n": 1, "n (2)": 2}])
+
+    def test_a_refused_statement_leaves_nothing_open(self) -> None:
+        self.conn.execute("CREATE TABLE people (email VARCHAR(40) NOT NULL UNIQUE)")
+        self.conn.table("people").insert({"email": "a"})
+        for run in (self.conn.execute, self.conn.query):
+            for value in ("a", None):
+                with self.assertRaises(Exception):
+                    run("INSERT INTO people (email) VALUES (?)", [value])
+        self.conn.table("people").insert({"email": "b"})
+        self.assertEqual(self.another().table("people").count(), 2)
 
     def test_a_job_is_tried_again_once(self) -> None:
         Queue.use_database()

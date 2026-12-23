@@ -250,7 +250,7 @@ class MigrationsTest(ConnectionsCase):
     def test_one_that_fails(self) -> None:
         self.open("default", "reports")
         st = self.with_migrations(**{"001_ok_dot_sql": "CREATE TABLE first (id INTEGER)", "002_bad_dot_py": f"def up(schema, db):\n    raise RuntimeError({SECRET_ADDRESS + ' gone'!r})\n"})
-        self.assertEqual(self.ask(st, "migrations/run", {}, "reports"), (500, {"error": "postgresql://••••••••@db.internal:5432/x gone"}))
+        self.assertEqual(self.ask(st, "migrations/run", {}, "reports"), (500, {"error": "Migration 002_bad: postgresql://••••••••@db.internal:5432/x gone"}))
         Db.connection().execute("CREATE TABLE after_it (id INTEGER)")  # the default connection is itself again
         self.assertEqual((Db.connection().tables(), Db.connection("reports").tables()), (["after_it"], ["_lyn_migrations", "first"]))
 

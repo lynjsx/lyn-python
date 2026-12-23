@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -301,14 +302,15 @@ class DatabaseCases:
         self.assertIsInstance(post["created_at"], datetime)
         self.assertLess(abs((datetime.now(timezone.utc).replace(tzinfo=None) - post["created_at"]).total_seconds()), 30)
         Live.channel("posts")
+        heard = lambda: len(Live.recent_events())  # noqa: E731
         with Post.edit(post["id"]) as row:
             row["meta"]["a"].append(2)
             row["title"] = row["title"].strip()
         self.assertEqual((Post.find(post["id"])["meta"], Post.find(post["id"])["title"]), ({"a": [1, 2]}, "Hi"))
-        self.assertEqual(Live.cursor(), 1)
+        self.assertEqual(heard(), 1)
         with Post.edit(post["id"]) as row:
             row["title"] = "Hi"
-        self.assertEqual(Live.cursor(), 1)  # nothing changed, so nothing was written
+        self.assertEqual(heard(), 1)  # nothing changed, so nothing was written
         self.assertEqual(Post.changes({"a": 1, "b": 2}, {"a": 1, "b": 3}), {"b": (2, 3)})
         with self.assertRaises(Db.Error):
             with Post.edit(-1):
@@ -463,7 +465,7 @@ class ServerCases(DatabaseCases):
         Db.table("users").insert({"name": "x"})
         self.assertTrue(Db.in_transaction())
         self.conn.execute("ROLLBACK")
-        self.assertEqual((Db.table("users").count(), Live.cursor()), (0, 0))
+        self.assertEqual((Db.table("users").count(), Live.recent_events()), (0, []))
 
     def test_queue_and_live_events_in_tables(self) -> None:
         for name in ("_lyn_jobs", "_lyn_live_events"):
@@ -483,6 +485,7 @@ class ServerCases(DatabaseCases):
         self.assertIsNone(Queue.work_next())
         events = Live.events_since(0, ["jobs"])["events"]
         self.assertEqual([e["payload"]["status"] for e in events], ["queued", "running", "completed"])
+        self.assertGreater(events[0]["id"], (time.time() - 60) * 1000)  # a new table's numbers begin at the clock
 
     def test_two_at_once_both_count(self) -> None:
         self.seed()

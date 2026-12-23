@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,9 @@ import time
 import unittest
 from typing import Any
 
-from lyn import Cache, Db, Live
+from devtools_base import together
+
+from lyn import Cache, Db, Live, LiveHub
 from lyn.http.app import App
 from lyn.http.request import Request
 from lyn.project import Project
@@ -38,7 +41,7 @@ class FakeRedis:
         with self.lock:
             name = parts[0]
             if name == "EVAL":
-                self.number += 1
+                self.number = max(self.number + 1, int(parts[7]))
                 self.events = [*self.events, (self.number, f"{self.number} {parts[5]}")][-int(parts[6]):]
                 return self.number
             if name == "GET":
@@ -54,6 +57,28 @@ class FakeRedis:
 class SharedEvents:
     def use(self) -> None:
         raise NotImplementedError
+
+    def begin_again(self) -> None:
+        """The server starts again, with nothing left of the events it had."""
+        Live.reset()
+        self.use()
+        Live.channel("news")
+
+    def test_the_numbers_go_on_after_a_restart(self) -> None:
+        for i in range(5):
+            Live.notify("news", i)
+        old = Live.cursor()
+        time.sleep(0.01)
+        self.begin_again()
+        event = Live.notify("news", "new")
+        self.assertGreater(event.id, old)
+        answer = Live.events_since(old, ["news"])
+        self.assertGreater(answer["cursor"], old)
+        self.assertEqual(answer["events"][-1]["id"], event.id)
+
+    def test_many_at_the_same_moment_have_a_number_each(self) -> None:
+        found = together(*[lambda: [Live.notify("news", i).id for i in range(20)]] * 5)
+        self.assertEqual(len({n for part in found for n in part}), 100)
 
     def setUp(self) -> None:
         Db.reset()
@@ -114,6 +139,11 @@ class DatabaseEventsTest(SharedEvents, unittest.TestCase):
         Db.connect(os.path.join(self.root, "app.sqlite3"), wal=True)
         Live.use_database()
 
+    def begin_again(self) -> None:
+        Db.reset()
+        os.unlink(os.path.join(self.root, "app.sqlite3"))
+        super().begin_again()
+
     def test_another_process_updates_this_ones_pages(self) -> None:
         Db.connection().execute("CREATE TABLE news (id INTEGER PRIMARY KEY, title TEXT)")
         code = (
@@ -165,7 +195,159 @@ class RedisServerTest(RedisEventsTest):
         host, _, port = os.environ["LYN_TEST_REDIS"].partition(":")
         store = Cache.RedisStore(host=host, port=int(port or 6379), prefix="lyntest:")
         store.command("DEL", "lyntest:live:cursor", "lyntest:live:events")
+        self.addCleanup(store.command, "DEL", "lyntest:live:cursor", "lyntest:live:events")
         Live.use_redis(store)
+
+
+class TwoDatabasesTest(unittest.TestCase):
+    """The events are kept in one database, and the app writes in another."""
+
+    def setUp(self) -> None:
+        Db.reset()
+        Live.reset()
+        self.addCleanup(Db.reset)
+        self.addCleanup(Live.reset)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in ("default", "second"):
+            conn = Db.connect(os.path.join(tmp.name, name + ".sqlite3"), name=name)
+            conn.execute("CREATE TABLE news (id INTEGER PRIMARY KEY, title TEXT)")
+        Live.channel("news")
+
+    def writes(self, events_in: str, write_in: str) -> None:
+        Live.use_database(events_in)
+        news, events = Db.connection(write_in), Db.connection(events_in)
+        start = Live.cursor()
+
+        def heard(count: int, why: str) -> None:
+            nonlocal start
+            answer = Live.events_since(start, ["news"])
+            self.assertEqual(len(answer["events"]), count, why)
+            start = answer["cursor"]
+
+        news.table("news").insert({"title": "a"})
+        heard(1, "a write")
+        with news.transaction():
+            news.table("news").insert({"title": "b"})
+            heard(0, "not committed yet")
+        heard(1, "a transaction")
+        with self.assertRaises(KeyError), news.transaction():
+            news.table("news").insert({"title": "c"})
+            raise KeyError
+        heard(0, "rolled back")
+        # The events' connection has a transaction of its own open, and takes it back: what was written elsewhere stays
+        with self.assertRaises(KeyError), events.transaction():
+            with news.transaction():
+                news.table("news").insert({"title": "d"})
+            raise KeyError
+        heard(1, "a rollback on the events' own connection")
+        with self.assertRaises(KeyError), events.transaction():
+            Live.notify("news", "taken back")
+            raise KeyError
+        heard(0, "Live.notify() belongs to the open transaction")
+        # A transaction that the app begins and ends on the driver itself
+        driver = news._ensure_sqlite()
+        driver.execute("BEGIN")
+        news.table("news").insert({"title": "e"})
+        heard(0, "not committed yet, on the driver")
+        driver.commit()
+        heard(1, "a transaction on the driver")
+        own = events._ensure_sqlite()
+        own.execute("BEGIN")
+        news.table("news").insert({"title": "f"})
+        own.rollback()
+        heard(1, "a transaction on the events' driver")
+
+    def test_events_in_the_second_database(self) -> None:
+        self.writes("second", "default")
+
+    def test_events_in_the_first_database(self) -> None:
+        self.writes("default", "second")
+
+    def test_only_live_events_run_after_an_end_nobody_told_of(self) -> None:
+        conn = Db.connection()
+        ran: list[str] = []
+        conn._ensure_sqlite().execute("BEGIN")
+        conn.after_commit(lambda: ran.append("mail"))
+        conn._ensure_sqlite().rollback()
+        conn.query("SELECT 1")
+        self.assertEqual(ran, [])  # (it may have been a rollback, and it was)
+        conn.execute("BEGIN")
+        conn.after_commit(lambda: ran.append("mail"))
+        conn.execute("COMMIT")
+        self.assertEqual(ran, ["mail"])
+
+    def test_old_events_that_can_t_be_removed_don_t_fail_the_write(self) -> None:
+        Live.use_database()
+        Live.cursor()
+        Db.connection().execute(
+            "CREATE TRIGGER keep BEFORE DELETE ON _lyn_live_events BEGIN SELECT RAISE(ABORT, 'kept'); END"
+        )
+        Live.notify("news", "old")
+        LiveHub._transport._retention, LiveHub._transport._last_prune = -10, 0.0
+        with self.assertLogs("lyn", "ERROR"):
+            self.assertGreater(Live.notify("news", "new").id, 0)
+        self.assertEqual(Live.recent_events(1)[0]["payload"], "new")
+
+
+PAGE = """
+from lyn import Live
+
+def total():
+    Live.record_read("news")
+    Live.notify("news", "came while the page was made")
+    return 1
+
+def Index():
+    n = live(total())
+    m = live(total())
+    return <p>{n} {m}</p>
+"""
+
+
+class PageNumberTest(unittest.TestCase):
+    def setUp(self) -> None:
+        for part in (Db, Live):
+            part.reset()
+            self.addCleanup(part.reset)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def page(self, source: str) -> str:
+        folder = os.path.join(self.root, "ui", "pages")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "index.lynpy"), "w", encoding="utf-8") as fh:
+            fh.write(source)
+        answer = App(Project(self.root)).handle(Request.build(method="GET", path="/"))
+        html = answer.body_string
+        self.assertEqual(answer.status, 200, html)
+        return html
+
+    def numbers(self, html: str) -> list[int]:
+        return [int(n) for n in re.findall(r"cursor(?:&quot;|\\?\"):\s*(\d+)", html)]
+
+    def test_a_change_while_the_page_is_made_reaches_it(self) -> None:
+        Live.channel("news")
+        numbers = self.numbers(self.page(PAGE))
+        self.assertEqual((len(numbers), len(set(numbers))), (2, 1), numbers)  # one number for all its live values
+        self.assertEqual(len(Live.events_since(numbers[0], ["news"])["events"]), 2)
+
+    def test_a_store_that_is_down_doesn_t_take_the_page_with_it(self) -> None:
+        class Down(FakeRedis):
+            def command(self, *parts: str) -> Any:
+                asked.append(parts[0])
+                raise ConnectionError("refused")
+
+        asked: list[str] = []
+        Live.use_redis(Down())
+        with self.assertLogs("lyn", "WARNING") as logged:
+            numbers = self.numbers(self.page(PAGE.replace("    Live.notify", "    # ")))
+        self.assertEqual((numbers, len(logged.output), asked), ([0, 0], 1, ["GET"]))
+        # A page without live values doesn't ask at all
+        asked.clear()
+        self.page("def Index():\n    n = state(1)\n    return <p>{n}</p>\n")
+        self.assertEqual(asked, [])
 
 
 class MemoryEventsTest(SharedEvents, unittest.TestCase):
@@ -175,7 +357,22 @@ class MemoryEventsTest(SharedEvents, unittest.TestCase):
     test_many_events_come_in_parts = None  # (in memory there is no limit to one answer)
 
     def test_a_page_that_is_ahead(self) -> None:
-        self.assertEqual(Live.events_since(999, ["news"])["cursor"], 0)
+        self.assertEqual(Live.events_since(self.start + 10**9, ["news"]), Live.events_since(self.start, ["news"]))
+
+    def test_a_page_of_before_this_process_hears_that_all_its_channels_changed(self) -> None:
+        Live.channel("jobs")
+        answer = Live.events_since(self.start - 5, ["news", "jobs", "secret"])
+        self.assertEqual([(e["channel"], e["payload"], e["id"]) for e in answer["events"]],
+                         [("jobs", None, answer["cursor"]), ("news", None, answer["cursor"])])
+        self.assertEqual(Live.events_since(answer["cursor"], ["news", "jobs"])["events"], [])  # once
+        self.assertEqual(Live.events_since(0, ["news"])["events"], [])  # (0: a page that has no number)
+
+    def test_a_page_that_was_away_for_long_hears_it_too(self) -> None:
+        first = Live.notify("jobs", 0).id
+        for i in range(LiveHub.MAX_EVENTS):
+            Live.notify("jobs", i)
+        self.assertEqual([e["channel"] for e in Live.events_since(first - 1, ["news"])["events"]], ["news"])
+        self.assertEqual(Live.events_since(first, ["news"])["events"], [])  # (nothing it needs is gone)
 
 
 if __name__ == "__main__":

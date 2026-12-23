@@ -782,10 +782,11 @@ class App:
                 LiveHub.register_sse_queue(q)
                 try:
                     # Read after the queue is there, so an event that comes in between is in one of the two (or both)
-                    last = 0
-                    for ev in LiveHub.events_since(since, channels=allowed, user=user)["events"]:
-                        last = ev["id"]
-                        yield f"id: {ev['id']}\ndata: {json_dumps(ev)}\n\n".encode("utf-8")
+                    last = int(since)
+                    while missed := LiveHub.events_since(last, channels=allowed, user=user)["events"]:  # (some at a time)
+                        for ev in missed:
+                            last = max(last, ev["id"])
+                            yield f"id: {ev['id']}\ndata: {json_dumps(ev)}\n\n".encode("utf-8")
                     deadline = time.monotonic() + timeout_sec
                     last_ping = time.monotonic()
                     while True:
