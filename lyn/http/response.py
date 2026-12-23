@@ -13,6 +13,7 @@ from .._json import dumps as json_dumps
 
 # CR, LF and NUL end a header line: a value holding one could add headers or split the response.
 _BAD_HEADER_RE = re.compile(r"[\r\n\x00]")
+_CONTROLS = "".join(map(chr, range(0x20)))
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _STREAM_END = object()
 # Streams wait for data in threads of their own. In the event loop's default pool (about CPU count + 4 threads, the
@@ -41,9 +42,10 @@ def _utf8(text: str) -> bytes:
 def is_external_url(location: Any) -> bool:
     """True when a redirect target names a host (`https://x`, `//x`, `/\\x`) or a scheme (`javascript:`).
 
-    Browsers drop tabs and newlines and treat `\\` like `/`, so `/\\evil.example` and `/<TAB>/evil.example` count too.
+    Browsers drop tabs and newlines, and any control character before an address, and treat `\\` like `/`, so
+    `/\\evil.example` and `/<TAB>/evil.example` count too.
     """
-    raw = re.sub(r"[\t\n\r]", "", str(location)).lstrip("\x00 \x0b\x0c").replace("\\", "/")
+    raw = re.sub(r"[\t\n\r]", "", str(location)).lstrip(_CONTROLS + " ").replace("\\", "/")
     if raw.startswith("//"):
         return True
     return bool(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw))

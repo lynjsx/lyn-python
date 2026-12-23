@@ -188,7 +188,8 @@ class HardeningBaselineTest(unittest.TestCase):
 
     # H-09 Redirect helpers stay on this site unless told otherwise.
     def test_h09_redirects_stay_on_site(self) -> None:
-        for bad in ("//evil.example", "/\\evil.example", "https://evil.example/x", "javascript:alert(1)", "/\t/evil.example"):
+        for bad in ("//evil.example", "/\\evil.example", "https://evil.example/x", "javascript:alert(1)", "/\t/evil.example", " //evil.example",
+                    "\x01//evil.example", "\x1f/\\evil.example", "\x02https://evil.example"):
             with self.assertRaises(ValueError, msg=bad):
                 Response.redirect(bad)
         self.assertEqual(Response.redirect("/next?a=1").headers["location"], "/next?a=1")
