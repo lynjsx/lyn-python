@@ -94,6 +94,8 @@ Where it differs from the contract, it is stricter:
 - `Origin: null` is another site, whatever `Sec-Fetch-Site` says.
 - `X-Lyn-Studio: 1` is asked of reads too.
 
+The SQL runner also keeps every column of a query that names two of them alike: the second one is called `name (2)`.
+
 A proxy or gateway in front of a demo site on purpose needs a `guard`, and has to take those headers out of the requests
 for `/_lyn/studio`.
 
