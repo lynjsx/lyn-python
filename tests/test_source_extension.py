@@ -14,7 +14,7 @@ from devtools_base import call
 from test_devtools_studio import StudioCase
 
 from lyn import App, Config, Db, Project
-from lyn._sources import extension, stem, target
+from lyn._sources import discover, extension, stem, target
 from lyn.cli import Cli
 from lyn.compiler.file_compiler import FileCompiler
 from lyn.config import ConfigError
@@ -105,6 +105,13 @@ class SourceExtensionTest(StudioCase):
         self.assertEqual([], glob.glob(os.path.join(compiled, "old.[0-9a-f]*")))
         self.assertTrue(glob.glob(os.path.join(compiled, "old.lpy.*.py")))
         self.assertTrue(os.path.exists(os.path.join(compiled, "mine.py")), "somebody else's file")
+
+    def test_what_is_no_source_of_the_app(self) -> None:
+        project = self.project({"ui/a.lynpy": "", "ui/node_modules/x/b.lynpy": "", "ui/deep/.git/c.lpy": "", "ui/built/d.lynpy": "", "ui/z.lynpy/e.lpy": ""})
+        root = os.path.join(self.root, "ui")
+        os.symlink("somebody@nowhere", os.path.join(root, ".#a.lynpy"))  # (Emacs' lock on a file that is open)
+        found = discover([root, os.path.join(root, "deep"), project.config.root], os.path.join(root, "built"))
+        self.assertEqual([os.path.join(root, "a.lynpy"), os.path.join(root, "z.lynpy", "e.lpy")], found)
 
     def test_the_same_thing_in_two_files(self) -> None:
         page = "def {}():\n    return <p>x</p>\n"

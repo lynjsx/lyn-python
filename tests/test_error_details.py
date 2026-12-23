@@ -8,12 +8,13 @@ import json
 import logging
 import os
 import re
+import sys
 import unittest
 from typing import Any
 from unittest.mock import patch
 
 from devtools_base import DevtoolsCase, Studio, call, data
-from lyn import App, Config, Project
+from lyn import App
 from lyn.compiler.file_compiler import FileCompiler
 from lyn.compiler.py_emitter import compile_module
 from lyn.env import Env
@@ -283,12 +284,26 @@ class WhomTest(DevtoolsCase):
             page = html.unescape(error_details.page(exc, config, request))
             self.assertIn("test_error_details.py", page)
             self.assertRegex(page, r"decoder.py:\d+ in ")
+        self.assertIn("Internal Server Error", error_details.page(ValueError("x"), None, request))
         page = html.unescape(error_details.page(CompileError("x", os.path.join(self.root, "gone.lynpy"), 3), config, request))
         self.assertIn("gone.lynpy:3", page)
         self.assertNotIn(" | ", page)
         self.assertEqual(error_details.fields(ValueError("x"), None, request), {"error": "Internal Server Error"})
         self.assertEqual(error_details.fields(ValueError("x"), config, None), {"error": "Internal Server Error"})
         self.assertEqual(error_details.fields(ValueError("x"), config, request), {"error": "x", "exception": "ValueError"})
+
+    def test_a_library_that_fails_is_told_by_the_line_that_called_it(self) -> None:
+        library = ".venv/lib/python/site-packages/odd_library.py"
+        app = self.app(files={
+            library: "def work():\n    raise ValueError('from the library')\n",
+            "ui/pages/index.lynpy": "def Index():\n    import odd_library\n\n\n    odd_library.work()\n    return <p>never</p>\n",
+            "ui/pages/other.lynpy": "import json\n\n\ndef Other():\n    json.loads('{')\n    return <p>never</p>\n",
+        })  # fmt: skip
+        self.addCleanup(sys.modules.pop, "odd_library", None)
+        with patch.object(sys, "path", [os.path.join(self.root, os.path.dirname(library)), *sys.path]):
+            for path, place in (("/", "ui/pages/index.lynpy:5 in Index"), ("/other", "ui/pages/other.lynpy:5 in Other")):
+                told = html.unescape(call(app, "GET", path, {"accept": "text/html"}).body_string)
+                self.assertIn(f"\n\n{place}\n\n", told)
 
     def test_secrets_of_the_env_file(self) -> None:
         self.write(".env", "MAIL_PASSWORD=hunter2-mail\n")

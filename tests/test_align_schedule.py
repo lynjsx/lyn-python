@@ -317,6 +317,7 @@ class SystemZoneTest(EmptySchedule):
         for expression, at, due in (
             ("30 2 * * *", datetime(2027, 3, 14, 3, 0), True), ("30 2 * * *", datetime(2027, 3, 14, 3, 1), False), ("30 2 * * *", datetime(2027, 3, 15, 3, 0), False),
             ("30 1 * * *", datetime(2027, 11, 7, 1, 30), True), ("30 1 * * *", datetime(2027, 11, 7, 1, 30, fold=1), False), ("*/30 * * * *", datetime(2027, 11, 7, 1, 30, fold=1), True),
+            ("* 1 * * *", datetime(2027, 11, 7, 1, 30, fold=1), True), ("30 * * * *", datetime(2027, 11, 7, 1, 30, fold=1), True),
         ):  # fmt: skip
             self.assertEqual(Schedule.matches(expression, at), due, f"{expression} {at!r}")
 

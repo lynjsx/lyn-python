@@ -139,6 +139,8 @@ class DatabaseTest(StudioCase):
         self.assertEqual(cols, [{"name": "two words", **unknown}, {"name": "id", **unknown}])
         self.assertEqual(table_reader.count(conn, "order-items"), 1)
         self.assertEqual(table_reader.rows(conn, "order-items", cols, 5, 0), [{"two words": "x", "id": 1}])
+        conn.execute('INSERT INTO "order-items" VALUES (?, ?)', ("a", 2))
+        self.assertEqual([r["id"] for r in table_reader.rows(conn, "order-items", cols, 5, 0)], [2, 1])  # the newest first
         with self.assertRaises(sqlite3.OperationalError):
             table_reader.columns(conn, "missing")
 

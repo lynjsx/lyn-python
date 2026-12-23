@@ -79,6 +79,15 @@ class TextsTest(DevtoolsCase):
                     hidden = name in ("HOOK_WEBHOOK", "DB_PASSWORD", "SLACK_URL", "KEY_FILE")
                     self.assertEqual(_masking.message(f"it is {value}, yes"), "it is ••••••••, yes" if hidden else f"it is {value}, yes")
 
+    def test_a_secret_that_a_folder_here_is_named_like(self) -> None:
+        self.write(".env", "SESSION_KEY=storage\n")
+        self.write("storage/x", "")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        with patch.dict(os.environ):
+            Env.load(".env")
+            self.assertEqual(_masking.message("the key is storage"), "the key is ••••••••")
+
     def test_names_of_secrets(self) -> None:
         for name in ("password", "user_password", "PWD", "apiKey", "api-key", "X-Session-Token", "cardNumber", "ssn", "userSsn", "SSN", "otp", "otp_codes", "loginOtp", "csrf_token", "cvc", "Authorization", "'$.token'"):
             self.assertTrue(_masking.is_secret_name(name), name)
