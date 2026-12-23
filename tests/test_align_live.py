@@ -90,7 +90,11 @@ class SharedEvents:
         self.start = Live.cursor()
 
     def tearDown(self) -> None:
+        reader = Live._pump
         Live.reset()
+        if reader is not None:  # (it would open the database once more, and make its folder again)
+            Live._wake.set()
+            reader.join(10)
         Db.reset()
 
     def test_events_have_growing_numbers_and_are_read_once(self) -> None:
