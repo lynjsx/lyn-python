@@ -35,6 +35,16 @@ VARIABLES = (
 class DevtoolsCase(unittest.TestCase):
     """Each test starts with no database, users, jobs, cache or LYN_ variables, and leaves none."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        # Everything temporary is in one folder that goes at the end, with what Lyn itself keeps there ("Run now")
+        tmp = tempfile.TemporaryDirectory(prefix="lyn-devtools-", ignore_cleanup_errors=True)
+        cls.addClassCleanup(tmp.cleanup)
+        for change in (patch.object(tempfile, "tempdir", os.path.realpath(tmp.name)), patch.dict(os.environ, {"TMPDIR": os.path.realpath(tmp.name)})):
+            change.start()
+            cls.addClassCleanup(change.stop)
+
     def setUp(self) -> None:
         kept = {k: os.environ.pop(k, None) for k in VARIABLES}
         self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in kept.items()])

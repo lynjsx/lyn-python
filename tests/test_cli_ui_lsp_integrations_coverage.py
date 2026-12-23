@@ -15,7 +15,7 @@ import urllib.error
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from lyn import App, Config, Project, Queue, Request, Schedule
+from lyn import App, Config, Db, Project, Queue, Request, Schedule
 from lyn.cli import Cli, main as cli_main
 from lyn.errors import LynError
 from lyn.integrations.asgi import AsgiApp
@@ -44,6 +44,7 @@ class CliCoverageTest(unittest.TestCase):
             os.environ["LYN_SPLIT_ROLE"] = self._saved_split
 
     def test_cli_commands_and_error_paths(self) -> None:
+        self.addCleanup(Db.reset)  # the app's database: another test would make its folder again
         with patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
             self.assertEqual(Cli.run(["version"]), 0)
             self.assertEqual(Cli.run(["help"]), 0)

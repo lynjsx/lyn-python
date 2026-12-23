@@ -237,6 +237,7 @@ class NotationTest(unittest.TestCase):
 class ShapesTest(DevtoolsCase):
     @classmethod
     def setUpClass(cls) -> None:
+        super().setUpClass()
         cls.shapes = shapes()
 
     def setUp(self) -> None:

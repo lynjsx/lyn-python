@@ -154,13 +154,13 @@ class Cli:
         return (pos[wanted] if len(pos) > wanted else os.getcwd()), pos[:wanted], opts
 
     @staticmethod
-    def _write_new(path: str, content: str) -> bool:
+    def _write_new(path: str, content: str, mode: int = 0o666) -> bool:
         """Writes a new file. One that is there already keeps its content: `lynpy new .` in an app is a slip."""
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if os.path.lexists(path):
             print(f"Kept existing {path}")
             return False
-        with open(path, "x", encoding="utf-8") as fh:
+        with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, mode)) as fh:
             fh.write(content)
         return True
 
@@ -183,8 +183,7 @@ class Cli:
             if name.endswith("_create_users.py") and glob.glob(os.path.join(glob.escape(os.path.dirname(path)), "*_create_users.py")):
                 continue
             try:
-                if self._write_new(path, content) and name == ".env":
-                    os.chmod(path, 0o600)
+                self._write_new(path, content, 0o600 if name == ".env" else 0o666)
             except OSError as exc:  # a file where a folder has to be, a folder nobody may write in
                 raise UsageError(f"Can't write {path}: {exc.strerror}") from exc
         print(f"Created lyn-python app in {target} (the layout: docs/project-structure.md)")

@@ -16,6 +16,7 @@ from lyn import (
     AppTester,
     AsgiApp,
     Config,
+    Db,
     DjangoAdapter,
     Project,
     WsgiMiddleware,
@@ -31,6 +32,7 @@ TASKBOARD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "e
 
 class CliLspStudioIntegrationsTest(unittest.TestCase):
     def test_cli_new_check_list_compile_cache_clear(self) -> None:
+        self.addCleanup(Db.reset)  # the app's database: another test would make its folder again
         with tempfile.TemporaryDirectory() as tmp:
             app_dir = os.path.join(tmp, "demo_app")
 

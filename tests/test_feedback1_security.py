@@ -39,10 +39,14 @@ def make_app(files: dict[str, str], **cfg_kw: object) -> tuple[str, App]:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(textwrap.dedent(src))
-    cfg = Config.load_file(root)
-    for k, v in cfg_kw.items():
-        setattr(cfg, k, v)
-    return root, App(Project(cfg))
+    try:
+        cfg = Config.load_file(root)
+        for k, v in cfg_kw.items():
+            setattr(cfg, k, v)
+        return root, App(Project(cfg))
+    except BaseException:  # (for the tests of what doesn't compile)
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def call(app: App, method: str, path: str, headers: dict[str, str] | None = None, body: bytes | str = b"", ip: str = "127.0.0.1") -> Response:
