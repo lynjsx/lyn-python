@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from lyn import Admin, App, Auth, Config, Db, Env, Permission, Permissions, Project, Request, Response, admin, permission
-from lyn.admin_panel import AdminPanel
+from lyn.admin_panel import AdminPanel, _AccountsUnreachable
 from lyn.errors import LynError, RateLimitError, RpcError
 from lyn.http.uploaded_file import UploadedFile
 
@@ -673,7 +673,7 @@ def Home():
         # (test_devtools_unreachable.py: what the console answers then)
         with patch.object(Db, "table", side_effect=RuntimeError("db fail")), self.assertRaises(RuntimeError):
             panel._rbac_users()
-        with patch.object(Db, "has_table", side_effect=RuntimeError("db fail")), self.assertRaises(RuntimeError):
+        with patch.object(Db, "has_table", side_effect=RuntimeError("db fail")), self.assertRaisesRegex(_AccountsUnreachable, "db fail"):
             AdminPanel._has_db_users_table()
 
         # Login / Logout / Dev-login edge cases
@@ -765,7 +765,7 @@ def Home():
         os.environ["APP_ENV"] = "production"
         self.assertFalse(db_panel._is_local_dev_quick_login_allowed(_make_req("/_lyn/admin")))
         os.environ.pop("APP_ENV", None)
-        with patch.object(Auth, "impersonatable_accounts", side_effect=RuntimeError("err")), self.assertRaises(RuntimeError):
+        with patch.object(Auth, "impersonatable_accounts", side_effect=RuntimeError("err")), self.assertRaisesRegex(_AccountsUnreachable, "err"):
             db_panel._dev_admin_accounts(_make_req("/_lyn/admin"))  # (test_devtools_unreachable.py: what is answered then)
         with patch.object(Auth, "impersonatable_accounts", return_value=["not-a-dict", {"id": 1, "role": "admin"}]):
             accs = db_panel._dev_admin_accounts(_make_req("/_lyn/admin"))
