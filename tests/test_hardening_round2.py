@@ -349,6 +349,11 @@ class HardeningRound2Test(unittest.TestCase):
         self.assertNotIn("hunter2", seen)
         self.assertEqual(Queue.progress(b)["error"], "The file has no rows")
         self.assertIn("hunter2", json.dumps(Queue.failed_jobs()))
+        # In development too: a visitor may sit behind a tunnel
+        os.environ["LYN_ENV"] = "local"
+        for job, said in ((a, "The job failed"), (b, "The file has no rows")):
+            self.assertEqual((Queue.progress(job)["status"], Queue.progress(job)["error"]), ("failed", said))
+        self.assertNotIn("hunter2", json.dumps([Queue.progress(a), Live.recent_events()]))
 
     # --- H-43, H-50 ----------------------------------------------------------------------------------------
 

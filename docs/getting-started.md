@@ -37,7 +37,7 @@ Open:
 - Lyn Studio: `http://127.0.0.1:8080/_lyn/studio`
 - Lyn Admin: `http://127.0.0.1:8080/_lyn/admin`
 
-> **Production safety:** Hot Module Replacement (`/_lyn/hmr`, `<meta name="lyn-hmr">`, `hmr.js`), Lyn Studio, and debug error messages are automatically disabled whenever `LYN_ENV=production` or `APP_ENV=production` (or when `hot_reload=False`). Static pages in production continue to ship **0 bytes of JavaScript**.
+> **Production safety:** Hot Module Replacement (`/_lyn/hmr`, `<meta name="lyn-hmr">`, `hmr.js`), Lyn Studio, and debug error messages are automatically disabled whenever `LYN_ENV`, else `APP_ENV`, is `production` or any name other than `development`, `dev`, `local`, `test` and `testing` (or when `hot_reload=False`). Static pages in production continue to ship **0 bytes of JavaScript**.
 
 ## Project Layout
 

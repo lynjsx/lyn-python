@@ -148,7 +148,7 @@ payload = Auth.decode_session(token)  # returns dict or None if tampered/expired
 
 The secret comes from `Auth.set_secret(...)` or the `LYN_APP_SECRET` environment variable. Without one:
 
-- in production (`LYN_ENV` or `APP_ENV` = `production`), signing or checking a session raises `LynError`;
+- in production (`LYN_ENV` or `APP_ENV` = `production`, or a name that isn't known, such as `staging`), signing or checking a session raises `LynError`;
 - anywhere else, Lyn makes a random secret for the process and logs a warning, so sessions and signed URLs end
   when the process stops.
 

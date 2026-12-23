@@ -20,7 +20,7 @@ Enabled automatically by `lynpy serve` (disable with `--no-hot`) or programmatic
 
 ### Production disablement & loopback security
 
-- **Always off in production:** when `LYN_ENV=production` or `APP_ENV=production` (or `Config.hot_reload` is `False`), `<meta name="lyn-hmr">` and `hmr.js` are omitted, `GET /_lyn/hmr` returns `404`, and static MPA pages ship **0 bytes of JavaScript**.
+- **Always off in production:** when `LYN_ENV`, else `APP_ENV`, is `production` or any name other than `development`, `dev`, `local`, `test` and `testing` (or `Config.hot_reload` is `False`), `<meta name="lyn-hmr">` and `hmr.js` are omitted, `GET /_lyn/hmr` returns `404`, and static MPA pages ship **0 bytes of JavaScript**.
 - **Loopback-only guard:** `/_lyn/hmr` enforces the same visitor, `Host` and same-origin checks as [Lyn Studio](#lyn-studio-_lynstudio) (and strips any app-wide `Access-Control-*` headers), returning `404` to visitors elsewhere and to cross-site callers.
 
 ## Lyn Studio (`/_lyn/studio`)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Any
@@ -10,7 +11,16 @@ from typing import Any
 MASK = "\u2022" * 8
 
 
+#: Names of an environment where somebody develops or tests, in any case of the letters
+DEVELOPMENT = frozenset({"development", "dev", "local", "test", "testing"})
+
+log = logging.getLogger("lyn")
+
+
 class Env:
+    # The notes about unknown names that this process has given already
+    _said: set[str] = set()
+
     # The values read from .env files by load(), for Studio's .env view (the process environment is not in here)
     _loaded: dict[str, str] = {}
 
@@ -36,6 +46,10 @@ class Env:
                     continue
 
                 val = val.strip()
+                # (a comment may follow the closing quote: APP_ENV="production" # live)
+                whole = re.fullmatch(r"""("(?:\\.|[^"\\])*"|'[^']*')(?:\s+#.*)?""", val)
+                if whole is not None:
+                    val = whole[1]
                 if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
                     quote = val[0]
                     val = val[1:-1]
@@ -106,10 +120,39 @@ class Env:
         return str(val).strip().lower() in ("1", "true", "yes", "on")
 
     @classmethod
+    def _stage(cls) -> tuple[str, str] | None:
+        """The variable that names the environment (`LYN_ENV`, else `APP_ENV`), and the name."""
+        for key in ("LYN_ENV", "APP_ENV"):
+            name = (os.environ.get(key) or "").strip()
+            if name:
+                return key, name
+        return None
+
+    @classmethod
     def is_production(cls) -> bool:
-        """True when `LYN_ENV` or `APP_ENV` is `production` / `prod`."""
-        val = (os.environ.get("LYN_ENV") or os.environ.get("APP_ENV") or "").strip().lower()
-        return val in ("production", "prod")
+        """True when `LYN_ENV`, else `APP_ENV`, names a production deployment.
+
+        A name that isn't one of `development`, `dev`, `local`, `test` and `testing` counts as production too (`staging`,
+        or a misspelled `prodution`), and the log says so once. Without either variable it is development.
+        """
+        stage = cls._stage()
+        if stage is None or stage[1].lower() in DEVELOPMENT:
+            return False
+        note = cls.unknown_stage()
+        if note is not None and note not in cls._said:
+            cls._said.add(note)
+            log.warning("%s", note)
+        return True
+
+    @classmethod
+    def unknown_stage(cls) -> str | None:
+        """What to tell the developer when this is production only because the name of the environment isn't known."""
+        stage = cls._stage()
+        if stage is None or stage[1].lower() in DEVELOPMENT | {"production", "prod"}:
+            return None
+        # (it may come from outside: no control characters, and not a whole file)
+        name = re.sub(r"[^\x20-\x7e]+", "?", stage[1][:60])
+        return f"{stage[0]}={name} counts as production. Where you develop, write local, development or test"
 
     @classmethod
     def require(cls, key: str) -> str:

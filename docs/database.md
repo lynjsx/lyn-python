@@ -286,4 +286,4 @@ lynpy make:crud Task --fields='title:string,done:bool,state:enum(open|closed)'  
 
 The page lists, searches, sorts, pages, creates, edits and deletes rows, and each of its functions has `@auth`
 (`--ability=NAME` asks for an ability, `--public` for nothing). Columns that look like a password, token or role are left
-out unless `--fields` names them.
+out unless `--fields` names them; those that a new row has to have are named in a comment of the page's save function.

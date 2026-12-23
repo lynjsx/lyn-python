@@ -153,6 +153,10 @@ Compared with lyn-python 0.7.3. Most apps notice none of it; look for what yours
 
 **lyn.json and starting**
 
+- `LYN_ENV` and `APP_ENV`: a name other than `development`, `dev`, `local`, `test` and `testing` counts as production now (`staging`, or a
+  misspelled `prodution`), and the log says so once. Such an app was in development before, with Studio and hot reload.
+- A comment after a quoted value in `.env` is left out: `APP_ENV="production" # live` is `production`. The quotes used to stay in the
+  value, so such an app ran in development.
 - Run `lynpy check` first. It fails for mistakes in lyn.json that were passed over before: a wrong type, a misspelled key,
   a `bootstrap` file that isn't there. A wrong `sources`, `bootstrap` or `middleware` stops the app.
 - `name`, `components`, `extension`, `database`, `migrations` and `port` are read. If your lyn.json had one of them for
@@ -165,6 +169,7 @@ Compared with lyn-python 0.7.3. Most apps notice none of it; look for what yours
 
 **Errors**
 
+- `job_progress()` and `job:<id>` say `The job failed` in development too. Raise `RpcError` for a text that visitors should read.
 - Details of an error (message, source, stack) are shown on the computer the server runs on only. A phone on your network, or a
   tunnel's visitor, gets the plain page that production has, from a development server too. The terminal has the details.
 - Passwords and keys are replaced by dots in what an error shows, to you as well.

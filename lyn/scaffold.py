@@ -57,6 +57,7 @@ class Crud:
     model: str
     fields: list[Field] = field(default_factory=list)
     table: str = ""
+    needed: list[str] = field(default_factory=list)  # columns the page leaves out, which a new row has to have
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Z][A-Za-z0-9]*", self.model):
@@ -103,8 +104,8 @@ def parse_fields(spec: str) -> list[Field]:
     return out
 
 
-def read_fields(conn: Connection, table: str) -> tuple[list[Field], list[str]]:
-    """The fields of a table's columns, and the names of those left out."""
+def read_fields(conn: Connection, table: str) -> tuple[list[Field], list[str], list[str]]:
+    """The fields of a table's columns, the names of those left out, and of these the ones a new row can't do without."""
     if conn.dialect == "sqlite" and conn.native is None:
         required = {
             r["name"] for r in conn.query(f"PRAGMA table_info({conn.quote_ident(table)})") if r["notnull"] and r["dflt_value"] is None
@@ -130,7 +131,7 @@ def read_fields(conn: Connection, table: str) -> tuple[list[Field], list[str]]:
             continue
         kind = _type_of(col["type"].lower(), name)
         kept.append(Field(name, kind, name in required and kind != "boolean"))
-    return kept, left
+    return kept, left, [name for name in left if name in required]
 
 
 def _type_of(sql: str, name: str) -> str:
@@ -264,6 +265,10 @@ def crud_page(crud: Crud, guard: str, *, virtual: bool = False) -> str:
         "SEARCH": search,
         "SEARCH_BOX": '\n                <input type="search" placeholder="Search" value={search} onInput={find} />' if text else "",
         "RULES": "".join(f"        {_lit(f.name)}: {_lit(_rule(f))},\n" for f in crud.fields),
+        "NEEDED": (
+            "    # The table wants these in a new row too, and the page leaves them out. Fill them in here: "
+            + ", ".join(re.sub(r"[^\w .-]+", "?", name) for name in crud.needed) + "\n"
+        ) if crud.needed else "",
         "ROW": "".join(f"        {_lit(f.name)}: {_stored(f)},\n" for f in crud.fields),
         "LABELS": ", ".join(f"{_lit(f.name)}: {_lit(f.label)}" for f in crud.fields),
         "BLANK": ", ".join(f"{_lit(f.name)}: {empty.get(f.type, lambda f: _lit(''))(f)}" for f in crud.fields),
@@ -368,7 +373,7 @@ __ROW__    }
     if id > 0:
         Db.table("__TABLE__").where("id", id).update(row)
         return id
-    return Db.table("__TABLE__").insert(row)
+__NEEDED__    return Db.table("__TABLE__").insert(row)
 
 
 __GUARD__@rate_limit(max=60, per=60)
@@ -852,7 +857,7 @@ def _generate_crud(
     if there and "id" not in {c["name"] for c in conn.columns(crud.table)}:
         raise ScaffoldError(f"The table {crud.table} has no id column, which the page finds a row by")
     if wanted is None:
-        wanted, left_out = read_fields(conn, crud.table)
+        wanted, left_out, crud.needed = read_fields(conn, crud.table)
     elif not new_table:
         columns = {c["name"] for c in conn.columns(crud.table)}
         for f in wanted:

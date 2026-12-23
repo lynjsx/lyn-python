@@ -194,11 +194,25 @@ class CliTest(unittest.TestCase):
         said = self.lynpy("make:crud", "User", self.root, "--ability=users")
         self.assertIn("password_hash, role", said)
         page = self.read("ui/pages/users.lynpy")
-        self.assertNotIn("password_hash", page)
+        note = [line for line in page.splitlines() if "password_hash" in line]
+        self.assertEqual(note, ["    # The table wants these in a new row too, and the page leaves them out. Fill them in here: password_hash"])
         self.assertEqual(page.count('@auth("users")'), 4)
         http = self.client()
         http.acting_as({"id": 1, "role": "member"}).rpc("list_users", []).assert_status(403)
-        http.acting_as({"id": 1, "role": "admin"}).rpc("list_users", []).assert_ok()
+        Db.table("users").insert({"email": "ann@x.example", "password_hash": "hash-of-ann", "role": "boss"})
+        listed = http.acting_as({"id": 1, "role": "admin"}).rpc("list_users", []).assert_ok()
+        self.assertIn("ann@x.example", listed.body)
+        shown = http.acting_as({"id": 1, "role": "admin"}).get("/users").body
+        self.assertIn("ann@x.example", shown)
+        for kept in ("hash-of-ann", "boss"):
+            self.assertNotIn(kept, listed.body)
+            self.assertNotIn(kept, shown)
+        # What the page doesn't show, it doesn't save either
+        ann = Db.table("users").where("email", "ann@x.example").first()["id"]
+        values = {"email": "ann@x.example", "role": "admin", "password_hash": "x"}
+        http.acting_as({"id": 1, "role": "admin"}).rpc("save_user", [ann, values]).assert_ok()
+        row = Db.table("users").where("id", ann).first()
+        self.assertEqual((row["role"], row["password_hash"]), ("boss", "hash-of-ann"))
         self.assertIn("no column nope", self.lynpy("make:crud", "User", self.root, "--force", "--fields=nope", code=1))
         self.assertIn("exclude", self.lynpy("make:crud", "User", self.root, "--public", "--ability=x", code=1))
         self.assertNotIn("@auth", (self.lynpy("make:crud", "User", self.root, "--public", "--force"), self.read("ui/pages/users.lynpy"))[1])

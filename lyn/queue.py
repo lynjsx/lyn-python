@@ -18,7 +18,6 @@ from contextlib import nullcontext
 from typing import Any, Callable
 
 from ._fs import FileLock, make_private_dir, write_private
-from .env import Env
 from .errors import RpcError
 from .runtime.live_hub import LiveHub
 
@@ -287,10 +286,10 @@ class QueueManager:
             if rec is None:
                 return None
             error, message = rec["error"], rec["message"]
-            if error is not None and Env.is_production():
-                # This goes to the visitor who waits for the job; the exception's own text (a DSN, a path, SQL)
-                # stays in failed_jobs() and stats().
-                public = rec.get("public_error") or "Internal Server Error"
+            if error is not None:
+                # This goes to the visitor who waits for the job, who may sit behind a tunnel in development too; the
+                # exception's own text (a DSN, a path, SQL) stays in Studio, the log, failed_jobs() and stats().
+                public = rec.get("public_error") or "The job failed"
                 message = str(message).replace(error, public) if error else message
                 error = public
             return {
