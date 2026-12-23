@@ -14,7 +14,7 @@ from typing import Any
 from unittest.mock import patch
 
 from devtools_base import DevtoolsCase, Studio, call, data
-from lyn import App
+from lyn import App, Config, Project
 from lyn.compiler.file_compiler import FileCompiler
 from lyn.compiler.py_emitter import compile_module
 from lyn.env import Env
@@ -246,6 +246,29 @@ class WhomTest(DevtoolsCase):
         errors = [e["error"] for e in Studio(app).get("profiler")["entries"]]
         self.assertEqual(errors[-1], f"RuntimeError: {SHOWN} (ui/pages/boom.lynpy:3)")
         self.assertEqual(errors[0], f"RuntimeError: {SHOWN} (ui/api/fail.lynpy:6)")
+
+    def test_folders_behind_links(self) -> None:
+        """The project, its cache or both reached through a link, as macOS's /var is one and releases share a storage folder."""
+        real, links = self.root, self.folder()
+        self.app(files=FILES)
+        os.mkdir(os.path.join(links, "cache"))
+        os.symlink(real, os.path.join(links, "current"))
+        os.symlink(os.path.join(links, "cache"), os.path.join(links, "shared"))
+        for root, cache in ((real, os.path.join(links, "shared")), (os.path.join(links, "current"), ".lyn-cache"), (os.path.join(links, "current"), os.path.join(links, "shared"))):
+            for _again in range(2):  # (compiled now, and loaded from the cache)
+                self.write("lyn.json", json.dumps({"cache": cache}))
+                app = App(Project(Config.load_file(root))).hot()
+                with self.subTest(root=root, cache=cache):
+                    page = html.unescape(call(app, "GET", "/boom", {"accept": "text/html"}).body_string)
+                    self.assertIn(f"RuntimeError: {SHOWN}\n\nui/pages/boom.lynpy:3 in Boom\n", page)
+                    self.assertIn("  ui/pages/boom.lynpy:3 Boom\n", page)
+                    out = data(call(app, "GET", "/api/fail"))
+                    self.assertEqual((out["file"], out["line"]), ("ui/api/fail.lynpy", 6))
+                    logging.getLogger("lyn").setLevel(logging.ERROR)
+                    with self.assertLogs("lyn", "ERROR") as logged:
+                        call(app, "GET", "/api/fail")
+                    logging.getLogger("lyn").setLevel(logging.CRITICAL)
+                    self.assertIn("ui/api/fail.lynpy\", line 6", logged.output[0])
 
     def test_what_an_app_says_to_its_visitors_is_the_same_for_all(self) -> None:
         app = self.app(files=FILES)
