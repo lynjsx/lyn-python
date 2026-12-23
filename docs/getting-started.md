@@ -7,7 +7,7 @@
 Lyn is released on GitHub, not on PyPI:
 
 ```bash
-pip install "git+https://github.com/lynjsx/lyn-python@v0.7.2"
+pip install "git+https://github.com/lynjsx/lyn-python@v0.7.3"
 ```
 
 To update, run the same command with the number of the [latest release](https://github.com/lynjsx/lyn-python/releases), and restart your servers.

@@ -1,12 +1,12 @@
-# Lyn Python (.lynpy · v0.7.2)
+# Lyn Python (.lynpy · v0.7.3)
 
-> Version: v0.7.2 · Canonical: https://lynjsx.com/python/llms.txt · Pinned: https://lynjsx.com/python/v0.7.2/llms.txt
+> Version: v0.7.3 · Canonical: https://lynjsx.com/python/llms.txt · Pinned: https://lynjsx.com/python/v0.7.3/llms.txt
 > Zero-dependency full-stack JSX-in-Python framework (`.lynpy`, Python 3.10+). Components are capitalized Python functions returning JSX; lowercase functions are plain Python or server RPCs. The server renders HTML (0 bytes of JS on static pages); reactive state and handlers compile via Python's built-in `ast` to small tree-shaken JS (`__pe.py`); lowercase functions called from handlers become typed RPC endpoints at `POST /_lyn/rpc`. Zero external PyPI dependencies and no Node.js required. Ships with standalone/WSGI/ASGI/FastAPI/Flask/Django support, Lyn Studio (`/_lyn/studio`), Application Admin Console (`/_lyn/admin`), and Granular RBAC.
 
 ## Install & Verification Loop
 
 ```bash
-pip install "git+https://github.com/lynjsx/lyn-python@v0.7.2"   # not on PyPI; or, in a clone: pip install -e .
+pip install "git+https://github.com/lynjsx/lyn-python@v0.7.3"   # not on PyPI; or, in a clone: pip install -e .
 lynpy new my-app && cd my-app                   # scaffold project (--preset=minimal|api|saas)
 lynpy make:crud Task --fields='title:string,done:bool'  # page + table behind @auth (also make:page|component|model|migration)
 lynpy migrate                                   # database/migrations/*.py|*.sql (migrate:rollback, migrate:status)
