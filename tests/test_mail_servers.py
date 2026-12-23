@@ -149,5 +149,21 @@ class ServiceTest(MailCase):
         self.assertEqual(server.taken[0][0], ["ann@x.io", "bob@x.io"])
 
 
+
+class NameTest(MailCase):
+    def test_a_name_with_an_address_in_it_adds_nobody(self) -> None:
+        server = self.mail_server()
+        for to, reached in (
+            ('"Jo <other@y.test>" <me@x.test>', ["me@x.test"]),
+            ('"Ann \\"B\\", <other@y.test>" <me@x.test>', ["me@x.test"]),
+            (["me@x.test", '"Doe, Ann" <ann@x.test>'], ["me@x.test", "ann@x.test"]),
+        ):
+            Mail.deliver(to=to, from_addr="shop@x.test", subject="Hi", text="Hello")
+            self.assertEqual(server.taken.pop()[0], reached)
+        with self.assertRaises(ValueError):
+            Mail.deliver(to="Jo <other@y.test> <me@x.test>", from_addr="shop@x.test", subject="Hi", text="Hello")
+        self.assertEqual(server.taken, [])
+
+
 if __name__ == "__main__":
     unittest.main()

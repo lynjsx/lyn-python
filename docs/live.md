@@ -56,6 +56,8 @@ Live.use_redis(host="127.0.0.1")     # or Redis
 Without either, an event reaches only the pages open on the process that published it: with several web workers, or jobs in
 `lynpy queue:work`, choose one.
 
+Of a transaction that changes thousands of rows, open pages are told the first 1,000 events, then only the last one of each channel.
+
 In development, [Lyn Studio](studio-lsp-testing.md#the-activity-tab) → **Activity → Live Hub** lists the channels and the last 50
 events, whichever process published them, and can send one. For a transport of your own (`Live.use_transport(...)`), add
 `listing(events, among)`, which returns the last `events` events, newest first (`{"id", "channel", "payload", "ts"}`, the payload

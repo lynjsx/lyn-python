@@ -77,9 +77,17 @@ Define `def NotFound():` in `ui/pages/not_found.lynpy` to render a custom HTTP 4
 
 ## Errors in a page
 
-An exception while a page renders answers `500` with an HTML page (`<title>Lyn error</title>`): in debug mode (the
-dev server) it shows the exception's type and message, HTML-escaped; in production only "Internal Server Error", and
-the traceback goes to the `lyn` logger. An `RpcError("message", status)` raised by a page answers with its status
+An exception while a page renders answers `500` with an HTML page (`<title>Lyn error</title>`). Who sees the details depends on
+where the browser is:
+
+- In debug mode (the dev server), a browser on the same computer gets the exception's type and message, the source file and line, and
+  the stack. Passwords and keys in them are replaced by dots.
+- Everybody else gets a plain page, from the dev server too: a phone on your network, a tunnel's visitor. The rule is the one
+  [Lyn Studio](studio-lsp-testing.md#lyn-studio-_lynstudio) goes by; a guard that lets somebody into Studio changes nothing here.
+- In production the page only says "Internal Server Error".
+
+The terminal (the `lyn` logger) always has the traceback, with the lines of your `.lynpy` files. The same goes for the page of a file
+that doesn't compile, and for the JSON that a server function or an endpoint answers with. An `RpcError("message", status)` raised by a page answers with its status
 and message. A client that asks for JSON only (`Accept: application/json`) gets the JSON error
 `{"ok": false, "error": "..."}` instead. `Page.redirect()` to another host without `allow_external=True` raises, so
 it is such a 500 too.

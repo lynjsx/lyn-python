@@ -121,6 +121,14 @@ In development, [Lyn Studio](studio-lsp-testing.md#the-activity-tab) → **Activ
 run, and **Run now** runs one, due or not, in a process of its own. `lynpy serve` doesn't run tasks when they are due: keep
 `lynpy schedule:work` open for that.
 
+An expression has the five fields of cron: minute, hour, day of the month, month and weekday
+(0 and 7 are Sunday), as numbers.
+With a day of the month and a weekday, either is enough: `0 0 13 * 5` is the 13th and every Friday. `@hourly`, `@daily`, `@weekly`, `@monthly` and
+`@yearly` stand for the usual ones. A task whose expression, time or time zone can't be read doesn't run and doesn't stop the app: `lynpy
+schedule:list`, Studio and the log show what is wrong with it.
+
+`lynpy schedule:work` runs a task that came due while another one took its time as soon as that ends, once, up to 60 minutes later.
+
 Expressions are read as wall-clock time in the timezone of the datetime they are checked against: the server's
 local time for `schedule:run`, or the zone of an aware datetime passed to `Schedule.run_due(dt)` /
 `Schedule.matches(expr, dt)`. Daylight-saving changes follow Vixie cron: when clocks go back, a fixed-time entry

@@ -122,6 +122,10 @@ it is part of the outer transaction. `conn.in_transaction()` (or `Db.in_transact
 true inside any `transaction()` block, and in a transaction begun with a raw `conn.execute("BEGIN")`, which runs
 until your own `COMMIT` or `ROLLBACK`.
 
+`conn.query(sql)` returns the rows of a statement, and saves what it writes, as in `INSERT ... RETURNING id`: outside a transaction at
+once, inside one with the rest. Of two columns with one name (`SELECT a.id, b.id`), SQLite's rows have the first and those of
+PostgreSQL and MySQL the last: give one another name with `AS`.
+
 `conn.after_commit(fn)` runs `fn` once the open transaction has committed (at once outside one), and never if it
 rolls back. Model broadcasts use it, so subscribers never refetch data that isn't committed yet.
 

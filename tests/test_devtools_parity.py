@@ -32,15 +32,6 @@ INDEX = "def Index():\n    return <p>hi</p>\n"
 SECRET = "parity-test-secret-32-bytes-or-more!!"
 
 
-def _lyn_php_ui() -> str | None:
-    """lyn-php's page folder, when a checkout is next to this one (LYN_PHP_UI names another)."""
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for path in (os.environ.get("LYN_PHP_UI"), os.path.join(here, "..", "lyn-php", "src", "Dev", "ui")):
-        if path and os.path.isfile(os.path.join(path, "studio.html")):
-            return path
-    return None
-
-
 def matches_template(template: str, served: str) -> bool:
     """The served page is the file with only its placeholders filled in."""
     parts = PLACEHOLDER.split(template)
@@ -64,11 +55,11 @@ class SharedPagesTest(unittest.TestCase):
         for name, digest in SHARED.items():
             with open(os.path.join(DEVUI_DIR, name), "rb") as fh:
                 self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), digest, name)
-        php = _lyn_php_ui()
-        if php is None:
-            self.skipTest("no lyn-php checkout next to this one to compare with")
+
+    @unittest.skipUnless(os.environ.get("LYN_PHP_UI"), "LYN_PHP_UI (the src/Dev/ui folder of a lyn-php checkout) isn't set")
+    def test_a_checkout_of_lyn_php_has_the_same(self) -> None:
         for name in SHARED:
-            with open(os.path.join(DEVUI_DIR, name), "rb") as a, open(os.path.join(php, name), "rb") as b:
+            with open(os.path.join(DEVUI_DIR, name), "rb") as a, open(os.path.join(os.environ["LYN_PHP_UI"], name), "rb") as b:
                 self.assertEqual(a.read(), b.read(), f"{name} differs from lyn-php's")
 
     def test_fill_is_one_pass(self) -> None:

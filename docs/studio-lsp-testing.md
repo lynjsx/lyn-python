@@ -36,7 +36,7 @@ Studio answers only this machine. Any other request gets a 404, as if Studio wer
   this computer's too, even at a name in `studio_hosts`. It also refuses when `X-Forwarded-Host` names another host than
   the one asked for, and when a header shows a proxy (`X-Forwarded-Proto`, `Via`) that gives no address. Under
   [another server](wsgi-asgi-frameworks.md#studio-and-the-admin-console-under-another-server) any such address is refused.
-- The `Host` header must be `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`. That stops DNS rebinding,
+- The `Host` header must be `localhost`, `*.localhost` or an IP address. That stops DNS rebinding,
   where a page on another site gets its name pointed at your machine. Add other names with
   `"studio_hosts": ["dev.internal"]` in `lyn.json`.
 - Studio's API calls must carry `X-Lyn-Studio: 1` (reads too), come from Studio's own page (`Sec-Fetch-Site`

@@ -6,9 +6,9 @@ Unlike Lyn Studio (which is strictly development-only), **Lyn Admin works in bot
 
 ```bash
 lynpy serve
-# App:           http://127.0.0.1:8000
-# Lyn Studio UI: http://127.0.0.1:8000/_lyn/studio
-# Lyn Admin UI:  http://127.0.0.1:8000/_lyn/admin
+# App:           http://127.0.0.1:8080
+# Lyn Studio UI: http://127.0.0.1:8080/_lyn/studio
+# Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin
 ```
 
 ---
@@ -136,6 +136,7 @@ Even without an explicit `@admin` decorator, any `@route` endpoint or public RPC
 
 - Route path equals or starts with `/admin` or `/api/admin`, or contains `/admin/`
 - Function name starts with `admin_`
+- The file is in a folder called `admin` (`ui/admin/reports.lynpy`, `ui/pages/admin/...`)
 - Function declares `@auth("...admin...")` (any ability containing `admin`)
 
 Plain `.lynpy` helper functions without `@route` or UI callers are **never** guessed by convention — they only appear when explicitly decorated with `@admin(...)`.
@@ -179,7 +180,7 @@ When properties are omitted on convention-discovered items:
 | `columns` | `list[str]` | `[]` | Preferred table column order for `TABLE`, or CSV template header columns for `IMPORT` |
 | `confirm` | `str \| None` | `None` | Inline amber confirmation prompt required before executing |
 | `danger` | `bool` | `False` | Renders the action/submit button in destructive red styling |
-| `auto_load` | `bool \| None` | `None` | Override automatic loading on tab open (`None` uses type default) |
+| `auto_load` | `bool \| None` | `None` | `False` keeps a `table`, `stats`, `chart`, `log` or `detail` panel from loading when its tab opens; `True` loads it although a parameter has no default. A `form`, `action`, `import` or `custom` panel never runs by itself, whatever this says |
 | `submit_label` | `str \| None` | `None` | Custom submit button text |
 | `hidden` | `bool` | `False` | Exclude from `/_lyn/admin` even if auto-discovery matches |
 
@@ -214,7 +215,7 @@ Admin.register(
 | `guard` | `Callable[[Request], bool] \| None` | `None` | Explicit access predicate (must return `True`) |
 | `ability` | `str \| None` | `None` | `Auth.can(ability)` gate required to access `/_lyn/admin` |
 | `authenticate` | `Callable[[str, str, Request], Any] \| None` | `None` | Custom login verifier returning user dict, `True`, or `None`/`False` |
-| `title` | `str` | `"Lyn Admin"` | Console brand title |
+| `title` | `str` | `"<name> Admin"`, or `"Lyn Admin"` when lyn.json has no `name` | Console brand title |
 | `built_in_login` | `bool` | `True` | Serve built-in login page (`False` redirects guests via `Auth.login_redirect()`) |
 | `require_login` | `bool \| None` | `None` | Force login in dev (`True`) or allow loopback without login (`False`); `None` auto-enables login when auth is configured |
 | `auto_discover` | `bool` | `True` | Enable convention discovery |
@@ -348,7 +349,7 @@ Security guarantees enforced on every request:
 - Every `/_lyn/admin/api/*` call requires `X-Lyn-Admin: 1`, same-origin `Origin`/`Host`, and non-`cross-site` `Sec-Fetch-Site`.
 - Per-item `@admin(ability="...")` (or `@auth("...")`) hides unauthorized items from `/_lyn/admin/api/schema` and refuses direct `/_lyn/admin/api/invoke` calls with HTTP `403`.
 - Target functions' own `@auth`, `@permission`, and `@rate_limit` decorators are always enforced on invocation, on `Admin.register(...)` handlers too, and so is the app's `Config.rpc_guard` (except for `@route` endpoints).
-- Responses always include `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-origin`, and `Referrer-Policy: no-referrer`.
+- Responses always include `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-origin`, and `Referrer-Policy: same-origin`.
 
 ---
 
@@ -366,7 +367,13 @@ Getting into the console isn't enough to use Access Control, or a support accoun
 Everybody else gets a `403` on that tab. The inspector shows a user's id, name, email and role, never the row's other columns.
 
 Looking at the tab changes nothing in your database: the tables of Access Control are made by the first role, group or permission that
-is saved (or by `Permissions.ensure_tables()`). A change is saved whole or not at all, and one to a group that doesn't exist is refused.
+is saved (or by `Permissions.ensure_tables()`). A change is saved whole or not at all, and one to a role or group that doesn't exist is
+refused. So a seed makes the roles first, then gives them out:
+
+```python
+support = Permissions.create_role("Support", permissions=["tickets.*"])
+Permissions.create_user_group("Desk", role_ids=[support["id"]], member_ids=[7, 12])
+```
 
 ### 4 Ways Developers Define & Check Permission Objects
 

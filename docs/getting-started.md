@@ -87,9 +87,10 @@ my-app/
 | Key | Default | Description |
 | --- | --- | --- |
 | `name` | none | The app's name: the Admin Console's title (`<name> Admin`) |
-| `sources` | `["ui"]` | Directories scanned recursively for `*.lynpy` files |
+| `sources` | `["ui"]` | Directories scanned recursively for `*.lynpy` and `*.lpy` files |
 | `pages` | `"ui/pages"` | Directory mapped to file-based GET routes (`false` disables) |
 | `components` | `components/` in the first source folder | Where `lynpy ui:add`, `lynpy make:component`, Studio's UI kit and the generators put components |
+| `extension` | `"lynpy"` | What the generators name source files, `"lynpy"` or `"lpy"`. Files of both are read ([File extensions](project-structure.md#file-extensions)) |
 | `cache` | `".lyn-cache"` | Output directory for `lynpy cache` precompiled `.py`/`.js` |
 | `navigation` | `"spa"` | `"spa"` for in-place page swaps or `"mpa"` for full page loads |
 | `bootstrap` | `null` | Optional Python file run on startup, with `app` (the App being served: add middleware with `app.use(...)`) and `project` set. `lynpy serve` runs it again when it is saved. Its folder is on the import path. See [Auth & Middleware](auth-and-middleware.md#middleware-and-app-setup-under-lynpy-serve) |
@@ -99,7 +100,7 @@ my-app/
 | `public` | `"public"` | Directory served as static assets (dotfiles such as `.env` are never served, except `/.well-known/`) |
 | `studio` | on with hot reload | Enable Lyn Studio at `studio_path`; it answers only loopback requests (see [Studio](studio-lsp-testing.md)). Always off in production (`LYN_ENV` / `APP_ENV` = `production`) |
 | `studio_hosts` | `[]` | Extra `Host` names Studio answers on, besides `localhost`, `127.0.0.1` and `[::1]` |
-| `debug` | on with hot reload | Put real exception messages in 500 responses. Off: clients see `Internal Server Error` and the error is logged. Always off in production |
+| `debug` | on with hot reload | Tell a browser on this computer what an error was ([who sees it](pages.md#errors-in-a-page)). Off: clients see `Internal Server Error` and the error is logged. Always off in production |
 | `max_body_bytes` | `16777216` | Largest request body read; bigger requests get HTTP 413 |
 | `max_json_bytes` | `1048576` | Largest JSON body (RPC calls, JSON endpoints); bigger ones get HTTP 413. JSON nested deeper than 64 levels is refused with a 400 (`Invalid JSON payload: nested deeper than 64 levels`; an RPC call's envelope counts 2 of them), and forms are limited to 1000 fields / parts |
 | `max_live_streams` | `200` | `live()` event streams open at once in one process; more get HTTP 503 |
