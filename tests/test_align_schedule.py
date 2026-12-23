@@ -81,16 +81,22 @@ class ScheduleTest(EmptySchedule):
     def test_next_runs_where_the_clocks_change(self) -> None:
         """The same minutes as those the scheduler finds due when it looks at every one of them."""
         for name, before in (("America/New_York", datetime(2026, 3, 7, 23, 10)), ("America/New_York", datetime(2026, 10, 31, 23, 10)), ("Australia/Lord_Howe", datetime(2026, 4, 4, 1, 40)), ("America/New_York", datetime(2026, 11, 1, 0, 20)),
-                             ("Asia/Tokyo", datetime(2026, 3, 7))):  # fmt: skip
+                             ("Asia/Tokyo", datetime(2026, 3, 7)), ("Australia/Lord_Howe", datetime(2026, 10, 3, 23, 0, 17)), ("America/Santiago", datetime(2026, 9, 5, 22)), ("Pacific/Apia", datetime(2011, 12, 29, 22))):  # fmt: skip
             zone = ZoneInfo(name)
             start = before.replace(tzinfo=zone)
-            for expression in ("30 2 * * *", "30 1 * * *", "*/20 * * * *", "0 2 * * 0", "45 1,3 * * *"):
+            for expression in ("30 2 * * *", "30 1 * * *", "*/20 * * * *", "0 2 * * 0", "45 1,3 * * *", "0 0 * * *", "15 */2 * * *", "10-20/5 1,2 * * *"):
                 with self.subTest(name, start=before, expression=expression):
                     Schedule.reset()
                     Schedule.cron("t", expression, lambda: None, timezone=name)
-                    every = (datetime.fromtimestamp(start.timestamp() + 60 * n, zone) for n in range(1, 2 * 1440))
+                    every = (datetime.fromtimestamp((start.timestamp() // 60 + n) * 60, zone) for n in range(1, 2 * 1440))
                     due = [d.isoformat() for d in every if Schedule.matches(expression, d)]
                     self.assertEqual([d.isoformat() for d in Schedule.next_runs(Schedule.tasks()[0], len(due), start)], due)
+
+    def test_a_date_after_a_day_that_never_was(self) -> None:
+        """Samoa left out the 30th of December 2011: what was due then runs in the first minute after it."""
+        Schedule.cron("t", "0 12 30 12 *", lambda: None, timezone="Pacific/Apia")
+        after = datetime(2011, 12, 29, 22, tzinfo=ZoneInfo("Pacific/Apia"))
+        self.assertEqual([f"{d:%Y-%m-%d %H:%M}" for d in Schedule.next_runs(Schedule.tasks()[0], 2, after)], ["2011-12-31 00:00", "2012-12-30 12:00"])
 
     def test_an_expression_that_can_t_be_read_stops_neither_the_app_nor_the_others(self) -> None:
         run = lambda: self.ran.append("bad")  # noqa: E731

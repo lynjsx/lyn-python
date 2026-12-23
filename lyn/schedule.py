@@ -177,9 +177,10 @@ class Schedule:
         out: list[datetime] = []
         cron = _cron.parse(task.expression)
         for day in range(8 * 366):
-            # A day none of whose minutes can match is passed over at once (the day before and after too: the zone)
+            # A day none of whose minutes can match is passed over at once (two days before and after too: the
+            # zone's clocks, and Samoa left out a whole day)
             noon = start + timedelta(days=day)
-            if not any(cron.day(noon + timedelta(days=d)) for d in (-1, 0, 1)):
+            if not any(cron.day(noon + timedelta(days=d)) for d in range(-2, 3)):
                 at += 86400
                 continue
             # Where the clocks don't change, the times of a day are counted up: asking the system for each is slow on
