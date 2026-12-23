@@ -66,6 +66,23 @@ class LynJsonTest(DevtoolsCase):
         cfg, said = self.load({**wrong, "navigation": "mpa"})
         self.assertEqual((len(cfg.problems), cfg.navigation), (len(wrong), "mpa"))
 
+    def test_values_that_stand_for_the_default_or_are_read_leniently(self) -> None:
+        for unset in (None, False, ""):
+            keys = [k for k in config_module._KEYS if k not in config_module._NEEDED and (unset is None or k not in ("pages", "studio", "debug", "hsts", "extension"))]
+            cfg, said = self.load(dict.fromkeys(keys, unset))
+            self.assertEqual(({a: getattr(cfg, a) for a in self.DEFAULTS}, said), (self.DEFAULTS, []), unset)
+        cfg, said = self.load({"name": "  Shop ", "studio": "", "port": "9001", "bootstrap": " app/x.py ", "security_headers": {"X-Frame-Options": False, "x-a": 0, "x-b": ""}})
+        self.assertEqual((cfg.name, cfg.port, cfg.bootstrap, said), ("Shop", 9001, "app/x.py", []))
+        self.assertEqual([cfg.security_headers[k] for k in ("x-frame-options", "x-a", "x-b")], [None, "0", None])
+        self.assertIn(f'not "{"9" * 59}...', self.load({"max_json_bytes": "9" * 5000})[1][0])  # (int() refuses that many digits)
+        self.assertIn('not "a value that is told whole".', self.load({"port": "a value that is told whole"})[1][0])
+
+    def test_the_folders_of_the_sources(self) -> None:
+        root = os.path.abspath(self.root)
+        for components, more in (("ui/components", []), ("ui", []), ("ui2", ["ui2"]), ("parts", ["parts"])):
+            cfg, _ = self.load({"sources": ["ui"], "components": components})
+            self.assertEqual([os.path.relpath(p, root) for p in cfg.source_paths], ["ui", *more])
+
     def test_an_app_never_runs_without_its_code_or_its_rules(self) -> None:
         """The default of these keys would be: no bootstrap, no middleware. Then nobody asks who a visitor is."""
         rules = {"app/bootstrap.py": "def refuse(req, nxt):\n    from lyn.http.response import Response\n    return Response.text('no', status=403)\n\n\napp.use(refuse)\n"}

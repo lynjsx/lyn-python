@@ -56,6 +56,18 @@ class PermissionsRbacTest(unittest.TestCase):
         self.assertFalse(Permissions.allowed_all(["tasks.edit", "users.delete"]))
         Permissions.grant(None)
 
+    def test_which_tables_are_there(self) -> None:
+        with self.assertNoLogs("lyn", "WARNING"):
+            self.assertFalse(Permissions.has_tables())  # without a database: that is no mistake
+        db = Db.connect(":memory:")
+        for table in (Permissions.TABLE_ROLES, Permissions.TABLE_ROLE_PERMISSIONS):
+            self.assertFalse(Permissions.has_tables())
+            db.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
+        self.assertTrue(Permissions.has_tables())
+        self.assertEqual(Permissions._that_exist(Permissions.TABLE_GROUPS, [1]), [])
+        Permissions.ensure_tables()  # (only those two were there)
+        self.assertTrue(Db.has_table(Permissions.TABLE_GROUPS))
+
     def test_browser_js_is_allowed_in_node(self) -> None:
         js_bundle = BrowserRuntime.py_bundle_for(["is_allowed"])
         self.assertIn("is_allowed(", js_bundle)

@@ -1084,7 +1084,8 @@ class Permissions:
     def _new_slug(cls, table: str, slug: str | None, name: str) -> str:
         """The slug asked for, or one from the name. Names without a Latin letter or digit all give "custom": those
         after the first are numbered, so that a second role in Japanese can be made."""
-        found = cls._slugify(slug if slug and str(slug).strip() else name)
+        slug = str(slug or "").strip()
+        found = cls._slugify(slug or name)
         if slug or found != "custom" or "custom" in name.lower():
             return found
         number = 1

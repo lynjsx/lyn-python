@@ -545,6 +545,10 @@ class AccessControlTest(Base):
         for n in (1, 2):
             other = self.api(self.site, self.root, "POST", "rbac/roles", {"name": "役割"})[1]["role"]
             self.assertEqual(other["slug"], ["custom", "custom_2"][n - 1])
+        # A blank one is none; one that was asked for, and a name that says it, is not numbered
+        self.assertEqual(self.api(self.site, self.root, "POST", "rbac/roles", {"name": "役割", "slug": "  "})[1]["role"]["slug"], "custom_3")
+        for again in ({"name": "Custom"}, {"name": "役割", "slug": "custom"}):
+            self.assertEqual(self.api(self.site, self.root, "POST", "rbac/roles", again)[0], 422, again)
         clash = self.api(self.site, self.root, "POST", "rbac/roles", {"name": "Support"})
         self.assertEqual((clash[0], "already exists" in clash[1]["error"]), (422, True))
         half = self.api(self.site, self.root, "POST", "rbac/groups", {"name": "half \ud83d"})[1]["group"]

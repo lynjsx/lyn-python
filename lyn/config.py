@@ -41,14 +41,14 @@ def _read_text(value: Any) -> str:
     return value.strip() or value
 
 
-def _read_pages(value: Any) -> str | bool | None:
-    if value is None or value is False or isinstance(value, str):
+def _read_pages(value: Any) -> str | bool:
+    if value is False or isinstance(value, str):
         return value
     raise _WrongType("a folder's name, or false for no pages")
 
 
 def _read_flag(value: Any) -> bool:
-    if value is None or value == "" or value in (0, 1):
+    if value == "" or value in (0, 1):
         return bool(value)
     raise _WrongType("true or false")
 
@@ -86,18 +86,18 @@ def _read_sources(value: Any) -> list[str]:
 
 
 def _read_extension(value: Any) -> str:
-    if value is None or value in EXTENSIONS:
-        return value or EXTENSIONS[0]
+    if value in EXTENSIONS:
+        return str(value)
     raise _WrongType(" or ".join(f'"{e}"' for e in EXTENSIONS))
 
 
-def _read_hsts(value: Any) -> str | bool | None:
-    if value is None or isinstance(value, (bool, str)):
+def _read_hsts(value: Any) -> str | bool:
+    if isinstance(value, (bool, str)):
         return value
     raise _WrongType("true, false or the header's value")
 
 
-# lyn.json's keys: the attribute of Config each sets, and what reads it
+# lyn.json's keys: the attribute of Config each sets, and what reads it (null is the default, and isn't read)
 _KEYS: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "name": ("name", _read_text),
     "sources": ("sources", _read_sources),
