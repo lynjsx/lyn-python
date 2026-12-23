@@ -285,6 +285,17 @@ class TwoDatabasesTest(unittest.TestCase):
     def test_events_in_the_first_database(self) -> None:
         self.writes("default", "second")
 
+    def test_a_transaction_that_begins_before_the_pages_are_told(self) -> None:
+        """The write is committed: what happens to the next transaction doesn't matter to it."""
+        Live.use_database()
+        start, conn = Live.cursor(), Db.connection()
+        with conn.transaction():
+            conn.after_commit(lambda: conn.execute("BEGIN"))
+            conn.table("news").insert({"title": "a"})
+        self.assertTrue(conn.in_transaction())
+        conn.execute("ROLLBACK")
+        self.assertEqual((conn.table("news").count(), len(Live.events_since(start, ["news"])["events"])), (1, 1))
+
     def test_only_live_events_run_after_an_end_nobody_told_of(self) -> None:
         conn = Db.connection()
         ran: list[str] = []

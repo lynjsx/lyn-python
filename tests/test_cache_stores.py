@@ -149,7 +149,11 @@ class FileStoreTest(unittest.TestCase):
             for name, text in (("old", '{"value": 1, "expires_at": null}'), ("broken", "{"), ("odd", "[1]")):  # (the first: an older version's)
                 with open(os.path.join(folder, name + ".cache"), "w", encoding="utf-8") as fh:
                     fh.write(text)
+            with open(os.path.join(folder, "other.txt"), "w", encoding="utf-8") as fh:
+                fh.write('{"key": "other", "value": 1, "expires_at": null}')
             self.assertEqual([e["key"] for e in store.entries()], ["there"])
+            store.put("there too", 1)
+            self.assertEqual([len(store.entries(limit)) for limit in (5, 1, 0)], [2, 1, 0])
             memory = Cache.MemoryStore()
             memory.put("there", 1)
             memory.put("ended", 1, ttl=-1)

@@ -76,11 +76,11 @@ class AccountTest(StudioCase):
         self.assertEqual(Auth.account_by_email("ann@x.io"), {"id": 1, "email": "ann@x.io"})
 
     def test_an_app_without_a_users_table(self) -> None:
-        """Its accounts are somewhere else: the id is all there is. The mark goes over https only where the page came so."""
+        """Its accounts are somewhere else: the id is all there is. The mark goes over https only where the page came so, and in production."""
         from lyn.http.request import Request
 
-        for secure in (False, True):
-            with Auth.request_scope(lambda: Request.build(method="GET", path="/", scheme="https" if secure else "http")):  # noqa: B023
+        for secure, production in ((False, False), (True, False), (True, True)):
+            with patch.dict(os.environ, {"LYN_ENV": "production" if production else "development"}), Auth.request_scope(lambda: Request.build(method="GET", path="/", scheme="https" if secure and not production else "http")):  # noqa: B023
                 Auth.set_secret(SECRET)
                 self.assertEqual((Auth.is_impersonating(), Auth.impersonator_id()), (False, None))
                 Auth.impersonate(5)

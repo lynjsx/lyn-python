@@ -139,8 +139,11 @@ class ServiceTest(MailCase):
                     self.sent(provider, {"Bcc": value})
         with self.assertRaises(ValueError):
             Mail.queue(to="a@x.io", subject="x", text="x", headers={"To": "b@x.io c@x.io"})
-        for name in ("From", "SUBJECT"):
-            with self.assertRaisesRegex(ValueError, "from_addr|subject"):
+        for to in ("a@x.io", ["a@x.io"]):
+            made = Mail._message(to=to, subject="x", html=None, text="x", from_addr=None, headers={"To": "b@x.io, ,c@x.io"})
+            self.assertEqual(made.to, ["a@x.io", "b@x.io", "c@x.io"])
+        for name, argument in (("From", "from_addr="), ("SUBJECT", "subject=")):
+            with self.assertRaisesRegex(ValueError, f"pass {argument}"):
                 Mail.deliver(to="a@x.io", subject="x", text="x", headers={name: "b@x.io"})
 
     def test_a_to_header_with_a_mail_server(self) -> None:

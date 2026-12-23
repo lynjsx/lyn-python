@@ -67,6 +67,27 @@ class ReloadTest(DevtoolsCase):
                 os.utime(path, ns=(10**18 + at * 10**6, 10**18 + at * 10**6))
                 self.assertEqual(self.page(app), letter)
 
+    def test_which_files_are_the_apps_own_modules(self) -> None:
+        own = ["start.py", "ui/helpers.py", "app/a.py", "app/deep/b.py", "boot/run.py", "boot/more.py"]
+        others = ["notes.txt", "scripts/tool.py", "app/.venv/lib/x.py", "app/env/lib/site-packages/x.py", "app/node_modules/x.py", "ui/notes.txt"]
+        app = self.app({"bootstrap": "boot/run.py"}, files=dict.fromkeys([*own, *others], ""))
+        os.symlink("nowhere.py", os.path.join(self.root, "app", "gone.py"))
+        self.assertEqual([os.path.relpath(f, app.project.config.root) for f in app.project._own_python_files()], sorted(own))
+
+    def test_an_edited_module_that_nothing_uses_and_a_lyn_inside_the_app(self) -> None:
+        files = {"app/bootstrap.py": "import prices\n", "app/prices.py": "LABEL = 1\n", "app/unused.py": "", "app/vendor/lyn/extra.py": ""}
+        project = self.app({"bootstrap": "app/bootstrap.py"}, files=files).project
+        inside = type(sys)("lyn.extra")
+        inside.__file__ = os.path.join(self.root, "app/vendor/lyn/extra.py")
+        with unittest.mock.patch.dict(sys.modules, {"lyn.extra": inside}):
+            self.assertFalse(project._drop_edited_modules())
+            self.edit("app/unused.py", "A = 1\n")
+            self.assertFalse(project._drop_edited_modules())
+            self.assertIn("prices", sys.modules)
+            self.edit("app/prices.py", "LABEL = 2\n")
+            self.assertTrue(project._drop_edited_modules())
+            self.assertEqual(("prices" in sys.modules, sys.modules.get("lyn.extra")), (False, inside))
+
     def test_an_import_inside_a_function_and_a_package(self) -> None:
         app = self.app({"bootstrap": "app/bootstrap.py"}, files={
             "app/bootstrap.py": "", "app/shop/__init__.py": "", "app/shop/tax.py": "RATE = 7\n",
