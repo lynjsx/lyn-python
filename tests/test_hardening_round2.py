@@ -598,6 +598,39 @@ class HardeningRound2Test(unittest.TestCase):
         with self.assertRaises(RpcError):
             Service.verify_request(body, sig)
 
+    def test_a_sign_in_that_was_ended_stays_so_when_its_file_can_t_be_read(self) -> None:
+        folder = self.tmp()
+        Cache.use(FileStore(folder))
+        one, all_of_them, other = (Auth.encode_session({"id": n}) for n in (7, 8, 9))
+        self.assertTrue(Auth.revoke_session(one))
+        Auth.revoke_user_sessions(8)
+        files = [os.path.join(folder, name) for name in os.listdir(folder) if name.endswith(".cache")]
+        self.assertEqual(len(files), 2)
+
+        def signed_in() -> list[bool]:
+            with self.assertLogs("lyn", "ERROR"):
+                return [Auth.decode_session(token) is not None for token in (one, all_of_them, other)]
+
+        for damage in ("", "{", "[]", '{"expires_at": null}'):
+            for file in files:
+                with open(file, "w", encoding="utf-8") as fh:
+                    fh.write(damage)
+            self.assertEqual(signed_in(), [False, False, True], damage)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            for file in files:
+                os.chmod(file, 0)
+            self.assertEqual(signed_in(), [False, False, True])
+            os.chmod(folder, 0o600)
+            try:
+                self.assertEqual(signed_in()[:2], [False, False], "a folder that this user may not enter")
+            finally:
+                os.chmod(folder, 0o700)
+        # Ended anew, the file is whole again (it keeps its rights)
+        for file in files:
+            os.chmod(file, 0o600)
+        Auth.revoke_user_sessions(8)
+        self.assertEqual([Auth.is_cut_off(8, time.time() + after) for after in (-1, 1)], [True, False])
+
     def test_h47_redis_answer_cut_short_is_an_error(self) -> None:
         for cut in (b"", b"$5\r\nab", b"+O"):
             with self.assertRaises(ConnectionError):

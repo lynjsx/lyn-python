@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -19,6 +20,8 @@ from ._fs import FileLock, make_private_dir, write_private
 # Keys that keep something refused (a logged-out session, a used nonce): `flush()` leaves them, or clearing the cache
 # would let it back in.
 PROTECTED_PREFIXES = ("lyn:revoked-session:", "lyn:session-cutoff:", "lyn:nonce:", "lyn:rate:")
+# Those that say which sign-ins were ended. One that is there and can't be read counts: the sign-in is refused.
+ENDED_PREFIXES = ("lyn:revoked-session:", "lyn:session-cutoff:")
 
 
 log = logging.getLogger("lyn")
@@ -151,7 +154,21 @@ class FileStore:
                 if payload is not None and self._expired(payload):
                     self._remove(path)
                     return None
-        return None if payload is None else payload.get("value")
+        value = None if payload is None else payload.get("value")
+        if value is None and str(key).startswith(ENDED_PREFIXES) and self._is_there(path):
+            log.error("Sign-ins are refused, because %s says which were ended and can't be read", path)
+            return math.inf  # later than any of them was made
+        return value
+
+    @staticmethod
+    def _is_there(path: str) -> bool:
+        try:
+            os.stat(path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass  # (in a folder that this user may not enter, say)
+        return True
 
     @staticmethod
     def _read(path: str) -> dict[str, Any] | None:
