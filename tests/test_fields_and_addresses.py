@@ -7,12 +7,14 @@ import http.client
 import io
 import socket
 import unittest
+from types import SimpleNamespace
 from typing import Any
 
 from devtools_base import DevtoolsCase, call
 from lyn._net import remote_header
 from lyn.http.dev_server import DevServer
 from lyn.http.response import Response, is_external_url, safe_location
+from lyn.integrations.django import DjangoAdapter
 from lyn.runtime.raw_html import RawHtml
 
 
@@ -53,6 +55,11 @@ class FieldsTest(unittest.TestCase):
 
 
 class AddressTest(DevtoolsCase):
+    def serve(self, app: Any) -> int:
+        server = DevServer(app, host="127.0.0.1", port=0, quiet=True)
+        self.addCleanup(server.stop)
+        return server.start(background=True).server_address[1]
+
     def test_how_a_header_holds_it(self) -> None:
         for given, sent in (
             ("/café?q=a b", "/caf%C3%A9?q=a%20b"), ("/a%20b%C3%A9?x=%zz", "/a%20b%C3%A9?x=%zz"), ("/日本/\U0001f600", "/%E6%97%A5%E6%9C%AC/%F0%9F%98%80"), ("/\udcff\ud800", "/%EF%BF%BD%EF%BF%BD"),
@@ -63,13 +70,34 @@ class AddressTest(DevtoolsCase):
         with self.assertRaises(ValueError):
             Response(headers={"location": "/a\r\nset-cookie: x=1"}).header_items()
 
-    def test_a_character_no_header_can_hold(self) -> None:
-        for value in ("a\u010ab", "\u012f/other.example", "日本", "\ud800"):
-            with self.subTest(value), self.assertRaisesRegex(ValueError, "'x-title' holds"):
-                Response(headers={"X-Title": value}).header_items()
-        self.assertEqual(Response(headers={"X-Title": "Caf\xe9"}).header_items(), [("x-title", "Caf\xe9")])
-        app = self.app(files={"ui/api/t.lynpy": "from lyn import Response\n\n\n@route('/t')\ndef t():\n    return Response('x', headers={'x-title': 'a\u010ab'})\n"})
-        self.assertIn("percent-encode it", call(app, "GET", "/t").body_string)
+    def test_other_headers_are_utf_8(self) -> None:
+        """Whole characters, never cut to one byte: \\u010a would be a line break then, and \\u012f a slash."""
+        title = "a\u010aSet-Cookie: x=1 \u012f/other.example 日本 Caf\xe9 \U0001f600"
+        self.assertEqual(Response(headers={"X-Title": "\ud800!"}).header_items(), [("x-title", "?!")])
+        answer = Response("x", headers={"X-Title": title})
+        answer.cookies.append("a=\u010ab")
+        self.assertEqual([v.encode("latin-1") for _, v in answer.header_items()], [title.encode(), "a=\u010ab".encode()])
+        answer.cookies.append("a=b\r\nx: y")
+        with self.assertRaisesRegex(ValueError, "CR, LF or NUL"):
+            answer.header_items()
+        app = self.app(files={"ui/api/t.lynpy": f"from lyn import Response\n\n\n@route('/t')\ndef t():\n    return Response('x', headers={{'x-title': {title!r}, 'location': '/\u010d'}})\n"})
+        port = self.serve(app)
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+            conn.sendall(b"GET /t HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            lines = b"".join(iter(lambda: conn.recv(65536), b"")).split(b"\r\n\r\n", 1)[0].splitlines()
+        self.assertIn(b"x-title: " + title.encode(), lines)
+        self.assertIn(b"location: /%C4%8D", lines)
+        self.assertEqual([line for line in lines if line.lower().startswith((b"set-cookie", b"/other"))], [])
+
+    def test_through_django(self) -> None:
+        app = self.app()
+        app.use(lambda request, go_on: Response("", status=302, headers={"location": "/\u010d", "x-title": "\u012f"}))
+        ask = SimpleNamespace(META={"REMOTE_ADDR": "127.0.0.1"}, headers={"Host": "localhost"}, method="GET", path="/_lyn/x", body=b"", scheme="http")
+        django = DjangoAdapter(app)
+        status, headers, _ = django.handle_django_request(ask)
+        self.assertEqual((status, headers["location"], headers["x-title"].encode("latin-1")), (302, "/%C4%8D", "\u012f".encode()))
+        sent: dict[str, str] = django.middleware(lambda request: None, response_factory=lambda body, status: {})(ask)
+        self.assertEqual((sent["location"], sent["x-title"].encode("latin-1")), ("/%C4%8D", "\u012f".encode()))
 
     def test_an_address_from_the_visitor_over_a_connection(self) -> None:
         """One Location line, on this site, and nothing after it: for a page, an endpoint, sign-in's next and OAuth's."""
@@ -128,9 +156,7 @@ class AddressTest(DevtoolsCase):
             scope = {"type": "http", "method": "GET", "path": path, "query_string": b"", "headers": [(b"host", b"localhost")], "client": ("127.0.0.1", 5), "scheme": "http"}
             asyncio.run(app.asgi(scope, receive, send))
             self.assertEqual(dict(messages[0]["headers"])[b"location"], location.encode())
-        server = DevServer(app, host="127.0.0.1", port=0, quiet=True)
-        port = server.start(background=True).server_address[1]
-        self.addCleanup(server.stop)
+        port = self.serve(app)
         for path, location in wanted.items():
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             conn.request("GET", path)

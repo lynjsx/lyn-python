@@ -33,7 +33,11 @@ _SECRET_NAMES = ("password", "passwd", "pwd", "passphrase", "secret", "token", "
 # (short ones, which are in other words too: not className, hotpink)
 _SHORT_SECRET_NAME_RE = re.compile(r"(?:^|[^A-Za-z]|[a-z](?=[OS]))(?:otp|ssn|Otp|Ssn|OTP|SSN)(?![a-z])")
 _SECRET_HEADERS = frozenset({"cookie", "set-cookie", "authorization", "proxy-authorization", "x-csrf-token", "x-api-key"})
-_QUERY_VALUE_RE = re.compile(r"(?P<before>(?:^|[?&;#\s])(?P<name>[^=&?;#\s\"<>]{1,200})=)[^&;#\s\"<>]+")
+_QUERY_VALUE_RE = re.compile(r"(?P<before>(?:^|[?&;#\s])(?P<name>[^=&?;#\s\"<>]{1,200})=)(?P<value>[^&;#\s\"<>]+)")
+_IN_ADDRESS_RE = re.compile(r"(?P<before>[?&;#](?P<name>[^=&;?#\s\"<>]{1,200})=)(?P<value>[^&;#\s\"'<>]+)")
+_NAME_IN_ADDRESS_RE = re.compile(r"[?&;#]([^=&;?#\s\"<>]{1,200})=(?=[^&;#\s\"'<>])")
+# How often the value of a query is decoded to see what it says
+_DECODED = 4
 _TOKEN_RE = re.compile(r"\$(?:2[abxy]|argon2id?)\$[^\s\"'<>&]+|\bpbkdf2\$[^\s\"'<>&]+|\beyJ[\w-]+\.[\w-]+\.[\w-]*")
 CHARACTERS = 1000
 # More of a message than this isn't even looked at
@@ -89,7 +93,33 @@ def fields(text: str) -> str:
     """`text` without the values of secret names in a query, a fragment or a form: /reset?token=, #access_token=."""
     if "=" not in text:
         return text
-    return _QUERY_VALUE_RE.sub(lambda m: m["before"] + MASK if is_secret_name(unquote(m["name"])) else m[0], text)
+    return _QUERY_VALUE_RE.sub(lambda m: m["before"] + (MASK if is_secret_name(unquote(m["name"])) else field(m["value"])), text)
+
+
+def address(text: str) -> str:
+    """`text` without the values of secret names in the query or fragment of an address. (`token=x` alone, as code and prose
+    have it, stays.)"""
+    if "=" not in text:
+        return text
+    return _IN_ADDRESS_RE.sub(lambda m: m["before"] + MASK if is_secret_name(unquote(m["name"])) or holds_secret(m["value"]) else m[0], text)
+
+
+def field(value: str) -> str:
+    """The value of a field that can be an address, without what is secret in it: next=/reset?token=abc."""
+    shown = address(value)
+    return MASK if shown == value and holds_secret(value) else shown
+
+
+def holds_secret(value: str) -> bool:
+    """Whether a value is an address with a secret in its own query or fragment, however often it is encoded."""
+    for _ in range(_DECODED):
+        if any(is_secret_name(unquote(name)) for name in _NAME_IN_ADDRESS_RE.findall(value)):
+            return True
+        plain = unquote(value) if "%" in value else value
+        if plain == value:
+            return False
+        value = plain
+    return True  # (encoded more often than any program does: what it says isn't known)
 
 
 def tokens(text: str) -> str:
@@ -156,4 +186,4 @@ def _quote_ends(text: str) -> bool:
 def message(error: object) -> str:
     """What Studio shows or keeps of an error: at most 1,000 characters, without secrets."""
     text = str(error)
-    return cut(secrets(text if len(text) <= _LOOKED_AT else text[:_LOOKED_AT]))
+    return cut(secrets(address(text if len(text) <= _LOOKED_AT else text[:_LOOKED_AT])))

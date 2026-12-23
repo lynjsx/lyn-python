@@ -14,7 +14,6 @@ from .._json import dumps as json_dumps
 
 # CR, LF and NUL end a header line: a value holding one could add headers or split the response.
 _BAD_HEADER_RE = re.compile(r"[\r\n\x00]")
-_NO_LATIN_RE = re.compile(r"[^\x00-\xff]")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _STREAM_END = object()
@@ -29,15 +28,18 @@ async def _in_stream_thread(fn: Callable[..., Any], *args: Any) -> Any:
 
 
 def check_header(name: str, value: str) -> None:
-    """Raises ValueError for a header name that isn't an HTTP token, or a value holding CR, LF or NUL, or a character
-    beyond Latin-1, which no header can hold (a server that cut it to one byte would send another one: U+010A is a line
-    break then). A redirect's address is percent-encoded instead: see header_items."""
+    """Raises ValueError for a header name that isn't an HTTP token, or a value holding CR, LF or NUL."""
     if not _HEADER_NAME_RE.fullmatch(str(name)):
         raise ValueError(f"Invalid HTTP header name {name!r}")
     if _BAD_HEADER_RE.search(str(value)):
         raise ValueError(f"HTTP header {name!r} holds CR, LF or NUL")
-    if str(name).lower() != "location" and (m := _NO_LATIN_RE.search(str(value))):
-        raise ValueError(f"HTTP header {name!r} holds {m.group()!r}, which a header can't: percent-encode it")
+
+
+def _sent(name: str, value: str) -> str:
+    """The bytes of a header's value, as text of one character per byte (what WSGI takes, PEP 3333). An address is
+    percent-encoded, whoever set it. Other values go out in UTF-8: a server that cut each character to one byte would
+    send others (U+010A is a line break then)."""
+    return safe_location(value) if name == "location" else _utf8(value).decode("latin-1")
 
 
 def _utf8(text: str) -> bytes:
@@ -181,11 +183,11 @@ class Response:
         return self.body_bytes.decode("utf-8", errors="replace")
 
     def header_items(self) -> list[tuple[str, str]]:
-        """The headers to send, checked: raises ValueError if one could inject a header (see check_header)."""
-        for k, v in self.headers.items():
+        """The headers as they are sent (see _sent), checked: raises ValueError if one could inject a header."""
+        given = [*self.headers.items(), *(("set-cookie", c) for c in self.cookies)]
+        for k, v in given:
             check_header(k, v)
-        given = ((k, safe_location(v) if k == "location" else v) for k, v in self.headers.items())
-        return [*given, *(("set-cookie", c) for c in self.cookies)]
+        return [(k, _sent(k, str(v))) for k, v in given]
 
     def iter_bytes(self) -> Iterator[bytes]:
         if self.is_stream and self._stream is not None:

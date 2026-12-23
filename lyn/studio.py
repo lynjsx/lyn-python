@@ -229,7 +229,7 @@ class RequestProfiler:
             return out
         if isinstance(value, (list, tuple)):
             return [cls._sanitize(v, depth + 1) for v in list(value)[:100]]
-        return json_safe(value, depth)
+        return json_safe(_masking.field(value) if isinstance(value, str) else value, depth)
 
     @classmethod
     def _collect(cls, value: Any, found: set[str], key: str | None = None, depth: int = 0) -> None:
@@ -310,7 +310,7 @@ class RequestProfiler:
     @classmethod
     def _scrub_value(cls, value: Any, found: set[str]) -> Any:
         if isinstance(value, str):
-            return _masking.tokens(cls._scrub(value, found))
+            return _masking.field(_masking.tokens(cls._scrub(value, found)))
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return MASK if len(str(value)) >= 4 and str(value) in found else value
         if isinstance(value, dict):
@@ -329,7 +329,7 @@ class RequestProfiler:
             sensitive = hidden[id(columns)]
             if not sensitive and isinstance(value, (str, bytes, bytearray, memoryview)):
                 # The column isn't known: keep nothing that could be a secret
-                sensitive = UNKNOWN in columns or (isinstance(value, str) and (self._was_seen(value, found) or _masking.tokens(value) != value))
+                sensitive = UNKNOWN in columns or (isinstance(value, str) and (self._was_seen(value, found) or _masking.tokens(value) != value or _masking.holds_secret(value)))
             elif not sensitive and isinstance(value, (int, float)):
                 sensitive = str(value) in found
             out.append(MASK if sensitive else json_safe(value))

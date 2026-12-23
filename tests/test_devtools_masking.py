@@ -9,6 +9,7 @@ import time
 import unittest
 from typing import Any
 from unittest.mock import patch
+from urllib.parse import quote, urlencode
 
 from devtools_base import DevtoolsCase, Studio, call, data, together
 from lyn import _masking
@@ -19,9 +20,11 @@ from lyn.db import Connection
 from lyn.admin import Admin
 from lyn.env import Env
 from lyn.errors import RpcError, ValidationError
+from lyn.http.request import Request
 from lyn.http.response import Response, is_external_url, shown_address, without_controls
 from lyn.permissions import Permissions
 from lyn.runtime.live_transports import RedisTransport
+from lyn.studio import RequestProfiler
 from lyn.ui.registry import RemoteRegistry
 
 PASSWORD = "S3cr/et@1"
@@ -102,6 +105,43 @@ class TextsTest(DevtoolsCase):
         ):  # fmt: skip
             with self.subTest(name, value=value):
                 self.assertEqual(_masking.header(name, value), wanted)
+
+    def test_an_address_in_an_address(self) -> None:
+        all_of_it = "••••••••"
+        for inner, shown in (
+            ("/x?token=abc", "/x?token=••••••••"), ("%2Fx%3Ftoken%3Dabc", all_of_it), ("%252Fx%253Fa%253D1%2526token%253Dabc", all_of_it), ("/x?a=1%26token=abc", "/x?a=••••••••"),
+            ("%2Fx%23access_token%3Dabc", all_of_it), ("%25252525252Fx", all_of_it), ("/a?b=%2Fc%3Fd%3D%252Fe%253Ftoken%253Dabc", "/a?b=••••••••"), ("/a?b=/c?d=/e?token=abc", "/a?b=••••••••"),
+        ):  # fmt: skip
+            with self.subTest(inner):
+                self.assertEqual(_masking.fields(f"/login?next={inner}&b=2"), f"/login?next={shown}&b=2")
+                self.assertEqual(_masking.header("Location", f"/login?next={inner}&b=2"), f"/login?next={shown}&b=2")
+                self.assertEqual(_masking.message(f"No page at /login?next={inner}&b=2"), "No page at /login?next=••••••••&b=2")
+        for inner in ("/x?page=2", "%2Fx%3Fpage%3D2", "100%25", "a%", "%2Ftoken%3Dabc", "/x?token=", "a=b"):
+            with self.subTest(inner):
+                self.assertEqual(_masking.fields(f"/login?next={inner}&b=2"), f"/login?next={inner}&b=2")
+        self.assertEqual([_masking.field(v) for v in ("/reset?token=abc&a=1", "%2Fx%3Ftoken%3Dabc", "/list?q=x", "token=abc")], ["/reset?token=••••••••&a=1", "••••••••", "/list?q=x", "token=abc"])
+        self.assertEqual(_masking.message("f() got token=1; f(token=2)"), "f() got token=1; f(token=2)")
+        began = time.perf_counter()
+        for text in ("?a=" * 20_000, "%25" * 60_000, "?" + "a" * 100_000, "&token=x" * 20_000, "?a=%2F" * 20_000):
+            _masking.fields(text), _masking.field(text)
+        self.assertLess(time.perf_counter() - began, 2)
+
+    def test_an_address_in_what_the_profiler_keeps(self) -> None:
+        profiler = RequestProfiler()
+        reset = "/reset?token=S3cr3t-abc"
+        form = {"next": reset, "back": quote(quote(reset, safe=""), safe=""), "page": "/list?q=x"}
+        for body, kind in ((urlencode(form), "application/x-www-form-urlencoded"), (json.dumps({"a": [form]}), "application/json")):
+            req = Request.build(method="POST", path=f"/login?{urlencode(form)}", headers={"content-type": kind, "referer": f"http://localhost/?{urlencode(form)}"}, body=body.encode())
+            answers = (Response.json(form), Response.html(f"<a href='/login?{urlencode(form)}'>"), Response("", status=302, headers={"location": f"/login?{urlencode(form)}"}))
+            for res in answers:
+                queries = [{"sql": "INSERT INTO visits (address) VALUES (?), (?)", "bindings": [reset, "/list?q=x"]}]
+                profiler.record_request(req, res, 1, queries=queries, error=f"No page at /login?{urlencode(form)}")
+                entry = profiler.entries()[0]
+                kept = json.dumps(entry, ensure_ascii=False)
+                self.assertNotIn("S3cr3t", kept)
+                self.assertEqual(entry["queries"][0]["bindings"], ["••••••••", "/list?q=x"])
+                self.assertEqual(entry["params"]["query"], {"next": "/reset?token=••••••••", "back": "••••••••", "page": "/list?q=x"})
+                self.assertIn("q%3Dx", entry["uri"])
 
     def test_lengths(self) -> None:
         self.assertEqual(_masking.message("x" * 1000), "x" * 1000)

@@ -191,7 +191,8 @@ Compared with lyn-python 0.7.3. Most apps notice none of it; look for what yours
 - `<select value={x}>` selects its option on the server already, and `<textarea value={True}>` holds `1`, as an input does.
 - A redirect to an address with a control character raises, and one with a space in front counts as another site's. A character
   outside ASCII is percent-encoded in `Location` (`/café` is `/caf%C3%A9`).
-- A header with a character beyond Latin-1 is an error (500).
+- A header with a character outside ASCII goes out in UTF-8. Before, `é` was sent as one byte of Latin-1, and `ā` or `日` broke
+  the connection.
 - `live()` events are numbered by the time in milliseconds, not from 1.
 - An OAuth profile whose id is missing, empty, a list or an object is refused.
 
@@ -204,7 +205,9 @@ Compared with lyn-python 0.7.3. Most apps notice none of it; look for what yours
 
 **Admin Console**
 
-- Signing in to the console doesn't sign you in to the app's pages, and a console whose database can't be read answers 500.
+- Signing in to the console doesn't sign you in to the app's pages.
+- While the `users` table decides who gets in and the database can't be reached, the console is closed for everybody: pages answer
+  403, the API 503.
 - One address can sign in 10 times a minute, successful sign-ins counted too; then it gets 429. One account takes 20 tries in 5 minutes
   (30 in 15 before) from addresses that haven't signed in to it in the last 30 days.
 - Access Control only takes roles and groups that exist: in a seed or a migration, make the roles first, then the groups with these

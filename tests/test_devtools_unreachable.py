@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 import unittest
 from typing import Any
@@ -61,6 +62,18 @@ class StudioTest(DevtoolsCase):
 
 
 class ConsoleTest(DevtoolsCase):
+    CLOSED = "The database can't be reached, so Lyn can't check whether this console asks for a sign-in."
+
+    def closed(self, res: Any, api: bool) -> None:
+        """The reason without a word of the driver's, which the log has."""
+        self.assertEqual(res.status, 503 if api else 403, res.body_string)
+        self.assertEqual(res.headers["cache-control"], "no-store")
+        self.assertIn(self.CLOSED, html.unescape(res.body_string))
+        for word in ("connect to", "db.internal", "S3cret", "ConnectionError"):
+            self.assertNotIn(word, res.body_string)
+        if api:
+            self.assertEqual((list(data(res)), data(res)["ok"]), (["ok", "error"], False))
+
     def test_nobody_gets_in(self) -> None:
         """Whether there are accounts to sign in with isn't known: that is no reason to open without a sign-in."""
         Db.register(down)
@@ -71,13 +84,11 @@ class ConsoleTest(DevtoolsCase):
             ("POST", "/_lyn/admin/api/login", ADMIN, body), ("POST", "/_lyn/admin/api/dev-login", ADMIN, {"id": 1}), ("POST", "/_lyn/admin/api/invoke", ADMIN, {"id": "x"}),
         ):  # fmt: skip
             with self.subTest(path):
-                res = call(app, method, path, headers, sent)
-                self.assertEqual(res.status, 500)
-                self.assertIn("db.internal", res.body_string)
-                self.assertNotIn("S3cret", res.body_string)
-                if path.startswith("/_lyn/admin/api/"):
-                    self.assertEqual({k: data(res)[k] for k in ("ok", "error")}, {"ok": False, "error": "can't connect to postgres://••••••••@db.internal/shop"})
-                    self.assertEqual(res.headers["cache-control"], "no-store")
+                with self.assertLogs("lyn", "ERROR") as logged:
+                    self.closed(call(app, method, path, headers, sent), "/api/" in path)
+                self.assertIn("ConnectionError: can't connect", logged.output[0])
+        self.assertEqual(call(app, "HEAD", "/_lyn/admin", PAGE).status, 403)
+        self.closed(call(app, "GET", "/_lyn/admin", {"accept": "application/json"}), True)
 
     def test_somebody_elsewhere_is_not_told_why(self) -> None:
         Db.register(down)
@@ -86,8 +97,57 @@ class ConsoleTest(DevtoolsCase):
             app.admin(ability="admin")
             body = {"email": "root@x.io", "password": PASSWORD}
             res = call(app, "POST", "/_lyn/admin/api/login", {**ADMIN, "host": "console.example", "origin": "http://console.example"}, body, peer="192.0.2.7")
-        self.assertEqual((res.status, res.body_string.find("db.internal")), (500, -1))
-        self.assertEqual(data(res)["error"], "Internal Server Error")
+        self.closed(res, True)
+
+    def test_a_session_whose_account_can_not_be_read(self) -> None:
+        """Not `signed out`, and not `no administrator`: with a sign-in that is always asked for, with an ability, and in the
+        app's own session."""
+        app = self.app()
+        self.users(("Root", "admin"))
+        res = call(app, "POST", "/_lyn/admin/api/login", ADMIN, {"email": "root@x.io", "password": PASSWORD})
+        cookie = cookies(res)
+        self.assertEqual(call(app, "GET", "/_lyn/admin/api/schema", {**ADMIN, "cookie": cookie}).status, 200)
+        own = f"{Auth.session_cookie_name()}={Auth.encode_session({'id': 1, '_ref': 1})}"
+        for options, sent in (({}, cookie), ({"require_login": True}, cookie), ({"ability": "admin"}, cookie), ({"ability": "admin"}, own)):
+            with self.subTest(options, own=sent is own):
+                app.admin(**options)
+                Db.register(down)
+                Auth.clear_cache()
+                self.closed(call(app, "GET", "/_lyn/admin/api/schema", {**ADMIN, "cookie": sent}), True)
+                self.closed(call(app, "GET", "/_lyn/admin", {**PAGE, "cookie": sent}), False)
+
+    def test_a_database_that_goes_away_during_the_sign_in(self) -> None:
+        app = self.app()
+        self.users(("Root", "admin"))
+        body = {"email": "root@x.io", "password": PASSWORD}
+        for path, sent, reads in (
+            ("login", body, (Db, "columns")), ("login", body, (Db, "table")), ("dev-login", {"id": 1}, (Db, "table")), ("dev-login", {"id": 1}, (Auth, "impersonatable_accounts")),
+        ):  # fmt: skip
+            with self.subTest(path, reads=reads[1]), patch.object(*reads, side_effect=ConnectionError(SAID)):
+                self.closed(call(app, "POST", f"/_lyn/admin/api/{path}", ADMIN, sent), True)
+        self.assertEqual(call(app, "POST", "/_lyn/admin/api/login", ADMIN, body).status, 200)
+
+    def test_a_console_that_asks_for_no_sign_in_goes_on(self) -> None:
+        tool = 'from lyn import admin, auth\n\n\n@admin(title="Ping")\ndef ping():\n    return "pong"\n\n\n@auth\n@admin(title="Mine")\ndef mine():\n    return "mine"\n'
+        app = self.app(files={"ui/tools.lynpy": tool})
+        self.users(("Root", "admin"))
+        signed_in = cookies(call(app, "POST", "/_lyn/admin/api/login", ADMIN, {"email": "root@x.io", "password": PASSWORD}))
+        Db.register(down)
+        for options in ({"require_login": False}, {"guard": lambda request: True}):
+            for cookie in ("", signed_in):
+                with self.subTest(list(options), cookie=bool(cookie)):
+                    app.admin(**options)
+                    headers = {**ADMIN, "cookie": cookie}
+                    res = call(app, "GET", "/_lyn/admin/api/schema", headers)
+                    out = data(res)
+                    self.assertEqual((res.status, out.get("loggedIn"), out.get("loginAvailable")), (200, False, False), res.body_string)
+                    self.assertEqual(out["rbacSummary"], {"permissions": 0, "roles": 0, "groups": 0})
+                    self.assertEqual({i["title"] for i in out["items"]}, {"Ping", "Mine"})
+                    self.assertEqual(data(call(app, "POST", "/_lyn/admin/api/invoke", headers, {"id": "admin_rpc:ping", "args": {}}))["result"], "pong")
+                    self.assertEqual(call(app, "POST", "/_lyn/admin/api/invoke", headers, {"id": "admin_rpc:mine", "args": {}}).status, 401)
+                    # What shows the accounts themselves says what is wrong with them
+                    res = call(app, "GET", "/_lyn/admin/api/rbac", headers)
+                    self.assertEqual((res.status, data(res)["error"]), (500, "can't connect to postgres://••••••••@db.internal/shop"))
 
     def test_a_sign_in_that_needs_no_database(self) -> None:
         Db.register(down)

@@ -30,7 +30,8 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Callable
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
 from . import _masking, error_details
@@ -162,6 +163,21 @@ def _row_id(value: Any, key: str) -> int:
     return int(text)
 
 
+class _AccountsUnreachable(Exception):
+    """The database didn't say who the app's accounts are; its error is the `__cause__`."""
+
+
+@contextmanager
+def _accounts() -> Iterator[None]:
+    """Around what reads the app's accounts: an error in it says that they can't be read, not that there are none."""
+    try:
+        yield
+    except (LynError, _AccountsUnreachable):
+        raise
+    except Exception as exc:
+        raise _AccountsUnreachable(str(exc)) from exc
+
+
 class _RbacAccess:
     """What one caller may change in Access Control. Without full access nobody can hand out, take away or edit a
     permission they don't hold themselves."""
@@ -291,7 +307,7 @@ class AdminPanel:
             if not isinstance(user, dict) or Auth.is_cut_off(user.get("id"), parsed.get("_iat")):
                 return None
             return cls._recheck(user, parsed.get("src"), quick)
-        except LynError:
+        except (LynError, _AccountsUnreachable):
             raise
         except Exception:
             return None
@@ -322,7 +338,8 @@ class AdminPanel:
         id_col = Auth.id_column() if Auth.id_column() in row else "id"
         if row.get(id_col) is None:
             return None
-        fresh = Db.table(Auth.table_name()).where(id_col, row[id_col]).first()
+        with _accounts():
+            fresh = Db.table(Auth.table_name()).where(id_col, row[id_col]).first()
         if fresh is None:
             return None
         return cls._credential("db", cls._stored_password(dict(fresh)), col=id_col, id=row[id_col], **extra)
@@ -340,7 +357,8 @@ class AdminPanel:
             return user if same and cls.has_env_credentials() else None
         if source.get("kind") != "db" or (source.get("dev") and (not quick or Env.is_production() or cls.has_env_credentials())):
             return None
-        row = Db.table(Auth.table_name()).where(str(source["col"]), source["id"]).first()
+        with _accounts():
+            row = Db.table(Auth.table_name()).where(str(source["col"]), source["id"]).first()
         if row is None:
             return None
         row = dict(row)
@@ -374,8 +392,9 @@ class AdminPanel:
             return self._handle(request)
         except RpcError:
             raise  # what it says is for the visitor
+        except _AccountsUnreachable as exc:
+            return self._with_security_headers(self._closed(request, exc))
         except Exception as exc:
-            # Such as a database that is down: whether the console has a sign-in isn't known then, so nobody gets in
             if not request.path.startswith(self.prefix + "/api/"):
                 raise  # the app's own error page
             return self._with_security_headers(self._unexpected(request, exc))
@@ -384,6 +403,20 @@ class AdminPanel:
         log.error("Lyn Admin request failed", exc_info=exc)
         request.unexpected_error = exc
         return Response.json({"ok": False, **error_details.fields(exc, self.project.config, request), **more}, status=500)
+
+    def _closed(self, request: Request, exc: _AccountsUnreachable) -> Response:
+        """The answer while the app's accounts can't be read. Whether the console has a sign-in, and who may use it, isn't
+        known then, so nobody gets in: the developer neither. The reason is in the log."""
+        cause = exc.__cause__ or exc
+        log.error("Lyn Admin is closed: the accounts of the app can't be read", exc_info=cause)
+        request.unexpected_error = cause
+        reason = (
+            "The database can't be reached, so Lyn can't check whether this console asks for a sign-in. "
+            "The server's terminal or log has the details."
+        )
+        if request.path.startswith(self.prefix + "/api/") or self._expects_json(request):
+            return Response.json({"ok": False, "error": reason}, status=503)
+        return Response.html("" if request.method == "HEAD" else self._render_forbidden_html(reason), status=403)
 
     def _handle(self, request: Request) -> Response:
         sub = request.path[len(self.prefix) :]
@@ -940,6 +973,8 @@ class AdminPanel:
             if action == "rbac/inspect":
                 return self._api_rbac_inspect(request)
             return Response.json({"ok": False, "error": "Unknown admin API endpoint"}, status=404)
+        except _AccountsUnreachable as exc:
+            return self._unexpected(request, exc.__cause__)  # (whoever asks this is let in already)
         except RpcError as exc:
             return Response.json({"ok": False, "error": _masking.message(exc)}, status=exc.status)
         except ValueError as exc:
@@ -1121,7 +1156,7 @@ class AdminPanel:
         return out
 
     def _api_schema(self, request: Request) -> Response:
-        user = self._active_admin_user(request)
+        user = self._user_if_known(request)
         filter_by_user = self.ability is not None or self.guard is not None
         discovered = self.discover(filter_by_current_user=filter_by_user, user=user)
         items = discovered["items"]
@@ -1140,10 +1175,13 @@ class AdminPanel:
             else:
                 admin_rpcs_count += 1
 
-        perm_objects = Permissions.discover_in_project(self.project)
-        stored = Permissions.has_tables()  # (whoever signs in without the database still gets to the tools that work)
-        roles_count = len(Permissions.list_roles()) if stored else 0
-        groups_count = len(Permissions.list_user_groups()) if stored else 0
+        permissions_count = roles_count = groups_count = 0
+        try:  # (whoever signs in without the database still gets to the tools that work)
+            permissions_count = len(Permissions.discover_in_project(self.project))
+            if Permissions.has_tables():
+                roles_count, groups_count = len(Permissions.list_roles()), len(Permissions.list_user_groups())
+        except Exception as exc:
+            log.warning("The permissions can't be read: %s", _masking.message(exc))
 
         studio_val = self.studio_url() if callable(self.studio_url) else self.studio_url
         guarded = (
@@ -1161,14 +1199,14 @@ class AdminPanel:
                 "studioUrl": shown_address(studio_val),
                 "mode": "guarded" if guarded else "dev-loopback",
                 "loggedIn": user is not None,
-                "loginAvailable": self._has_auth_backend(),
+                "loginAvailable": self._login_available(),
                 "user": user,
                 "framework": framework(self.project.config.extension),
                 "features": list(ADMIN_FEATURES),
                 "text": admin_text(),
                 "pythonVersion": platform.python_version(),
                 "rbacSummary": {
-                    "permissions": len(perm_objects),
+                    "permissions": permissions_count,
                     "roles": roles_count,
                     "groups": groups_count,
                 },
@@ -1194,7 +1232,7 @@ class AdminPanel:
         item_id = payload["id"].strip()
         args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
 
-        user = self._active_admin_user(request)
+        user = self._user_if_known(request)
         discovered = self.discover(filter_by_current_user=False, user=user)
         target = discovered["handlers"].get(item_id)
         if target is None:
@@ -1341,11 +1379,11 @@ class AdminPanel:
         Auth.clear_cache()
 
         needs_login = self._should_require_login()
-        admin_session = self._admin_session_user(request)
-        auth_user = self._active_non_admin_user(request)
-        active_user = admin_session or auth_user
+        # (only asked for where it counts: an open console goes on while the accounts can't be read)
+        admin_session = self._admin_session_user(request) if needs_login or self.ability is not None else None
 
         if self.ability is not None:
+            active_user = admin_session or self._active_non_admin_user(request)
             if active_user is None:
                 if not is_api and not self._expects_json(request):
                     if self.built_in_login:
@@ -1403,9 +1441,16 @@ class AdminPanel:
     def _has_auth_backend(self) -> bool:
         return self.authenticate is not None or self.has_env_credentials() or self._has_db_users_table()
 
+    def _login_available(self) -> bool:
+        try:
+            return self._has_auth_backend()
+        except _AccountsUnreachable:
+            return False
+
     @staticmethod
     def _has_db_users_table() -> bool:
-        return Db.has_connection() and Db.has_table(Auth.table_name())
+        with _accounts():
+            return Db.has_connection() and Db.has_table(Auth.table_name())
 
     def made_by_console(self, request: Request) -> bool:
         """Whether the console's page makes this call of an endpoint or a server function. It says so in a header, or its
@@ -1435,9 +1480,8 @@ class AdminPanel:
         if u is None and self.project.config.auth_resolver is not None:
             u = self.project.config.auth_resolver(request)
         if u is None:
-            u = Auth.user_from_request(request)
-        if u is None:
-            u = Auth.user()
+            with _accounts():
+                u = Auth.user_from_request(request) or Auth.user()
         return self._normalize_user(u)
 
     def _active_admin_user(self, request: Request) -> dict[str, Any] | None:
@@ -1445,6 +1489,15 @@ class AdminPanel:
         if sess is not None:
             return sess
         return self._active_non_admin_user(request)
+
+    def _user_if_known(self, request: Request) -> dict[str, Any] | None:
+        """Who uses the console, for one that is let in already: nobody while the accounts can't be read. What asks for no
+        account goes on then, as it is of use while the database is down, too; what does is refused."""
+        try:
+            return self._active_admin_user(request)
+        except _AccountsUnreachable as exc:
+            log.warning("The accounts of the app can't be read: %s", _masking.message(exc.__cause__))
+            return None
 
     @staticmethod
     def _normalize_user(user: Any) -> dict[str, Any] | None:
@@ -1534,14 +1587,15 @@ class AdminPanel:
         elif self._has_db_users_table():
             # 3. Database users table via Auth
             table = Auth.table_name()
-            cols = {str(c.get("name") or "").lower() for c in Db.columns(table)}
             row: dict[str, Any] | None = None
-            if "email" in cols:
-                row = Db.table(table).where("email", identity.lower()).first()
-                if row is None and identity != identity.lower():
-                    row = Db.table(table).where("email", identity).first()
-            if row is None and "username" in cols:
-                row = Db.table(table).where("username", identity).first()
+            with _accounts():
+                cols = {str(c.get("name") or "").lower() for c in Db.columns(table)}
+                if "email" in cols:
+                    row = Db.table(table).where("email", identity.lower()).first()
+                    if row is None and identity != identity.lower():
+                        row = Db.table(table).where("email", identity).first()
+                if row is None and "username" in cols:
+                    row = Db.table(table).where("username", identity).first()
 
             stored_pw = self._stored_password(row) if row is not None else None
             if row is None or stored_pw is None:
@@ -1680,7 +1734,8 @@ class AdminPanel:
     def _dev_admin_accounts(self, request: Request) -> list[dict[str, Any]]:
         if not self._is_local_dev_quick_login_allowed(request):
             return []
-        all_accs = Auth.impersonatable_accounts(500)
+        with _accounts():
+            all_accs = Auth.impersonatable_accounts(500)
         admins: list[dict[str, Any]] = []
         for acc in all_accs:
             if not isinstance(acc, dict):
