@@ -301,6 +301,8 @@ Credentials are verified automatically in this priority order:
 2. **Environment credentials**: `LYN_ADMIN_PASSWORD_HASH` (or `LYN_ADMIN_PASSWORD`) + optional `LYN_ADMIN_EMAIL` / `LYN_ADMIN_USER` (defaults to `admin`)
 3. **Database `users` table (`Auth`)**: verifies email/username against `Auth.table_name()` and `Auth.password_column()` with constant-time dummy-hash protection. Without an `ability`, `guard` or `authenticate`, only administrators get in: an admin `role` (below), or the `admin` or `*` permission. Any other account gets `403`
 
+While the `users` table decides who gets in and the database can't be reached, the console is closed for everybody, you included: pages answer `403`, the API `503`, and the terminal or the log has the error. Start the database, or set `LYN_ADMIN_PASSWORD` to get in without it.
+
 A session lasts 24 hours and follows its login: for a database account, the row is read again on each request, so a changed role counts at once and a changed password or a deleted row ends the session. A changed `LYN_ADMIN_PASSWORD*` ends sessions made with the old one. The framework can't recheck an `authenticate=` login: call `Auth.revoke_user_sessions(user_id)` to end those.
 
 ### Localhost Quick Admin Sign-In (Development Only)
