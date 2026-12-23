@@ -20,7 +20,7 @@ class Env:
             return {}
 
         loaded: dict[str, str] = {}
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:  # (a byte order mark is no part of the first name)
             for raw in fh:
                 line = raw.strip()
                 if not line or line.startswith("#"):
@@ -36,6 +36,10 @@ class Env:
                     continue
 
                 val = val.strip()
+                # (a comment may follow the closing quote: APP_ENV="production" # live)
+                whole = re.fullmatch(r"""("(?:\\.|[^"\\])*"|'[^']*')(?:\s+#.*)?""", val)
+                if whole is not None:
+                    val = whole[1]
                 if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
                     quote = val[0]
                     val = val[1:-1]

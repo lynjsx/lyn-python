@@ -97,9 +97,12 @@ class Connection:
         return int(self._run(sql, params, lambda cur: getattr(cur, "rowcount", 0)) or 0)
 
     def insert(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> Any:
-        """Runs an INSERT of one row and returns the id the database gave it (0 when the table has none)."""
+        """Runs an INSERT of one row and returns the id the database gave it: 0 when the table has none, or when a trigger
+        left the row out."""
         if not (self._is_server and self.dialect == "postgres"):
-            return self.execute(sql, params)
+            # (without a new row, SQLite still tells the id of the one before)
+            added = self._run(sql, params, lambda cur: 0 if getattr(cur, "rowcount", 1) == 0 else getattr(cur, "lastrowid", 0))
+            return int(added or 0)
 
         def new_id(cur: Any) -> Any:
             rows = self._rows(cur)
