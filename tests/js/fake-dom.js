@@ -59,6 +59,9 @@ class FakeNode {
   removeChild(node) {
     const idx = this.childNodes.indexOf(node);
     if (idx >= 0) {
+      // As in a browser: taking the focused element (or what holds it) out of the page, even to move it, blurs it
+      const doc = global.document;
+      if (doc && doc.activeElement && doc.activeElement !== doc.body && node.contains(doc.activeElement)) doc.activeElement = doc.body;
       this.childNodes.splice(idx, 1);
       node.parentNode = null;
     }
@@ -72,9 +75,11 @@ class FakeNode {
     else {
       copy = new FakeElement(this.tagName, this.namespaceURI);
       for (const [k, v] of this.attrs) copy.attrs.set(k, v);
-      copy.value = this.value;
+      if (this.tagName !== 'TEXTAREA' && this.tagName !== 'INPUT') copy.value = this.value;
+      else if (this.dirty) copy.value = this.value;
       copy.disabled = this.disabled;
-      copy.checked = this.checked;
+      if (this.tagName !== 'INPUT') copy.checked = this.checked;
+      else if (this.dirtyChecked) copy.checked = this.checked;
     }
     if (deep) for (const c of this.childNodes) copy.appendChild(c.cloneNode(true));
     return copy;
@@ -90,7 +95,7 @@ FakeNode.DOCUMENT_FRAGMENT_NODE = 11;
 
 class FakeText extends FakeNode {
   constructor(v) { super(3); this.nodeValue = v; }
-  /** Text.splitText(): this node keeps the text before offset (UTF-16 units), a new node after it the rest. */
+  // As in a browser: this node keeps the text before offset, a new one after it gets the rest
   splitText(offset) {
     const rest = new FakeText(this.nodeValue.slice(offset));
     this.nodeValue = this.nodeValue.slice(0, offset);
@@ -104,6 +109,68 @@ class FakeFragment extends FakeNode { constructor() { super(11); } }
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
+/** As in a browser: a textarea shows its text until its value is set (also to the same), and from then on that one. */
+function textareaValue(el) {
+  let value = '';
+  el.dirty = false;
+  Object.defineProperty(el, 'value', {
+    get: () => (el.dirty ? value : el.textContent),
+    set: (v) => { el.dirty = true; value = String(v).replace(/\r\n?/g, '\n'); },
+  });
+  Object.defineProperty(el, 'defaultValue', { get: () => el.textContent, set: (v) => { el.textContent = v; } });
+}
+
+/**
+ * As in a browser: an input shows its value attribute, and is checked when it has that attribute, until its value or
+ * checked is set. (What a type makes of a value, as a number or a date, is left out.)
+ */
+function inputState(el) {
+  let value = '';
+  let checked = false;
+  el.dirty = false;
+  el.dirtyChecked = false;
+  const attribute = (name) => ({ get: () => el.getAttribute(name) || '', set: (v) => { el.setAttribute(name, v); } });
+  Object.defineProperty(el, 'type', { get: () => (el.getAttribute('type') || 'text').toLowerCase(), set: (v) => { el.setAttribute('type', v); } });
+  Object.defineProperty(el, 'name', attribute('name'));
+  Object.defineProperty(el, 'defaultValue', attribute('value'));
+  Object.defineProperty(el, 'defaultChecked', {
+    get: () => el.hasAttribute('checked'),
+    set: (v) => { if (v) el.setAttribute('checked', ''); else el.removeAttribute('checked'); },
+  });
+  Object.defineProperty(el, 'value', {
+    configurable: true, // for tests of a chosen file
+    get: () => {
+      if (el.type === 'checkbox' || el.type === 'radio') return el.getAttribute('value') ?? 'on';
+      return el.dirty ? value : el.defaultValue;
+    },
+    set: (v) => {
+      if (el.type === 'checkbox' || el.type === 'radio' || el.type === 'hidden') {
+        el.setAttribute('value', v);
+        return;
+      }
+      el.dirty = true;
+      value = String(v).replace(/[\r\n]/g, '');
+    },
+  });
+  Object.defineProperty(el, 'checked', {
+    get: () => (el.dirtyChecked ? checked : el.defaultChecked),
+    set: (v) => {
+      el.dirtyChecked = true;
+      checked = !!v;
+      if (checked && el.type === 'radio' && el.name !== '') uncheckOthers(el);
+    },
+  });
+}
+
+/** Of radio buttons with the same name in a form (or outside one), only one is checked. */
+function uncheckOthers(el) {
+  let root = el;
+  while (root.parentNode && root.tagName !== 'FORM') root = root.parentNode;
+  walk(root, (n) => {
+    if (n !== el && n.tagName === 'INPUT' && n.type === 'radio' && n.name === el.name && n.checked) n.checked = false;
+  });
+}
+
 class FakeElement extends FakeNode {
   constructor(tagName, ns) {
     super(1);
@@ -113,14 +180,17 @@ class FakeElement extends FakeNode {
     this.attrs = new Map();
     this.listeners = new Map();
     this.style = {};
-    this.value = '';
+    if (tagName.toLowerCase() === 'textarea') textareaValue(this);
+    else if (tagName.toLowerCase() === 'input') inputState(this);
+    else this.value = '';
     this.disabled = false;
-    this.checked = false;
+    if (this.tagName !== 'INPUT') this.checked = false;
   }
   setAttribute(k, v) {
     this.attrs.set(k, String(v));
-    if (k === 'value') this.value = String(v);
     if (k === 'disabled') this.disabled = true;
+    if (this.tagName === 'INPUT') return; // (see inputState)
+    if (k === 'value') this.value = String(v);
     if (k === 'checked') this.checked = true;
   }
   getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
@@ -228,6 +298,7 @@ function decode(s) {
 }
 
 function parseHtml(html, root) {
+  html = html.replace(/\r\n?/g, '\n'); // as a browser reads a page
   const stack = [root];
   const top = () => stack[stack.length - 1];
   let i = 0;
@@ -261,9 +332,9 @@ function parseHtml(html, root) {
       const name = m[1].toLowerCase();
       if (RAW.has(name)) {
         const close = html.toLowerCase().indexOf('</' + name, i);
-        const text = html.slice(i, close);
+        let text = html.slice(i, close);
+        if (name === 'textarea') text = text.replace(/^(?:\r\n?|\n)/, ''); // the first line break isn't part of it
         if (text) el.appendChild(new FakeText(name === 'textarea' || name === 'title' ? decode(text) : text));
-        if (name === 'textarea') el.value = decode(text);
         i = html.indexOf('>', close) + 1;
       } else if (!m[3] && !VOID.has(name)) {
         stack.push(el);

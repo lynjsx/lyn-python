@@ -205,26 +205,23 @@ register, so give it a limit: `psycopg.connect(..., connect_timeout=5)`, `pymysq
 
 ### What a demo can do on your machine
 
-A demo is a stranger's Python code, and it runs on your machine when you click **Demo**. It runs in a process of its own, in an empty
-temporary folder, for at most 10 seconds, without your app's environment variables. What else holds depends on the system,
-because Python alone can't confine Python code: a check inside the interpreter (an audit hook here, or a list of allowed
-modules) stops the usual ways, not code written to get around it.
+The demo of an online component is a stranger's Python code, and it runs on your machine when you click **Demo**. It
+runs in a process of its own, in an empty temporary folder, for at most 10 seconds, without your app's environment
+variables. Python alone can't confine Python code, so the system has to, and where it can't, the demo isn't run:
 
-| | Network, other programs | Writing files | Reading your files |
-| --- | --- | --- | --- |
-| **macOS** | refused by the system (`sandbox-exec`) | refused by the system | refused by the system, but for Python, Lyn, and the system's own files |
-| **Linux** on x86-64 or ARM64 | refused by the kernel (seccomp) | refused by the kernel | refused by the kernel (Landlock), but for Python, Lyn, and the system's own files |
-| The same, with a kernel before 5.13 or without Landlock | refused by the kernel | refused by the kernel | **only refused by Python's hook** |
-| Linux on other machines, or where the kernel or a container has no seccomp either | only refused by Python's hook | only refused by Python's hook | only refused by Python's hook |
-| **Windows** | only refused by Python's hook | only refused by Python's hook | only refused by Python's hook |
+| | Network, other programs, writing files | Reading your files |
+| --- | --- | --- |
+| **macOS** | refused by the system (`sandbox-exec`) | refused by the system, but for Python, Lyn, and the system's own files |
+| **Linux** 5.13 or later, on x86-64 or ARM64 | refused by the kernel (seccomp) | refused by the kernel (Landlock), but for Python, Lyn, and the system's own files |
+| **Windows**, other Linux systems, and containers that allow neither | the demo isn't run | the demo isn't run |
 
-So on a Linux without Landlock a hostile demo that gets around the hook could read files of yours, and the page it makes could
-send them away; on Windows it could do what you can. (`cat /sys/kernel/security/lsm` says whether a Linux has `landlock`.) Names of files, their size and their dates aren't secret on any of them.
+Names of files, their size and their dates aren't secret on any of them. (`cat /sys/kernel/security/lsm` says whether a
+Linux has `landlock`.)
 
-The page of a demo is shown in a sandboxed frame with an origin of its own (`Content-Security-Policy: sandbox allow-scripts`), so its
-JavaScript can't call Studio or your app, but it can reach the web. Look at the **Source** of a component
-from a repository you don't know before you run its demo, and before you install it: an installed component is part of your
-app, with all that your app may do.
+The page of a demo is shown in a sandboxed frame with an origin of its own (`Content-Security-Policy: sandbox
+allow-scripts`), so its JavaScript can't call Studio or your app, but it can reach the web. Look at the **Source** of a
+component from a repository you don't know before you run its demo, and before you install it: an installed component is
+part of your app, with all that your app may do.
 
 ## Application Admin Console (`/_lyn/admin`)
 

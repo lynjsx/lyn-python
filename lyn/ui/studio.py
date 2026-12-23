@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from typing import Iterable, Iterator
 
 from ..runtime.browser_runtime import DIST_DIR, BrowserRuntime
+from ._demo_child import NO_SANDBOX
 from .kit import EXTENSION, UiError, UiKit
 
 DEMOS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demos")
@@ -42,9 +43,13 @@ def builtin_demo_source(name: str) -> str | None:
 
 
 def _demo_command(folder: str) -> list[str]:
+    """What runs a demo of somebody else's in the system's sandbox; UiError where the system has none."""
     package = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     child = os.path.join(package, "ui", "_demo_child.py")
-    return [*_mac_sandbox(folder), sys.executable, "-I", "-B", child, os.path.dirname(package), folder, DIST_DIR]
+    sandbox = _mac_sandbox(folder)
+    if not sandbox and not sys.platform.startswith("linux"):  # (Linux's own is set by the child, which says so if it can't)
+        raise UiError(NO_SANDBOX)
+    return [*sandbox, sys.executable, "-I", "-B", child, os.path.dirname(package), folder, DIST_DIR]
 
 
 def _mac_sandbox(folder: str, platform: str = sys.platform, program: str = "/usr/bin/sandbox-exec") -> list[str]:
@@ -154,7 +159,7 @@ def _one_run(key: str) -> Iterator[None]:
                 del _runs[key]
 
 
-def render_demo(component_name: str, component_source: str, demo_source: str) -> str:
+def render_remote_demo(component_name: str, component_source: str, demo_source: str) -> str:
     """Renders `Demo()` from demo_source, next to the component, as a complete HTML page with the runtime inline.
 
     The code may be anybody's (a component from GitHub), so it runs in a process of its own (_demo_child.py): without

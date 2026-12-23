@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from typing import Any
 from unittest.mock import patch
@@ -94,6 +95,26 @@ class DevtoolsCase(unittest.TestCase):
             Db.table("users").insert(
                 {"name": name, "email": f"{name.lower()}@x.io", "password": stored, "role": role, "api_token": f"tok-{name}-9f8e7d"}
             )
+
+
+def together(*jobs: Any) -> list[Any]:
+    """Runs the functions at the same moment; their results (or what they raised) in order."""
+    out: list[Any] = [None] * len(jobs)
+    gate = threading.Barrier(len(jobs))
+
+    def run(i: int, job: Any) -> None:
+        gate.wait()
+        try:
+            out[i] = job()
+        except Exception as exc:
+            out[i] = exc
+
+    threads = [threading.Thread(target=run, args=(i, job)) for i, job in enumerate(jobs)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    return out
 
 
 def measure_demos(test: unittest.TestCase) -> None:

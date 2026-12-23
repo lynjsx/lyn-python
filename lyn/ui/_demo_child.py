@@ -8,9 +8,9 @@ a file any more when the demo's code runs. What else keeps it in depends on the 
 - macOS: the system's sandbox (lyn/ui/studio.py): no network, no other programs, no files but Python's, Lyn's and its own;
 - Linux: a filter of the kernel (`_filter_system_calls`): no network, no other processes, no writing, renaming or removing;
   and its Landlock (`_only_read`, since 5.13): no files but the same. What this process is replaced with has both too.
-  Not where the kernel or a container has no such thing;
-- everywhere: the audit hook of `_confine`. A hook is Python's own check, and code written to break out of it can. On
-  Windows it is all there is.
+  Where the kernel or a container has no such thing, the demo isn't run;
+- both: the audit hook of `_confine` as a second line. A hook is Python's own check, and code written to break out of it
+  can, so it is never the only one: on other systems demos aren't run.
 
 The answer is one line of JSON on the standard output: {"html"} or {"error"}.
 """
@@ -27,6 +27,10 @@ import sys
 from typing import Any, Callable
 
 SECONDS = 10
+NO_SANDBOX = (
+    "This demo isn't run here: it is code from somebody else's repository, and this system has no sandbox for it. Read its "
+    "source instead. Demos run on macOS, and on Linux 5.13 or later (x86-64 and ARM64) with Landlock and seccomp."
+)
 _REFUSED = (
     "socket.connect", "socket.bind", "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.sendto",
     "socket.sendmsg", "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty", "os.kill",
@@ -215,7 +219,8 @@ def main(root: str, folder: str, *, writes: bool = False) -> None:
 if __name__ == "__main__":
     if sys.platform.startswith("linux") and len(sys.argv) == 4:
         # Both need ctypes, which reaches everything in a process, so they are set in one that then becomes another
-        _only_read(os.path.join(sys.argv[1], "lyn"), *sys.argv[2:])
-        _filter_system_calls()
+        if not (_only_read(os.path.join(sys.argv[1], "lyn"), *sys.argv[2:]) and _filter_system_calls()):
+            print(json.dumps({"error": NO_SANDBOX}))
+            sys.exit(0)
         os.execv(sys.executable, [sys.executable, "-I", "-B", *sys.argv, "filtered"])
     main(sys.argv[1], sys.argv[2])

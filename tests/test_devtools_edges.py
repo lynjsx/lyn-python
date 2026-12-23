@@ -29,7 +29,6 @@ from lyn.migrations import Migrator
 from lyn.queue import QueueManager
 from lyn.scaffold import ScaffoldError, parse_fields, sql_migration
 from lyn.studio import json_safe
-from lyn.ui import _demo_child
 from lyn.ui import studio as ui_module
 
 ADMIN = {"x-lyn-admin": "1", "origin": "http://localhost:8080", "sec-fetch-site": "same-origin"}
@@ -92,65 +91,6 @@ class HostsTest(StudioCase):
         # "null" (a sandboxed frame): Studio refuses it; the console asks for its own header, which such a page can't add
         for site, path, own, status in (("same-origin", "/_lyn/studio/api/cache/flush", {"x-lyn-studio": "1"}, 404), ("cross-site", "/_lyn/admin/api/logout", {"x-lyn-admin": "1"}, 403), ("cross-site", "/_lyn/admin/api/logout", {}, 403)):
             self.assertEqual(call(app, "POST", path, {"origin": "null", "sec-fetch-site": site, **own}, {}).status, status)
-
-
-class DemoRulesTest(DevtoolsCase):
-    def test_the_hook(self) -> None:
-        own, package = self.folder(), os.path.dirname(os.path.abspath(studio_module.__file__))
-        outside = self.write("secret", "x")
-        hook = _demo_child._confine(own, package)
-        writes = (
-            ("open", (os.path.join(own, "a"), "w", 0)), ("open", (os.path.join(own, "a").encode(), None, os.O_RDWR | os.O_CREAT)), ("open", (os.path.join(own, "a"), "r+", 0)),
-        )  # fmt: skip
-        for event, args in (
-            ("open", (os.path.join(own, "a"), "r", 0)), ("open", (os.path.join(package, "studio.py"), "r", 0)), ("open", (3, "w", 0)), ("open", (os.devnull, "r", 0)),
-            ("os.listdir", (own,)), ("os.scandir", (package,)), ("compile", (None, "x")), ("import", ("json",)),
-        ):  # fmt: skip
-            hook(event, args)
-        for event, args in writes:
-            _demo_child._confine(own, package, writes=True)(event, args)  # (only the tests that measure Lyn's code)
-        # They keep coverage.py's own files besides, in that folder alone
-        measured = os.path.join(own, ".coverage.host.1")
-        kept = (("sqlite3.connect", (measured,)), ("os.remove", (measured, -1)), ("os.rename", (measured, measured + "x", -1, -1)))
-        for event, args in kept:
-            _demo_child._confine(own, package, writes=True)(event, args)
-            with self.assertRaises(PermissionError):
-                hook(event, args)
-        for event, args in (
-            ("sqlite3.connect", (os.path.join(own, "x.sqlite"),)), ("sqlite3.connect", (os.path.join(self.root, ".coverage.x"),)), ("os.remove", (os.path.join(own, "a"), -1)),
-            ("os.rename", (measured, os.path.join(own, "a"), -1, -1)), ("os.rename", (os.path.join(own, "a"), measured, -1, -1)), ("os.mkdir", (measured, 511, -1)),
-        ):  # fmt: skip
-            with self.subTest(event, args=args), self.assertRaises(PermissionError):
-                _demo_child._confine(own, package, writes=True)(event, args)
-        for event, args in (
-            *writes,
-            ("open", (outside, "r", 0)), ("open", (outside, None, os.O_RDONLY)), ("open", (os.path.join(package, "studio.py"), "a", 0)), ("open", (os.path.join(package, "studio.py"), None, os.O_WRONLY)),
-            ("open", (os.path.join(own, "..", os.path.basename(own) + "x"), "r", 0)), ("open", (own + "x", "w", 0)), ("os.listdir", (self.root,)), ("os.scandir", ("/",)), ("os.mkdir", (os.path.join(own, "b"), 511, -1)),
-            ("os.rename", (os.path.join(own, "a"), os.path.join(own, "b"), -1, -1)), ("os.remove", (os.path.join(own, "a"), -1)), ("sqlite3.connect", (os.path.join(own, "x.sqlite"),)), ("socket.connect", (None, ("127.0.0.1", 80))), ("socket.getaddrinfo", ("x", 80)),
-            ("subprocess.Popen", ("id", [], None, None)), ("os.system", ("id",)), ("os.spawnv", (0, "x")), ("os.fork", ()), ("os.kill", (1, 9)), ("ctypes.dlopen", ("x",)), ("ctypes.dlsym", (None, "x")),
-        ):  # fmt: skip
-            with self.subTest(event, args=args), self.assertRaises(PermissionError):
-                hook(event, args)
-
-    def test_the_limits(self) -> None:
-        asked: list[tuple[int, int]] = []
-
-        class Resource:
-            RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_CORE, RLIMIT_AS = 1, 2, 3, 4
-
-            @staticmethod
-            def setrlimit(what: int, most: tuple[int, int]) -> None:
-                asked.append((what, most[0]))
-                if what == 2:
-                    raise ValueError("not here")
-
-        for platform, count in (("darwin", 3), ("linux", 4)):
-            asked.clear()
-            with patch.dict(sys.modules, {"resource": Resource}), patch.object(_demo_child.sys, "platform", platform):  # type: ignore[dict-item]
-                _demo_child._limits()
-            self.assertEqual(len(asked), count)  # one that can't be set doesn't stop the others
-        with patch.dict(sys.modules, {"resource": None}):
-            _demo_child._limits()  # Windows
 
 
 class LimitsTest(DevtoolsCase):

@@ -19,9 +19,8 @@ from typing import Any
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from devtools_base import DevtoolsCase, Studio, call, data
+from devtools_base import DevtoolsCase, Studio, call, data, together
 from test_devtools_shapes import problem, shapes
-from test_devtools_studio import together
 from lyn import App, AsgiApp, Auth, Cache, Db, LiveHub, Mail, Queue, Schedule
 from lyn import _fs, activity_store, task_runs
 from lyn.activity_store import ActivityStore, in_tests

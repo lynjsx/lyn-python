@@ -10,8 +10,7 @@ import unittest
 from typing import Any
 from unittest.mock import patch
 
-from devtools_base import DevtoolsCase, Studio, call, data
-from test_devtools_studio import together
+from devtools_base import DevtoolsCase, Studio, call, data, together
 from lyn import _masking
 from lyn import App, Auth, Cache, Db, LiveHub, Queue, Schedule
 from lyn._sql_columns import placeholder_columns

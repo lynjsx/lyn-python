@@ -336,11 +336,10 @@ your machine. Its **UI Kit** tab has:
 
 A demo runs the component's Python code on your machine, so Studio is careful about it:
 - Demos only render after a request that Studio's own page makes (other websites can't trigger one).
-- It runs when you click **Demo**. Read the **Source** first, and only run demos from people you trust.
-- It runs in a process of its own: without your app's environment variables (its `.env` is in there), in a temporary
-  folder, for at most 10 seconds, and it can't use the network, start programs, write files or read yours. On macOS the
-  system sees to that, on Linux the kernel does (an old one doesn't for reading), and on Windows only Python itself, which
-  code written for it can get around. See
+- For online components, you click **Demo** after reading the source. Only run demos from people you trust.
+- The demo of an online component runs in a process of its own: without your app's environment variables (its `.env` is
+  in there), in a temporary folder, for at most 10 seconds. The system's sandbox keeps it from the network, from other
+  programs and from your files. Where the system has none, as on Windows, Studio says so and doesn't run it. See
   [what a demo can do on your machine](studio-lsp-testing.md#what-a-demo-can-do-on-your-machine).
 - The demo opens in a sandboxed frame: its JavaScript runs, but cannot reach Studio or your app's server
   functions. (So demos that call server functions won't work in Studio; that's expected.)

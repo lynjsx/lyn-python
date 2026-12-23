@@ -7,9 +7,9 @@ import os
 import unittest
 from typing import Any
 
-from devtools_base import call
+from devtools_base import call, together
 from test_align_database import _options
-from test_devtools_studio import StudioCase, together
+from test_devtools_studio import StudioCase
 from lyn import Db, Permissions, Queue
 from lyn.db import Connection
 from lyn.migrations import Migrator

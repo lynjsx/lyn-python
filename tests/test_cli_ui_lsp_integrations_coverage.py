@@ -341,7 +341,7 @@ class UiRegistryKitStudioCoverageTest(unittest.TestCase):
 
         # A demo that fails to render -> UiError with its own message
         with self.assertRaisesRegex(UiError, r"HTTP 500.*boom"):
-            ui_studio.render_demo("P", "def P():\n    raise ValueError('boom')\n", "def Demo():\n    return <P/>\n")
+            ui_studio.render_remote_demo("P", "def P():\n    raise ValueError('boom')\n", "def Demo():\n    return <P/>\n")
 
         # StudioApi and Studio edges
         with tempfile.TemporaryDirectory() as tmp:

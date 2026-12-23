@@ -11,9 +11,9 @@ import time
 from typing import Any
 from unittest.mock import patch
 
-from devtools_base import SECRET, DevtoolsCase, Studio, call, data
+from devtools_base import SECRET, DevtoolsCase, Studio, call, data, together
 from lyn import App, Auth, Cache, Db, Queue
-from lyn import sql_guard, studio_api, table_reader
+from lyn import sql_guard, table_reader
 from lyn.cache import FileStore
 from lyn.db import Connection
 from lyn.env import Env
@@ -25,26 +25,6 @@ from lyn.ui.registry import RemoteRegistry
 
 BIG = 2**53 + 1
 ODD_NAMES = ('order-items', 'two words', 'he said "hi"', "it's", "`tick`", "[x]", "größe", "日本", "\U0001f600", "</script>", "a;b", "100%", "new\nline", "select", "?")
-
-
-def together(*jobs: Any) -> list[Any]:
-    """Runs the functions at the same moment; their results (or what they raised) in order."""
-    out: list[Any] = [None] * len(jobs)
-    gate = threading.Barrier(len(jobs))
-
-    def run(i: int, job: Any) -> None:
-        gate.wait()
-        try:
-            out[i] = job()
-        except Exception as exc:
-            out[i] = exc
-
-    threads = [threading.Thread(target=run, args=(i, job)) for i, job in enumerate(jobs)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(30)
-    return out
 
 
 class StudioCase(DevtoolsCase):

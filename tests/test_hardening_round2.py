@@ -34,7 +34,7 @@ from lyn.queue import QueueManager
 from lyn.runtime.helpers import validate
 from lyn.runtime.server_registry import RateLimiter
 from lyn.ui.kit import UiError, UiKit
-from lyn.ui.studio import render_demo
+from lyn.ui.studio import render_remote_demo
 
 from test_feedback1_security import INDEX, call, make_app, rpc
 
@@ -363,7 +363,7 @@ class HardeningRound2Test(unittest.TestCase):
 
     def test_h50_demo_folder_leaves_the_import_path(self) -> None:
         before = list(sys.path)
-        html = render_demo("Box", "def Box():\n    return <p>boxed</p>\n", "def Demo():\n    return <Box />\n")
+        html = render_remote_demo("Box", "def Box():\n    return <p>boxed</p>\n", "def Demo():\n    return <Box />\n")
         self.assertIn("boxed", html)
         self.assertEqual(sys.path, before)
 

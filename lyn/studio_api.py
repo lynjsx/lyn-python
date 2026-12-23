@@ -872,7 +872,7 @@ class StudioApi:
         """The component and its demo, compiled, as a page for Studio's iframe. It is served with a CSP sandbox: the
         demo's scripts run, but in an opaque origin, so code from GitHub can't call Studio's API or the app."""
         from .ui.registry import RemoteRegistry
-        from .ui.studio import render_demo
+        from .ui.studio import render_remote_demo
 
         file = str(req.query.get("file", "")).strip()
         demo = str(req.query.get("demo", "")).strip()
@@ -882,7 +882,7 @@ class StudioApi:
         try:
             comp = RemoteRegistry.preview(file, repo, branch)
             shown = RemoteRegistry.preview(demo, repo, comp["commit"])
-            return self._demo_answer(Response.html(render_demo(RemoteRegistry._base_name(file), comp["source"], shown["source"])))
+            return self._demo_answer(Response.html(render_remote_demo(RemoteRegistry._base_name(file), comp["source"], shown["source"])))
         except Exception as exc:
             return self._demo_answer(Response.text(message(f"The demo could not be shown: {exc}"), status=500))
 
