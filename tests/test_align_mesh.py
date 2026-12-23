@@ -154,12 +154,12 @@ def Layout(children=None):
 class Node(http.server.BaseHTTPRequestHandler):
     """Answers every call with the status and body the test sets."""
 
-    answer: tuple[int, dict[str, Any]]
+    answer: tuple[int, dict[str, Any] | str]
     calls: list[dict[str, Any]]
 
     def do_POST(self) -> None:
         self.calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-        body = json.dumps(self.answer[1]).encode()
+        body = (self.answer[1] if isinstance(self.answer[1], str) else json.dumps(self.answer[1])).encode()
         self.send_response(self.answer[0])
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -195,7 +195,7 @@ class ServiceTest(unittest.TestCase):
         self.addCleanup(Service.reset)
         self.http = AppTester(make_app(self.tmp.name, {"ui/pages/index.lynpy": PAGE}))
 
-    def node(self, answer: tuple[int, dict[str, Any]] = (200, {"ok": True, "result": 1})) -> tuple[str, Any]:
+    def node(self, answer: tuple[int, dict[str, Any] | str] = (200, {"ok": True, "result": 1})) -> tuple[str, Any]:
         handler = type("Handler", (Node,), {"answer": answer, "calls": []})
         server = http.server.ThreadingHTTPServer(("127.0.0.1", free_port()), handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -247,6 +247,12 @@ class ServiceTest(unittest.TestCase):
             with self.subTest(answer), self.assertLogs("lyn", "ERROR"):
                 res = self.http.rpc("charge", [1]).assert_status(status)
                 self.assertNotIn(answer[1]["error"], res.body)
+        for status, seen in (200, 503), (404, 503), (403, 503), (500, 500), (503, 503):  # a wrong address, or a proxy's page
+            url, _ = self.node((status, "<h1>Welcome</h1>"))
+            Service.register("billing", url, secret=SECRET)
+            with self.subTest(status), self.assertLogs("lyn", "ERROR") as logged:
+                self.http.rpc("charge", [1]).assert_status(seen)
+            self.assertIn(f"gave no JSON (HTTP {status})", "".join(logged.output))
         Service.register("billing", self.dead_url(), secret=SECRET)
         with self.assertLogs("lyn", "WARNING"):
             self.http.rpc("charge", [1]).assert_status(503).assert_json_path("error", "The billing service is not available")

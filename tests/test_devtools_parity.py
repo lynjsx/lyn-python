@@ -235,7 +235,7 @@ class AdminContractTest(unittest.TestCase):
 
 
 class ProjectLayoutTest(unittest.TestCase):
-    KEYS = ["name", "sources", "pages", "components", "public", "cache", "navigation", "bootstrap", "database",
+    KEYS = ["name", "sources", "pages", "components", "extension", "public", "cache", "navigation", "bootstrap", "database",
             "migrations", "port"]  # fmt: skip
 
     def test_every_preset_writes_the_standard_layout(self) -> None:

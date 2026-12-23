@@ -16,6 +16,7 @@ import types
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable
 
+from ._sources import EXTENSIONS, SKIPPED, discover, extension, stem
 from .compiler.analyzer import Analyzer, AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
 from .compiler.browser_components import BrowserComponents
 from .compiler.file_compiler import CompiledFile, FileCompiler
@@ -31,8 +32,6 @@ from .runtime.raw_html import RawHtml
 from .runtime.server_registry import ServerRegistry
 from .runtime.z_index import ZIndex
 from .schedule import Schedule
-
-_HMR_SKIP_DIRS = frozenset({".lyn-cache", "__pycache__", "data", ".git", "node_modules", ".venv", "venv"})
 
 
 @dataclass
@@ -206,18 +205,17 @@ class Project:
             rel = self.rel_path(abs_p).replace(os.sep, "/")
             bucket.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
 
-        def scan_dir(base_dir: str, exts: tuple[str, ...], bucket: list[str], seen: set[str]) -> None:
+        def scan_dir(base_dir: str, wanted: Callable[[str], Any], bucket: list[str], seen: set[str]) -> None:
             if not os.path.isdir(base_dir):
                 return
             for dirpath, dirnames, filenames in os.walk(base_dir):
                 dirnames[:] = [
                     d
                     for d in sorted(dirnames)
-                    if d not in _HMR_SKIP_DIRS and os.path.abspath(os.path.join(dirpath, d)) != cache_path
+                    if d not in SKIPPED and os.path.abspath(os.path.join(dirpath, d)) != cache_path
                 ]
                 for fn in sorted(filenames):
-                    low = fn.lower()
-                    if any(low.endswith(ext) for ext in exts):
+                    if wanted(fn):
                         stat_into(os.path.join(dirpath, fn), bucket, seen)
 
         for name in ("lyn.json", "bootstrap.py"):
@@ -229,7 +227,7 @@ class Project:
         if os.path.isdir(root):
             try:
                 for fn in sorted(os.listdir(root)):
-                    if fn.lower().endswith((".lynpy", ".py")):
+                    if extension(fn) or fn.lower().endswith(".py"):
                         full = os.path.join(root, fn)
                         if os.path.isfile(full):
                             stat_into(full, code_entries, seen_code)
@@ -248,11 +246,11 @@ class Project:
             if abs_d in scanned_dirs or abs_d == cache_path:
                 continue
             scanned_dirs.add(abs_d)
-            scan_dir(abs_d, (".lynpy", ".py"), code_entries, seen_code)
+            scan_dir(abs_d, lambda f: extension(f) or f.lower().endswith(".py"), code_entries, seen_code)
 
         css_entries: list[str] = []
         seen_css: set[str] = set()
-        scan_dir(self.config.public_path, (".css",), css_entries, seen_css)
+        scan_dir(self.config.public_path, lambda f: f.lower().endswith(".css"), css_entries, seen_css)
 
         code_entries.sort()
         css_entries.sort()
@@ -344,16 +342,17 @@ class Project:
     def write_cache(self) -> int:
         compiled_dir = os.path.join(self.config.cache_path, "compiled")
         os.makedirs(compiled_dir, exist_ok=True)
+        written: set[str] = set()
         for cf in self.compiled_files.values():
-            base = os.path.basename(cf.file)
-            if base.endswith(".lynpy"):
-                base = base[:-6]
-            stem = f"{base}.{cf.fingerprint}"
-            with open(os.path.join(compiled_dir, f"{stem}.py"), "w", encoding="utf-8") as fh:
-                fh.write(cf.python_code)
-            if cf.js_code.strip():
-                with open(os.path.join(compiled_dir, f"{stem}.js"), "w", encoding="utf-8") as fh:
-                    fh.write(cf.js_code)
+            name = f"{os.path.basename(cf.file).removesuffix('.' + EXTENSIONS[0])}.{cf.fingerprint}"
+            for kind, code in (("py", cf.python_code), ("js", cf.js_code)):
+                if code.strip():
+                    written.add(f"{name}.{kind}")
+                    with open(os.path.join(compiled_dir, f"{name}.{kind}"), "w", encoding="utf-8") as fh:
+                        fh.write(code)
+        for old in os.listdir(compiled_dir):  # of a file that was edited, renamed or deleted since
+            if old not in written and re.search(r"\.[0-9a-f]{12}\.(?:py|js)\Z", old):
+                os.unlink(os.path.join(compiled_dir, old))
         return len(self.compiled_files)
 
     def clear_cache(self) -> None:
@@ -570,7 +569,7 @@ class Project:
             folders.append(os.path.dirname(self.config.bootstrap_path))
         for folder in folders:
             for dirpath, dirnames, filenames in os.walk(folder):
-                dirnames[:] = [d for d in dirnames if d not in _HMR_SKIP_DIRS and d != "site-packages"]
+                dirnames[:] = [d for d in dirnames if d not in SKIPPED and d != "site-packages"]
                 found.update(os.path.join(dirpath, f) for f in filenames if f.endswith(".py"))
         return sorted(f for f in found if os.path.isfile(f))
 
@@ -619,22 +618,7 @@ class Project:
             self.app._middlewares[:] = [m for m in self.app._middlewares if not any(m is o for o in old)]
 
     def _discover_files(self) -> list[str]:
-        found: list[str] = []
-        cache_path = self.config.cache_path
-        for src_dir in self.config.source_paths:
-            if not os.path.isdir(src_dir):
-                continue
-            for dirpath, dirnames, filenames in os.walk(src_dir):
-                dirnames[:] = [
-                    d
-                    for d in sorted(dirnames)
-                    if d not in _HMR_SKIP_DIRS and os.path.abspath(os.path.join(dirpath, d)) != cache_path
-                ]
-                for fn in sorted(filenames):
-                    path = os.path.abspath(os.path.join(dirpath, fn))
-                    if fn.endswith(".lynpy") and os.path.isfile(path):  # (not a link to nowhere, as Emacs' locks are)
-                        found.append(path)
-        return list(dict.fromkeys(found))
+        return discover(self.config.source_paths, self.config.cache_path)
 
     def _load_compiled_module(self, cf: CompiledFile) -> types.ModuleType:
         mod = types.ModuleType(cf.module_name)
@@ -782,7 +766,7 @@ class Project:
         """The browser calls a server function by its name alone: of two with one name, the one loaded last would replace
         the other, with its guards (a @permission on one, none on the other). The same for components that other files
         embed, when their guards differ. Pages and layouts are known by their folder, so each folder may have an Index."""
-        errors = []
+        errors = self._two_extensions(files)
         seen: dict[str, tuple[str, Any]] = {}
 
         def add(what: str, kind: str, node: Any, file: str) -> None:
@@ -806,6 +790,31 @@ class Project:
             for fn in cf.functions:
                 if fn.called_from_handlers or fn.service is not None:
                     add(f"{fn.name}()", "server function", fn, file)
+        return errors
+
+    def _two_extensions(self, files: dict[str, CompiledFile]) -> list[CompileError]:
+        """What is there twice, in files of the two extensions: a component, or a page, a layout or a 404 page for the
+        same place. (Somebody who renames files one by one, or whose generator doesn't know the other name.)"""
+        errors = []
+        seen: dict[tuple[str, str], str] = {}
+        pages_dir = str(self.config.pages_path or "")
+        for file, cf in sorted(files.items()):
+            things = [(stem(self.rel_path(file)).replace(os.sep, "/"), "", 1)]
+            for comp in cf.components:
+                if not self._answers_requests(file, comp):
+                    things.append((f"the component {comp.name}", "", comp.line))
+                elif comp.route is None and comp.name in ("Layout", "NotFound"):
+                    things.append((f"the {comp.name}", os.path.dirname(file) if comp.name == "Layout" else "", comp.line))
+                else:
+                    address = comp.route.path if comp.route is not None else self._derive_page_pattern(file, pages_dir, comp)
+                    if address:
+                        things.append((f"the page {address}", "", comp.line))
+            for what, where, line in things:
+                other = seen.setdefault((what, where), file)
+                if extension(other) != extension(file):
+                    there, here = (self.rel_path(f).replace(os.sep, "/") for f in (other, file))
+                    errors.append(CompileError(f"There are two files for {what}, {there} and {here}: keep one of them", file=file, line=line))
+                    break
         return errors
 
     @staticmethod
@@ -842,18 +851,14 @@ class Project:
         return out
 
     def _derive_page_pattern(self, file_path: str, pages_dir: str, comp: ComponentDef) -> str | None:
-        rel = file_path[len(pages_dir + os.sep) :]
-        if rel.endswith(".lynpy"):
-            rel = rel[:-6]
+        rel = stem(file_path)[len(pages_dir + os.sep) :]
         segs: list[str] = []
         for s in rel.split(os.sep):
             kebab = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", s)
             kebab = re.sub(r"([a-z\d])([A-Z])", r"\1-\2", kebab).replace("_", "-").lower()
             segs.append(kebab)
 
-        base = os.path.basename(file_path)
-        if base.endswith(".lynpy"):
-            base = base[:-6]
+        base = os.path.basename(rel)
         base_camel = "".join(p.capitalize() for p in re.split(r"[_-]", base) if p)
         if comp.name.lower() != base_camel.lower():
             return None
@@ -923,12 +928,10 @@ class Project:
 
     def _layout_key(self, mod: Any, name: str) -> str:
         """A layout's name in <lyn-slot data-pe-slot> and <meta name="lyn-layouts">: its file, relative to the pages
-        directory and without .lynpy, and the component ("layout:Layout", "admin/layout:Layout")."""
+        directory and without its extension, and the component ("layout:Layout", "admin/layout:Layout")."""
         file = getattr(mod, "__file__", "") or ""
         pages = str(self.config.pages_path or "")
-        rel = os.path.relpath(file, pages) if pages and file else file
-        if rel.endswith(".lynpy"):
-            rel = rel[: -len(".lynpy")]
+        rel = stem(os.path.relpath(file, pages) if pages and file else file)
         return rel.replace(os.sep, "/") + ":" + name
 
     @staticmethod

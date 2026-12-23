@@ -99,8 +99,19 @@ class LiveNotice:
     """An after_commit() callback that only tells open pages that something changed: it may run without need, but not be
     lost."""
 
-    def __init__(self, tell: Callable[[], Any]) -> None:
+    # Of more in one transaction, only the last of each channel is told: an import of 100,000 rows isn't 100,000 events
+    MOST = 1000
+
+    def __init__(self, channel: str, tell: Callable[[], Any]) -> None:
+        self.channel = channel
         self._tell = tell
+
+    @classmethod
+    def fewer(cls, callbacks: list[Callable[[], Any]]) -> list[Callable[[], Any]]:
+        notices = [i for i, cb in enumerate(callbacks) if isinstance(cb, cls)]
+        last = {callbacks[i].channel: i for i in notices}  # type: ignore[attr-defined]
+        left_out = {i for i in notices[cls.MOST :] if last[callbacks[i].channel] != i}  # type: ignore[attr-defined]
+        return [cb for i, cb in enumerate(callbacks) if i not in left_out] if left_out else callbacks
 
     def __call__(self) -> None:
         self._tell()
@@ -378,11 +389,11 @@ class Connection:
                 if table in pending:
                     return
                 pending.add(table)
-        self.after_commit(LiveNotice(lambda: LiveHub.notify_written(table, self)))
+        self.after_commit(LiveNotice(table, lambda: LiveHub.notify_written(table, self)))
 
     @staticmethod
     def _run_callbacks(callbacks: list[Callable[[], Any]]) -> None:
-        for cb in callbacks:
+        for cb in LiveNotice.fewer(callbacks):
             try:
                 cb()
             except Exception:

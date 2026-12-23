@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import io
+import socket
 import unittest
 from typing import Any
 
@@ -61,6 +62,35 @@ class AddressTest(DevtoolsCase):
             self.assertEqual(Response(headers={"Location": str(given)}).header_items(), [("location", sent)])
         with self.assertRaises(ValueError):
             Response(headers={"location": "/a\r\nset-cookie: x=1"}).header_items()
+
+    def test_a_character_no_header_can_hold(self) -> None:
+        for value in ("a\u010ab", "\u012f/other.example", "日本", "\ud800"):
+            with self.subTest(value), self.assertRaisesRegex(ValueError, "'x-title' holds"):
+                Response(headers={"X-Title": value}).header_items()
+        self.assertEqual(Response(headers={"X-Title": "Caf\xe9"}).header_items(), [("x-title", "Caf\xe9")])
+        app = self.app(files={"ui/api/t.lynpy": "from lyn import Response\n\n\n@route('/t')\ndef t():\n    return Response('x', headers={'x-title': 'a\u010ab'})\n"})
+        self.assertIn("percent-encode it", call(app, "GET", "/t").body_string)
+
+    def test_an_address_from_the_visitor_over_a_connection(self) -> None:
+        """One Location line, on this site, and nothing after it: for a page, an endpoint, sign-in's next and OAuth's."""
+        files = {
+            "ui/pages/onward.lynpy": "def Onward(next: Query[str] = '/'):\n    Page.redirect(next)\n    return <p>x</p>\n",
+            "ui/api/go.lynpy": (
+                "from lyn import Auth, Response\n\n\n@route('/go')\ndef go(next: Query[str] = '/'):\n    return Response.redirect(next)\n\n"
+                "@route('/in')\ndef signin(next: Query[str] = '/'):\n    Auth.login({'id': 1})\n    return Response.redirect(next)\n"
+            ),
+        }
+        server = DevServer(self.app(files=files), host="127.0.0.1", port=0, quiet=True)
+        port = server.start(background=True).server_address[1]
+        self.addCleanup(server.stop)
+        for path in ("/onward", "/go", "/in"):
+            for sent in ("/%C4%AF/other.example", "%C4%8D%C4%8A", "/%C4%8D%C4%8AX-Added:%201"):
+                with self.subTest(path + sent), socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+                    conn.sendall(f"GET {path}?next={sent} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+                    head = conn.makefile("rb").read().split(b"\r\n\r\n")[0].split(b"\r\n")
+                    self.assertIn(b" 302 ", head[0])
+                    self.assertEqual([line for line in head if line.lower().startswith(b"location")], [b"location: " + sent.encode()])
+                    self.assertFalse([line for line in head if line.startswith((b"X-Added", b"/"))])
 
     def test_what_may_be_another_site(self) -> None:
         for address in (" /next", " next", "/a\tb", "/a\x7f", "/a\x85b", "/a\nb", "\0/a"):

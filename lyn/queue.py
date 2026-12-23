@@ -751,7 +751,7 @@ class DatabaseQueueManager(QueueManager):
 
         # Once it can be read: a page that asks for the job before the commit would find nothing
         on = self._table()._conn
-        on.after_commit(LiveNotice(lambda: super(DatabaseQueueManager, self)._publish_progress(rec, on)))
+        on.after_commit(LiveNotice(f"job:{rec['id']}", lambda: super(DatabaseQueueManager, self)._publish_progress(rec, on)))
 
 
 class Queue:

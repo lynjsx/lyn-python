@@ -1163,7 +1163,7 @@ class AdminPanel:
                 "loggedIn": user is not None,
                 "loginAvailable": self._has_auth_backend(),
                 "user": user,
-                "framework": framework(),
+                "framework": framework(self.project.config.extension),
                 "features": list(ADMIN_FEATURES),
                 "text": admin_text(),
                 "pythonVersion": platform.python_version(),

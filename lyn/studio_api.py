@@ -15,6 +15,7 @@ from typing import Any
 
 from . import _masking, table_reader, task_runs
 from ._masking import is_secret_setting, message
+from ._sources import target as source_target
 from .activity_store import ActivityStore
 from .auth import Auth
 from .cache import Cache
@@ -204,7 +205,7 @@ class StudioApi:
             "lastCompile": self._profiler.last_compile(),
             "refreshMs": refresh_ms,
             "env": self._env_rows(),
-            "framework": framework(),
+            "framework": framework(self._cfg.extension),
             "features": list(STUDIO_FEATURES),
             "text": studio_text(),
         }
@@ -783,10 +784,10 @@ class StudioApi:
         return sorted(files)
 
     def _installed(self, name: str) -> bool:
-        from .ui.kit import EXTENSION, UiError, UiKit
+        from .ui.kit import UiError, UiKit
 
         try:
-            return os.path.isfile(os.path.join(self._components_dir(), UiKit.sanitize_name(name) + EXTENSION))
+            return os.path.isfile(source_target(self._components_dir(), UiKit.sanitize_name(name)))
         except UiError:
             return False
 
@@ -925,10 +926,16 @@ class StudioApi:
                 overwrite=force,
                 commit=commit,
                 problem=self._project.new_problem(),
+                have=self._have(),
+                extension=self._cfg.extension,
             )
         )
         self._refresh()
         return {"ok": True, "path": self._rel(res["path"]), "namespace": "", "commit": res["commit"], "sha256": res["sha256"]}
+
+    def _have(self) -> list[str]:
+        """The components the app has, for a bundle that needs some."""
+        return [c.name for cf in self._project.compiled_files.values() for c in cf.components]
 
     def ui_add(self, req: Request) -> dict[str, Any]:
         from .ui.kit import UiKit
@@ -938,7 +945,7 @@ class StudioApi:
         if not name:
             raise StudioError("Component name is required", 400)
         path = self._ui_errors(
-            lambda: UiKit.add(name, self._components_dir(), overwrite=force, problem=self._project.new_problem())
+            lambda: UiKit.add(name, self._components_dir(), overwrite=force, problem=self._project.new_problem(), extension=self._cfg.extension)
         )
         self._refresh()
         return {"ok": True, "path": self._rel(path), "namespace": ""}
@@ -981,9 +988,9 @@ class StudioApi:
         data = _Fields(req)
         rel = data.text("file").strip().lstrip("/\\")
         if not rel or ".." in rel.replace("\\", "/").split("/"):
-            raise StudioError("Name a .lynpy file of this project", 400)
+            raise StudioError("Name a source file of this project", 400)
         if rel not in self._project_files():
-            raise StudioError("Only .lynpy files inside configured project sources can be exported", 404)
+            raise StudioError("Only source files (.lynpy, .lpy) inside configured project sources can be exported", 404)
         meta: dict[str, Any] = {k: v for k in ("name", "version", "author", "description") if (v := data.text(k).strip())}
         tags = [t.strip() for t in data.text("tags").split(",") if t.strip()]
         if tags:
@@ -1001,10 +1008,9 @@ class StudioApi:
         if not raw.strip().startswith("{"):
             # The CLI accepts a path; Studio takes only the JSON, never a file on this machine
             raise StudioError("Paste the bundle's JSON, not a path", 400)
-        have = [c.name for cf in self._project.compiled_files.values() for c in cf.components]
         path = self._ui_errors(
             lambda: UiKit.install(
-                raw, self._components_dir(), overwrite=force, problem=self._project.new_problem(), have=have
+                raw, self._components_dir(), overwrite=force, problem=self._project.new_problem(), have=self._have(), extension=self._cfg.extension
             )
         )
         self._refresh()

@@ -8,6 +8,7 @@ import logging
 import os
 from typing import Any, Callable
 
+from ._sources import EXTENSIONS
 from .env import Env
 from .errors import LynError
 
@@ -84,6 +85,12 @@ def _read_sources(value: Any) -> list[str]:
     return list(names)
 
 
+def _read_extension(value: Any) -> str:
+    if value is None or value in EXTENSIONS:
+        return value or EXTENSIONS[0]
+    raise _WrongType(" or ".join(f'"{e}"' for e in EXTENSIONS))
+
+
 def _read_hsts(value: Any) -> str | bool | None:
     if value is None or isinstance(value, (bool, str)):
         return value
@@ -96,6 +103,7 @@ _KEYS: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "sources": ("sources", _read_sources),
     "pages": ("pages_dir", _read_pages),
     "components": ("components_dir", _read_text),
+    "extension": ("extension", _read_extension),
     "public": ("public_dir", _read_text),
     "bootstrap": ("bootstrap", _read_text),
     "database": ("database", _read_text),
@@ -141,6 +149,8 @@ class Config:
         # Where `lynpy ui:add`, Studio's UI kit and the generators put components (None: components/ in the first
         # source folder that isn't the pages folder, which is ui/components)
         self.components_dir: str | None = None
+        # What the generators name source files: "lynpy" or "lpy". Files of both are read
+        self.extension: str = EXTENSIONS[0]
         # The default SQLite database, used when the bootstrap file connects none (opened on the first query)
         self.database: str | None = None
         self.migrations_dir: str = "database/migrations"
@@ -220,7 +230,7 @@ class Config:
             if key not in data:
                 continue
             value = data[key]
-            if value is None or (key not in _NEEDED and (value is False or value == "") and read not in (_read_pages, _read_flag, _read_hsts)):
+            if value is None or (key not in _NEEDED and (value is False or value == "") and read not in (_read_pages, _read_flag, _read_hsts, _read_extension)):
                 continue  # not set
             try:
                 setattr(self, attribute, read(value))

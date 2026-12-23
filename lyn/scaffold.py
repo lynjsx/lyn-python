@@ -15,6 +15,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from ._sources import EXTENSIONS, stem, target
+from ._sources import extension as source_extension
 from .errors import LynError
 from .model import plural, singular, snake
 
@@ -65,7 +67,7 @@ class Crud:
         self.component = "".join(p.capitalize() for p in words.split("_"))
         self.title = words.replace("_", " ").capitalize()
         self.functions = (f"list_{words}", f"save_{self.name}", f"delete_{self.name}")
-        self.file = f"{words}.lynpy"
+        self.file = words
         self.route = "/" + words.replace("_", "-")
 
 
@@ -676,14 +678,26 @@ def app_name(folder: str) -> str:
     return " ".join(w[:1].upper() + w[1:] for w in words) or "My App"
 
 
-def new_project(preset: str, stamp: str, name: str = "My App") -> dict[str, str]:
+def _env_text(value: str) -> str:
+    """A value of a .env file that is read back as it was: one line in double quotes, single ones around a backslash."""
+    value = " ".join(value.split())
+    return f"'{value}'" if "\\" in value else '"' + value.replace('"', '\\"') + '"'
+
+
+def new_project(preset: str, stamp: str, name: str = "My App", extension: str = EXTENSIONS[0]) -> dict[str, str]:
     """The files of a new project, by path: the layout every Lyn port writes (docs/project-structure.md). `stamp`
-    starts the name of its first migration."""
+    starts the name of its first migration; `extension`: of its source files."""
+    files = _new_files(preset, stamp, name, extension)
+    return {f"{stem(path)}.{extension}" if source_extension(path) else path: content for path, content in files.items()}
+
+
+def _new_files(preset: str, stamp: str, name: str, extension: str) -> dict[str, str]:
     config = {
         "name": name,
         "sources": ["ui"],
         "pages": "ui/pages",
         "components": "ui/components",
+        "extension": extension,
         "public": "public",
         "cache": ".lyn-cache",
         "navigation": "spa",
@@ -694,10 +708,10 @@ def new_project(preset: str, stamp: str, name: str = "My App") -> dict[str, str]
     }
     links = '\n                <a href="/dashboard">Dashboard</a>' if preset == "saas" else ""
     files = {
-        "lyn.json": json.dumps(config, indent=4).replace('[\n        "ui"\n    ]', '["ui"]') + "\n",
+        "lyn.json": json.dumps(config, indent=4, ensure_ascii=False).replace('[\n        "ui"\n    ]', '["ui"]') + "\n",
         # Sessions and signed links use APP_KEY: without one, each start would sign everyone out
         ".env": (
-            f"APP_ENV=local\nAPP_NAME={json.dumps(name)}\nAPP_KEY={secrets.token_hex(32)}\n"
+            f"APP_ENV=local\nAPP_NAME={_env_text(name)}\nAPP_KEY={secrets.token_hex(32)}\n"
             "# The SQLite file (lyn.json \"database\"); app/bootstrap.py may connect another database\n"
             "DB_DATABASE=database/app.sqlite\n"
         ),
@@ -815,7 +829,7 @@ def _generate_crud(
         raise ScaffoldError('This app has no pages folder ("pages" in lyn.json)')
     conn = Db.connection()
     crud, there = _crud_of(conn, model)
-    path = os.path.join(cfg.pages_path, crud.file)
+    path = target(cfg.pages_path, crud.file, cfg.extension)
     if os.path.lexists(path) and not overwrite:
         raise ScaffoldError(f"{path} exists already: pass --force to replace it")
     if os.path.islink(path):

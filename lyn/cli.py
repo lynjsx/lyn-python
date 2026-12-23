@@ -17,6 +17,9 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from . import task_runs
+from ._sources import EXTENSIONS, stem
+from ._sources import extension as source_extension
+from ._sources import target as source_target
 from .activity_store import ActivityStore
 from .compiler.file_compiler import FileCompiler
 from .config import Config, ConfigError
@@ -55,7 +58,7 @@ class Cli:
     # The options of each command: True takes a value (`--port 80` or `--port=80`), False none, so that the word after
     # it is an argument. (`lsp` takes whatever an editor passes, --stdio for one.)
     COMMANDS: dict[str, dict[str, bool]] = {
-        "new": {"preset": True, **{p: False for p in PRESETS}},
+        "new": {"preset": True, "ext": True, **{p: False for p in PRESETS}},
         "serve": {"host": True, "port": True, "hot": False, "no-hot": False, "split": True, "only": True,
                   "replicas": True, "split-port": True},
         "check": {"format": True},
@@ -165,13 +168,18 @@ class Cli:
         pos, opts = self._parse_opts(self._argv)
         asked = [p for p in PRESETS if opts.get(p)] + ([opts["preset"]] if "preset" in opts else [])
         if len(pos) != 1 or len(set(asked)) > 1:
-            raise UsageError(f"Usage: lynpy new <directory> [--preset={'|'.join(PRESETS)}]")
+            raise UsageError(f"Usage: lynpy new <directory> [--preset={'|'.join(PRESETS)}] [--ext={'|'.join(EXTENSIONS)}]")
         preset = asked[0] if asked else "minimal"
         if preset not in PRESETS:
             raise UsageError(f"Unknown preset '{preset}': {', '.join(PRESETS)}")
+        ext = opts.get("ext", EXTENSIONS[0])
+        if ext not in EXTENSIONS:
+            raise UsageError(f"Unknown extension '{ext}': Lyn's source files end in {' or '.join('.' + e for e in EXTENSIONS)}")
         target = os.path.abspath(pos[0])
-        for name, content in new_project(preset, self._stamp(), app_name(target)).items():
+        for name, content in new_project(preset, self._stamp(), app_name(target), ext).items():
             path = os.path.join(target, *name.split("/"))
+            if source_extension(path):
+                path = source_target(os.path.dirname(path), stem(os.path.basename(path)), ext)
             if name.endswith("_create_users.py") and glob.glob(os.path.join(glob.escape(os.path.dirname(path)), "*_create_users.py")):
                 continue
             try:
@@ -340,10 +348,10 @@ class Cli:
         if kind == "page":
             if cfg.pages_path is None:
                 raise UsageError('This app has no pages folder ("pages" in lyn.json)')
-            path = os.path.join(cfg.pages_path, *folders, f"{snake(name)}.lynpy")
+            path = source_target(os.path.join(cfg.pages_path, *folders), snake(name), cfg.extension)
             body = f'def {name}():\n    Page.title("{name}")\n    return <section><h1>{name}</h1></section>\n'
         elif kind == "component":
-            path = os.path.join(UiKit.components_dir(cfg.root), f"{name}.lynpy")
+            path = source_target(UiKit.components_dir(cfg.root), name, cfg.extension)
             body = f'def {name}(children=None):\n    return <div class="{css}">{{children}}</div>\n'
         else:
             path = os.path.join(cfg.root, "app", "models", f"{snake(name)}.py")
@@ -670,13 +678,10 @@ class Cli:
         return 0
 
     def _cmd_ui_add(self) -> int:
-        pos, opts = self._parse_opts(self._argv)
-        if not pos:
-            print("Usage: lynpy ui:add <Component> [target] [--force]", file=sys.stderr)
-            return 1
-        dest = UiKit.components_dir(pos[1] if len(pos) > 1 else None)
-        path = UiKit.add(pos[0], dest, overwrite=bool(opts.get("force")))
-        name = os.path.basename(path)[: -len(".lynpy")]
+        target, (component,), opts = self._target("<Component>")
+        cfg = Config.load_file(target)
+        path = UiKit.add(component, UiKit.components_dir(target), overwrite=bool(opts.get("force")), extension=cfg.extension)
+        name = stem(os.path.basename(path))
         print(f"Added UI component: {path}")
         print(f"Use it in any page: <{name} ... />")
         return 0
@@ -691,7 +696,7 @@ class Cli:
             )
             return 1
         src = pos[0]
-        name = str(opts.get("name") or os.path.basename(src).rsplit(".", 1)[0])
+        name = str(opts.get("name") or stem(os.path.basename(src)))
         out = str(opts.get("out") or os.path.join(os.getcwd(), "dist", "ui", name + ".lyn-ui.json"))
         meta: dict[str, Any] = {"name": name}
         for key in ("version", "author", "description", "license"):
@@ -705,12 +710,11 @@ class Cli:
         return 0
 
     def _cmd_ui_install(self) -> int:
-        pos, opts = self._parse_opts(self._argv)
-        if not pos:
-            print("Usage: lynpy ui:install <bundle.lyn-ui.json> [target] [--force]", file=sys.stderr)
-            return 1
-        dest = UiKit.components_dir(pos[1] if len(pos) > 1 else None)
-        path = UiKit.install(pos[0], dest, overwrite=bool(opts.get("force")))
+        target, (bundle,), opts = self._target("<bundle.lyn-ui.json>")
+        cfg = Config.load_file(target)
+        path = UiKit.install(
+            bundle, UiKit.components_dir(target), overwrite=bool(opts.get("force")), have=UiKit.names_in(target), extension=cfg.extension
+        )
         print(f"Installed UI component: {path}")
         return 0
 
@@ -719,7 +723,8 @@ class Cli:
         print(
             f"lyn-python {VERSION} — JSX-in-Python (.lynpy) reactive full-stack framework\n\n"
             "Usage:\n"
-            "  lynpy new <dir> [--preset=minimal|api|saas]     Scaffold a new lyn-python project\n"
+            "  lynpy new <dir> [--preset=minimal|api|saas] [--ext=lynpy|lpy]\n"
+            "                                                  Scaffold a new lyn-python project\n"
             "  lynpy serve [target] [--port 8080] [--no-hot]   Start dev server with hot reload & Lyn Studio\n"
             "  lynpy serve [target] --split [--replicas=N]     The same, with a process for each @service of the app\n"
             "  lynpy serve [target] --split=NAME               Be the node of one service\n"

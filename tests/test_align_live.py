@@ -164,6 +164,23 @@ class DatabaseEventsTest(SharedEvents, unittest.TestCase):
                 raise KeyError
         self.assertEqual([e["payload"] for e in Live.events_since(self.start, ["news"])["events"]], ["in"])
 
+    def test_a_transaction_of_thousands_of_writes(self) -> None:
+        """After its first 1,000 events only the last of each channel is told."""
+        for name in ("news", "rare", "late"):
+            Live.channel(name)
+        with Db.transaction():
+            Live.notify("rare", "once")
+            for i in range(3000):
+                Live.notify("news", i)
+            Live.notify("late", "end")
+        rows = [(r["channel"], json.loads(r["payload"])) for r in Db.connection().query("SELECT channel, payload FROM _lyn_live_events ORDER BY id")]
+        self.assertEqual(rows, [("rare", "once"), *(("news", i) for i in [*range(999), 2999]), ("late", "end")])
+        done: list[int] = []
+        with Db.transaction():
+            for i in range(1500):
+                Db.connection().after_commit(lambda i=i: done.append(i))
+        self.assertEqual(len(done), 1500, "an app's own callbacks all run")
+
     def test_old_events_are_removed(self) -> None:
         Live.use_database(retention=100)
         Live.notify("news", "old")

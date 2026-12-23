@@ -16,6 +16,8 @@ import os
 import re
 from typing import Any, Callable, Iterable
 
+from .._sources import EXTENSIONS, discover, stem, target
+from .._sources import extension as source_extension
 from ..compiler.file_compiler import FileCompiler
 from ..config import Config
 from ..errors import CompileError, LynError
@@ -91,10 +93,12 @@ class UiKit:
             return fh.read()
 
     @classmethod
-    def add(cls, component: str, dest_dir: str, overwrite: bool = False, problem: Callable[[], str | None] | None = None) -> str:
-        """Copies a built-in component into dest_dir and returns the written file's path. `problem`: see _write."""
+    def add(
+        cls, component: str, dest_dir: str, overwrite: bool = False, problem: Callable[[], str | None] | None = None, extension: str = EXTENSIONS[0]
+    ) -> str:
+        """Copies a built-in component into dest_dir and returns the written file's path. `problem`, `extension`: see _write."""
         entry = cls.find(component)
-        return cls._write(entry["name"], cls.source(entry["name"]), dest_dir, overwrite, problem)
+        return cls._write(entry["name"], cls.source(entry["name"]), dest_dir, overwrite, problem, extension)
 
     @classmethod
     def export(
@@ -109,15 +113,15 @@ class UiKit:
         meta = dict(meta or {})
         if not os.path.isfile(lynpy_file):
             raise UiError(f"Component file not found: {lynpy_file}")
-        if not lynpy_file.endswith(EXTENSION):
-            raise UiError(f"Only {EXTENSION} files can be exported: {lynpy_file}")
+        if not source_extension(lynpy_file):
+            raise UiError(f"Only {' and '.join('.' + e for e in EXTENSIONS)} files can be exported: {lynpy_file}")
         with open(lynpy_file, "r", encoding="utf-8") as fh:
             source = fh.read()
         names = cls._component_names(source, lynpy_file)
         if not names:
             raise UiError(f"No components (Capitalized functions) found in {lynpy_file}")
 
-        name = cls.sanitize_name(str(meta.get("name") or os.path.basename(lynpy_file)[: -len(EXTENSION)]))
+        name = cls.sanitize_name(str(meta.get("name") or stem(os.path.basename(lynpy_file))))
         tags = meta.get("tags")
         bundle = {
             "schema": SCHEMA,
@@ -152,12 +156,12 @@ class UiKit:
     @classmethod
     def install(
         cls, path_or_json: str, dest_dir: str, overwrite: bool = False, problem: Callable[[], str | None] | None = None,
-        have: Iterable[str] | None = None,
+        have: Iterable[str] | None = None, extension: str = EXTENSIONS[0],
     ) -> str:  # fmt: skip
         """Installs a `.lyn-ui.json` bundle (a file path or the JSON itself) into dest_dir.
 
         The bundle's source must compile as `.lynpy` before anything is written. Installing a component
-        means its code will run in your app: install bundles only from people you trust. `problem`: see _write.
+        means its code will run in your app: install bundles only from people you trust. `problem`, `extension`: see _write.
         `have`: the components the app has, to refuse a bundle that needs others.
         """
         raw = str(path_or_json)
@@ -182,17 +186,27 @@ class UiKit:
         if language is not None and str(language).lower() != LANGUAGE:
             raise UiError(f"This bundle is a {language} component; lyn-python installs only {LANGUAGE} components")
         if language is None and source.lstrip().startswith("<?php"):
-            raise UiError("This bundle is a Lyn PHP (.lyn) component; lyn-python installs only .lynpy components")
+            raise UiError("This bundle is a Lyn PHP (.lyn) component; lyn-python installs only its own")
 
         name = cls.sanitize_name(str(bundle.get("name") or ""))
-        if not cls._component_names(source, name + EXTENSION):
+        if not cls._component_names(source, f"{name}.{extension}"):
             raise UiError(f"UI bundle '{name}' has no components (Capitalized functions)")
         requires = bundle.get("requires")
         if have is not None and isinstance(requires, list):
             missing = [r for r in dict.fromkeys(map(str, requires)) if r not in set(have)]
             if missing:
                 raise UiError(f"{name} needs {', '.join(missing)}, which this project doesn't have: install that first")
-        return cls._write(name, source, dest_dir, overwrite, problem)
+        return cls._write(name, source, dest_dir, overwrite, problem, extension)
+
+    @classmethod
+    def names_in(cls, target: str) -> list[str] | None:
+        """The components of an app's source files, or None when one of them doesn't compile."""
+        cfg = Config.load_file(target)
+        try:
+            files = discover(cfg.source_paths, cfg.cache_path)
+            return [c.name for f in files for c in FileCompiler.compile_file(f).components]
+        except CompileError:
+            return None
 
     @staticmethod
     def components_dir(target: str | None = None) -> str:
@@ -230,12 +244,14 @@ class UiKit:
 
     @classmethod
     def _write(
-        cls, name: str, source: str, dest_dir: str, overwrite: bool, problem: Callable[[], str | None] | None = None
-    ) -> str:
-        """`problem` is asked once the file is there: when it says why the app can't have it, all is as before."""
+        cls, name: str, source: str, dest_dir: str, overwrite: bool, problem: Callable[[], str | None] | None = None,
+        extension: str = EXTENSIONS[0],
+    ) -> str:  # fmt: skip
+        """`extension`: of a new file. One that has the other extension is the same component: it is replaced, or refused.
+        `problem` is asked once the file is there: when it says why the app can't have it, all is as before."""
         safe = cls.sanitize_name(name)
         os.makedirs(dest_dir, exist_ok=True)
-        path = os.path.join(dest_dir, safe + EXTENSION)
+        path = target(dest_dir, safe, extension)
         # lexists: a dangling symlink counts too, or the component would be written wherever it points.
         exists = UiError(f"Component already exists: {path} (pass --force to overwrite)")
         if os.path.lexists(path) and not overwrite:

@@ -357,6 +357,18 @@ class OAuthTest(AuthCase):
         self.answers = {cases["google"][0]: {"sub": "1", "email": "v@x.io", "email_verified": True}}
         self.assertEqual(self.finish("google")["email"], "v@x.io")
 
+    def test_a_profile_without_an_id_is_nobody(self) -> None:
+        """Two people without one would share an account."""
+        google, github = "https://openidconnect.googleapis.com/v1/userinfo", "https://api.github.com/user"
+        for raw in ({}, {"sub": None}, {"sub": ""}, {"sub": "  "}, {"sub": 0}, {"sub": ["7"]}, {"sub": {"a": 1}}, {"sub": True}, {"sub": 1.5}, [], "7", None):
+            with self.subTest(raw):
+                self.answers = {google: {**raw, "email": "v@x.io"} if isinstance(raw, dict) else raw}
+                sent = self.start("google")
+                self.http.get(f"/auth/google/callback?code=c1&state={sent['state']}").assert_status(502)
+        for name, url, raw, uid in (("google", google, {"sub": "a b"}, "a b"), ("github", github, {"id": 7}, "7"), ("google", google, {"sub": "", "id": "x"}, "x")):
+            self.answers = {url: raw}
+            self.assertEqual(self.finish(name)["id"], uid)
+
     def test_an_openid_connect_issuer_is_discovered(self) -> None:
         OAuth.provider("okta", issuer="https://id.corp/", client_id="a", client_secret="b", redirect_uri="https://app.io/cb")
         well_known = "https://id.corp/.well-known/openid-configuration"

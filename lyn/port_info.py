@@ -35,7 +35,8 @@ STUDIO_FEATURES = [
 ADMIN_FEATURES = ["groups", "login", "devLogin", "rbac", "rbac.inspect", "docs", "csv.import", "csv.export"]
 
 
-def framework() -> dict[str, Any]:
+def framework(extension: str = "lynpy") -> dict[str, Any]:
+    """`extension`: the one of the project's generators (Config.extension)."""
     from .ui.registry import DEFAULT_REPO
 
     return {
@@ -43,7 +44,7 @@ def framework() -> dict[str, Any]:
         "id": "lyn-python",
         "lang": "python",
         "version": VERSION,
-        "fileExt": ".lynpy",
+        "fileExt": f".{extension}",
         "runtime": "Python",
         "runtimeVersion": platform.python_version(),
         "componentsRepo": DEFAULT_REPO,

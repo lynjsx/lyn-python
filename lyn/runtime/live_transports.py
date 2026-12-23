@@ -102,7 +102,7 @@ class DatabaseTransport:
                 # Its number would be taken now and seen only after the commit, when readers may be past it. (Not seen at
                 # all after a rollback: what it tells of didn't happen, unless that was a write on another connection.)
                 wait = conn.after_commit if written_on is None or written_on is conn else conn.after_transaction
-                wait(LiveNotice(lambda: self._insert(row)))
+                wait(LiveNotice(channel, lambda: self._insert(row)))
                 return 0
             return self._insert(row)
 
