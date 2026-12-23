@@ -39,7 +39,7 @@ def _sent(name: str, value: str) -> str:
     """The bytes of a header's value, as text of one character per byte (what WSGI takes, PEP 3333). An address is
     percent-encoded, whoever set it. Other values go out in UTF-8: a server that cut each character to one byte would
     send others (U+010A is a line break then)."""
-    return safe_location(value) if name == "location" else _utf8(value).decode("latin-1")
+    return safe_location(value) if name.lower() == "location" else _utf8(value).decode("latin-1")
 
 
 def _utf8(text: str) -> bytes:

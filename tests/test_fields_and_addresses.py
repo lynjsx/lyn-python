@@ -67,6 +67,9 @@ class AddressTest(DevtoolsCase):
         ):  # fmt: skip
             self.assertEqual(safe_location(given), sent)
             self.assertEqual(Response(headers={"Location": str(given)}).header_items(), [("location", sent)])
+        res = Response(status=302)
+        res.headers["Location"] = "/\u010d"  # set on an answer that is there already, as a middleware does
+        self.assertEqual(res.header_items(), [("Location", "/%C4%8D")])
         with self.assertRaises(ValueError):
             Response(headers={"location": "/a\r\nset-cookie: x=1"}).header_items()
 
