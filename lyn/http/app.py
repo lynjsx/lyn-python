@@ -181,6 +181,7 @@ class App:
         self._studio = Studio(project, self._profiler)
         self._admin: Any = None
         self._live_slots = _Slots()
+        self._not_static: set[str] = set()  # addresses of pages and endpoints, for which public/ has no file
         if project.config.hot_reload:
             self._enable_dev_admin()
         # bootstrap.py's `app` is this App: what it added (app.use(...)) applies here
@@ -614,7 +615,7 @@ class App:
                 return self._handle_file(req)
 
             # 4. Static files in `public/`
-            if req.method in ("GET", "HEAD"):
+            if req.method in ("GET", "HEAD") and path not in self._not_static:
                 static_res = self._try_static(path)
                 if static_res is not None:
                     return static_res
@@ -622,6 +623,8 @@ class App:
             # 6. Custom JSON / multipart endpoints (`@route("/api/...")`)
             ep_hit = self.project.match_endpoint(req.method, path)
             if ep_hit is not None:
+                if req.method in ("GET", "HEAD"):
+                    self._answered_by(ep_hit[0], path)
                 res = self._handle_endpoint(ep_hit[0], ep_hit[1], req)
                 if req.header("cookie") or req.header("authorization") or "set-cookie" in res.headers:
                     # Possibly one visitor's data: a shared cache must not serve it to the next one.
@@ -632,6 +635,7 @@ class App:
             if req.method == "GET":
                 page_hit = self.project.match_page(path)
                 if page_hit is not None:
+                    self._answered_by(page_hit[0], path)
                     return self._handle_page(page_hit[0], page_hit[1], req)
                 if self.project.not_found_route is not None:
                     not_found = self.project.not_found_route
@@ -973,6 +977,12 @@ class App:
             secure = "; Secure" if req.is_secure or Env.is_production() else ""
             headers["set-cookie"] = f"_lyn_csrf={csrf}; Path=/; SameSite=Lax; HttpOnly{secure}"
         return Response.html(rendered["html"], status=rendered["status"], headers=headers)
+
+    def _answered_by(self, route: PageRoute | EndpointRoute, path: str) -> None:
+        """public/ was asked first and has no file for `path`. While the app runs without hot reload, that is asked once
+        for each address a route names in full (/about, not /posts/7): such a file comes with a deploy, not in between."""
+        if route.pattern == path and not self.project.config.hmr_enabled():
+            self._not_static.add(path)
 
     def _try_static(self, path: str) -> Response | None:
         pub = self.project.config.public_path

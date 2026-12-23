@@ -167,13 +167,14 @@ def broken_later():
 
 
 def Index():
+    people = Db.table("users").count()  # (a query for the profiler: a page sends none of its own)
     theme = context("theme", "light")
     n = state(0)
 
     def go(e):
         rename(1, "y")
 
-    return <main><Badge label="a" /><button onClick={go}>{n}{theme}</button></main>
+    return <main><Badge label="a" /><button onClick={go}>{n}{theme}</button><i>{people}</i></main>
 ''',
     "ui/pages/layout.lynpy": "def Layout(children=None):\n    return <div>{children}</div>\n",
     "ui/components/Badge.lynpy": "def Badge(label: str, tone: str = 'red'):\n    return <b>{label}{tone}</b>\n",

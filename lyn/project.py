@@ -971,7 +971,8 @@ class Project:
         )
         hmr_meta = '<meta name="lyn-hmr" content="/_lyn/hmr">' if self.config.hmr_enabled() else ""
         perms_meta = ""
-        if Permissions.is_active():
+        # Only the browser code of a page that asks for a permission reads the list: others don't look for the roles
+        if "is_allowed" in scripts and Permissions.is_active():
             perms_json = json.dumps(Permissions.effective_permissions(), separators=(",", ":"))
             perms_meta = f'<meta name="lyn-permissions" content="{RawHtml.escape(perms_json)}">'
 
