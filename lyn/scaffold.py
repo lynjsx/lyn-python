@@ -198,7 +198,7 @@ def _stored(f: Field) -> str:
     if f.type == "boolean":
         return f'clean.get({key}) in (True, 1, "1", "true")'
     if f.type in ("integer", "float"):
-        to = "int" if f.type == "integer" else "float"
+        to = "int" if f.type == "integer" else "number"
         return f"{to}(clean[{key}])" if f.required else f"None if clean.get({key}) is None else {to}(clean[{key}])"
     return f"clean[{key}]" if f.required else f"clean.get({key})"
 
@@ -274,6 +274,7 @@ def crud_page(crud: Crud, guard: str, *, virtual: bool = False) -> str:
         "BLANK": ", ".join(f"{_lit(f.name)}: {empty.get(f.type, lambda f: _lit(''))(f)}" for f in crud.fields),
         "INPUTS": "\n".join(map(_input, crud.fields)),
         "HEADERS": "\n".join(map(_header, crud.fields)),
+        "NUMBER": _NUMBER if any(f.type == "float" for f in crud.fields) else "",
         "CELLS": "\n".join(map(_cell, crud.fields)),
         "SPAN": str(len(crud.fields) + 1),
     }
@@ -287,8 +288,8 @@ def _virtual(code: str, crud: Crud) -> str:
     swaps = [
         ("    per_page = 15\n", f"    per_page = {VIRTUAL_ROWS}  # one scrolling list: only the rows in view are in the page\n"),
         (
-            "    confirming = state(0)  # the row whose Delete was clicked once\n",
-            "    confirming = state(0)  # the row whose Delete was clicked once\n"
+            "    confirming = state(None)  # the row whose Delete was clicked once\n",
+            "    confirming = state(None)  # the row whose Delete was clicked once\n"
             "    top = state(0)  # the first row in view\n",
         ),
         (
@@ -329,6 +330,14 @@ def _virtual(code: str, crud: Crud) -> str:
     return code.replace(f"`lynpy make:crud {crud.model}`", f"`lynpy make:crud {crud.model} --virtual`", 1)
 
 
+_NUMBER = """def number(value):
+    \"\"\"A number as the table keeps it: a whole one with all its digits, which a float past 2^53 hasn't.\"\"\"
+    text = str(value).strip()
+    return int(text) if text.lstrip("+-").isdecimal() else float(text)
+
+
+"""
+
 _CRUD = '''"""__TITLE__: list, create, edit and delete the rows of the __TABLE__ table.
 Written by `lynpy make:crud __MODEL__`. It is your file now: change it as you like."""
 
@@ -349,7 +358,12 @@ STYLE = """
 """
 
 
-# Server function: one page of rows. Its arguments come from the browser, so `sort` is checked against the columns.
+def exact(value):
+    """A value for the browser: whole numbers that JavaScript would round (past 2^53) go as text."""
+    return str(value) if isinstance(value, int) and abs(value) > 9007199254740991 else value
+
+
+__NUMBER__# Server function: one page of rows. Its arguments come from the browser, so `sort` is checked against the columns.
 __GUARD__def __LIST__(search: str = "", sort: str = "id", direction: str = "desc", page: int = 1):
     per_page = 15
     rows = Db.table("__TABLE__")
@@ -359,26 +373,34 @@ __SEARCH__    total = rows.count()
     page = min(max(1, page), pages)
     columns = [__COLUMNS__]
     rows = rows.select(columns).order_by(sort if sort in columns else "id", "asc" if direction == "asc" else "desc")
-    items = rows.limit(per_page).offset((page - 1) * per_page).get()
+    items = [{key: exact(value) for key, value in row.items()} for row in rows.limit(per_page).offset((page - 1) * per_page).get()]
     return {"items": items, "total": total, "page": page, "pages": pages}
 
 
-# Server function: checks the form, then inserts a row (id 0) or updates one. Only the columns named here are written.
+# Server function: checks the form, then inserts a row (id None) or updates one. Only the columns named here are written.
 __GUARD__@rate_limit(max=60, per=60)
-def __SAVE__(id: int, values: dict):
+def __SAVE__(id: int | None, values: dict):
     clean = validate({key: None if value == "" else value for key, value in values.items()}, {
 __RULES__    })
     row = {
 __ROW__    }
-    if id > 0:
-        Db.table("__TABLE__").where("id", id).update(row)
-        return id
-__NEEDED__    return Db.table("__TABLE__").insert(row)
+    if id is not None:
+        changed = Db.table("__TABLE__").where("id", id).update(row)
+        if Db.table("__TABLE__").where("id", id).first() is None:
+            raise RpcError(f"Not saved: there is no #{id} any more", 409)
+        if not changed and Db.connection().dialect != "mysql":  # (MySQL can count a row that held these values as unchanged)
+            raise RpcError(f"Not saved: the database left #{id} as it was", 409)
+        return exact(id)
+__NEEDED__    added = Db.table("__TABLE__").insert(row)
+    if not added:
+        raise RpcError("Not saved: the database didn't take the new row", 409)
+    return exact(added)
 
 
 __GUARD__@rate_limit(max=60, per=60)
 def __DELETE__(id: int):
-    Db.table("__TABLE__").where("id", id).delete()
+    if not Db.table("__TABLE__").where("id", id).delete():
+        raise RpcError(f"Not deleted: there is no #{id} any more, or the database keeps it", 409)
     return True
 
 
@@ -389,9 +411,9 @@ __GUARD__def __COMPONENT__():
     sort = state("id")
     direction = state("desc")
     draft = state(None)  # the form's values, None while it is closed
-    editing = state(0)  # the id of the row being edited, 0 for a new one
+    editing = state(None)  # the id of the row being edited, None for a new one
     problems = state([])
-    confirming = state(0)  # the row whose Delete was clicked once
+    confirming = state(None)  # the row whose Delete was clicked once
 
     arrow = " \\u25B2" if direction == "asc" else " \\u25BC"
 
@@ -409,7 +431,7 @@ __GUARD__def __COMPONENT__():
 
     def open_form(row):
         blank = {__BLANK__}
-        editing = row["id"] if row else 0
+        editing = row["id"] if row else None
         problems = []
         draft = {key: value if row is None or row[key] is None else row[key] for key, value in blank.items()}
 
@@ -429,8 +451,12 @@ __GUARD__def __COMPONENT__():
         if confirming != id:
             confirming = id
             return
-        confirming = 0
-        __DELETE__(id)
+        confirming = None
+        problems = []
+        try:
+            __DELETE__(id)
+        except RpcError as ex:
+            problems = [str(ex)]
         load(found["page"])
 
     return (
@@ -440,10 +466,10 @@ __GUARD__def __COMPONENT__():
                 <h1>__TITLE__</h1>__SEARCH_BOX__
                 <button class="main" onClick={lambda: open_form(None)}>New __NOUN__</button>
             </header>
+            {[<p class="problem" key={p}>{p}</p> for p in problems]}
             {(
                 <form onSubmit={save}>
-                    <strong>{f"Edit __NOUN__ #{editing}" if editing > 0 else "New __NOUN__"}</strong>
-                    {[<p class="problem" key={p}>{p}</p> for p in problems]}
+                    <strong>{f"Edit __NOUN__ #{editing}" if editing is not None else "New __NOUN__"}</strong>
 __INPUTS__
                     <div>
                         <button class="main" type="submit">Save</button>

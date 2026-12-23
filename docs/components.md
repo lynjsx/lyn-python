@@ -377,7 +377,7 @@ def TaskCard(task: dict):
 ```
 
 - Both `isAllowed("key")` and `is_allowed("key")` work in top component bodies and inline JSX expressions, and support OR expressions (`"tasks.edit|tasks.manage"`) as well as role wildcards (`"*"`, `"tasks.*"`, `"billing:*"`).
-- Effective permissions for the active user are evaluated during SSR and hydrated into `<meta name="lyn-permissions" content="[...]">` (and kept in sync across SPA navigations) so reactive browser islands match server-side checks.
+- Effective permissions for the active user are evaluated during SSR and hydrated into `<meta name="lyn-permissions" content="[...]">` (and kept in sync across SPA navigations; only in pages whose browser code asks) so reactive browser islands match server-side checks.
 
 See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for Roles, User Groups, and the `/_lyn/admin#rbac` Access Control console.
 

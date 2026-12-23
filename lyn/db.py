@@ -197,12 +197,16 @@ class Connection:
             time.sleep(0.02)
 
     def execute(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> int:
+        return self._execute(sql, params)
+
+    def _execute(self, sql: str, params: list[Any] | tuple[Any, ...], id_of_added: bool = False) -> int:
+        """`id_of_added`: 0 when no row was added (a trigger that left it out), where SQLite tells the last one's id."""
         started = time.perf_counter()
         counted: list[int] = []
 
         def result(cur: Any) -> Any:
             counted.append(getattr(cur, "rowcount", 0) or 0)
-            return getattr(cur, "lastrowid", 0)
+            return 0 if id_of_added and counted[0] == 0 else getattr(cur, "lastrowid", 0)
 
         value = int(self._run(sql, params, result) or 0)
         _log_query(self, sql, params, counted[0] if counted else 0, started)
@@ -217,7 +221,7 @@ class Connection:
     def insert(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> Any:
         """Runs an INSERT of one row and returns the id the database gave it (0 when the table has none)."""
         if not (self._is_server and self.dialect == "postgres"):
-            return self.execute(sql, params)
+            return self._execute(sql, params, id_of_added=True)
 
         def new_id(cur: Any) -> Any:
             rows = self._rows(cur)

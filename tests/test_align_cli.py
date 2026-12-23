@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -148,15 +149,15 @@ class CliTest(unittest.TestCase):
         http = self.client()
         good = {"title": "Milk", "price": "1.5", "stock": "", "notes": "", "done": False, "state": "open", "due": ""}
         http.get("/tasks").assert_status(302)
-        for fn, args in (("list_tasks", []), ("save_task", [0, good]), ("delete_task", [1])):
+        for fn, args in (("list_tasks", []), ("save_task", [None, good]), ("delete_task", [1])):
             http.rpc(fn, args).assert_status(401)
         http.acting_as({"id": 1})
-        http.rpc("save_task", [0, {**good, "role": "admin", "id": 99}]).assert_ok().assert_json_path("result", 1)
+        http.rpc("save_task", [None, {**good, "role": "admin", "id": 99}]).assert_ok().assert_json_path("result", 1)
         self.assertEqual(
             {k: v for k, v in Db.table("tasks").where("id", 1).first().items() if not k.endswith("_at")},
             {"id": 1, "title": "Milk", "price": 1.5, "stock": None, "notes": None, "done": 0, "state": "open", "due": None},
         )
-        wrong = http.rpc("save_task", [0, {**good, "title": " ", "price": "x", "state": "gone", "stock": "1.5"}]).assert_status(422)
+        wrong = http.rpc("save_task", [None, {**good, "title": " ", "price": "x", "state": "gone", "stock": "1.5"}]).assert_status(422)
         self.assertEqual(sorted(wrong.json["data"]["errors"]), ["price", "state", "stock", "title"])
         for n in range(20):
             Db.table("tasks").insert({"title": f"Row {n:02}", "price": n, "done": 1, "state": "open"})
@@ -216,6 +217,81 @@ class CliTest(unittest.TestCase):
         self.assertIn("no column nope", self.lynpy("make:crud", "User", self.root, "--force", "--fields=nope", code=1))
         self.assertIn("exclude", self.lynpy("make:crud", "User", self.root, "--public", "--ability=x", code=1))
         self.assertNotIn("@auth", (self.lynpy("make:crud", "User", self.root, "--public", "--force"), self.read("ui/pages/users.lynpy"))[1])
+
+    FAR = "CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, name TEXT, stamp INTEGER, amount NUMERIC)"
+    FAR_ROWS = """INSERT INTO "order" VALUES (9007199254740992, 'even', 5, 1.5), (7, 'small', -9007199254740991, 2),
+        (9007199254740993, 'odd', 9223372036854775807, 9007199254740995), (-3, 'below', NULL, NULL)"""
+
+    def test_crud_keeps_every_whole_number(self) -> None:
+        self.lynpy("new", self.root, "--saas")
+        self.lynpy("migrate", self.root)
+        Db.connection().execute(self.FAR)
+        Db.connection().execute(self.FAR_ROWS)
+        self.lynpy("make:crud", "order", self.root)
+        self.lynpy("make:crud", "order", self.root, "--force")
+        http = self.client().acting_as({"id": 1})
+        shown = http.get("/order").assert_ok().body
+        self.assertIn("9007199254740993", shown)
+        self.assertIsNone(re.search(r"[:\[,] ?900719925474099[235][^0-9<\"&]", shown))
+        listed = http.rpc("list_order", ["", "id", "asc", 1]).assert_ok().json["result"]["items"]
+        odd = {"id": "9007199254740993", "name": "odd", "stamp": "9223372036854775807", "amount": "9007199254740995"}
+        self.assertEqual(listed, [
+            {"id": -3, "name": "below", "stamp": None, "amount": None},
+            {"id": 7, "name": "small", "stamp": -9007199254740991, "amount": 2},
+            {"id": "9007199254740992", "name": "even", "stamp": 5, "amount": 1.5}, odd,
+        ])
+        values = {k: v for k, v in odd.items() if k != "id"}
+        before = Db.connection().query('SELECT * FROM "order" ORDER BY id')
+        http.rpc("save_order", [odd["id"], values]).assert_ok().assert_json_path("result", odd["id"])
+        self.assertEqual(Db.connection().query('SELECT * FROM "order" ORDER BY id'), before)
+        http.rpc("save_order", [odd["id"], {**values, "name": "changed"}]).assert_ok()
+        http.rpc("save_order", [-3, {**values, "name": "below 0"}]).assert_ok()
+        self.assertEqual([r["name"] for r in Db.connection().query('SELECT name FROM "order" ORDER BY id')], ["below 0", "small", "even", "changed"])
+        http.rpc("delete_order", [odd["id"]]).assert_ok()
+        self.assertEqual([r["id"] for r in Db.connection().query('SELECT id FROM "order" ORDER BY id')], [-3, 7, 9007199254740992])
+
+        # "Saved" and "deleted" only when a row was
+        http.rpc("delete_order", [7]).assert_ok()
+        for fn, args, why in (
+            ("delete_order", [7], "Not deleted: there is no #7 any more, or the database keeps it"),
+            ("save_order", [7, values], "Not saved: there is no #7 any more"),
+        ):
+            self.assertEqual(http.rpc(fn, args).assert_status(409).json["error"], why)
+        for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
+            Db.connection().execute(
+                f'CREATE TRIGGER keep_{event} BEFORE {event} ON "order" WHEN {row}.name IN (\'skip\', \'even\') '
+                "BEGIN SELECT RAISE(IGNORE); END"
+            )
+        skip = {**values, "name": "skip"}
+        for fn, args, why in (
+            ("save_order", [None, skip], "Not saved: the database didn't take the new row"),
+            ("save_order", [-3, skip], "Not saved: the database left #-3 as it was"),
+            ("delete_order", ["9007199254740992"], "Not deleted"),
+        ):
+            self.assertIn(why, http.rpc(fn, args).assert_status(409).json["error"])
+        self.assertEqual(len(Db.connection().query('SELECT id FROM "order"')), 2)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_crud_of_long_ids_in_a_browser(self) -> None:
+        self.lynpy("new", self.root, "--saas")
+        self.lynpy("migrate", self.root)
+        for more in ([], ["--virtual"]):
+            Db.connection().execute('DROP TABLE IF EXISTS "order"')
+            Db.connection().execute(self.FAR)
+            Db.connection().execute(self.FAR_ROWS)
+            self.lynpy("make:crud", "order", self.root, "--force", *more)
+            before = Db.connection().query('SELECT * FROM "order" ORDER BY id')
+            http = self.client()
+            Auth.login({"id": 1})
+            http.acting_as({"id": 1})
+            with self.subTest(more), http.browser("/order") as page:  # the longest id comes first
+                page.click("button.edit").assert_see("Edit order #9007199254740993").submit("form").assert_dont_see("Edit order")
+                self.assertEqual(Db.connection().query('SELECT * FROM "order" ORDER BY id'), before)
+                page.click("button.delete").click("button.delete").assert_see("3 in all")
+                self.assertEqual([r["id"] for r in Db.connection().query('SELECT id FROM "order" ORDER BY id')], [-3, 7, 9007199254740992])
+                Db.connection().execute('DELETE FROM "order" WHERE id = 9007199254740992')
+                page.click("button.delete").click("button.delete").assert_see("Not deleted: there is no #9007199254740992 any more")
+                page.assert_no_errors()
 
     def test_names_can_not_put_code_in_the_page(self) -> None:
         for spec in ("a b", 'x"+y', "x:string:maybe", "x:blob", "x:enum", 'x:enum(a"|b)', "x:enum(<b>)", "id", "x,x", "x:string:nullable:y"):

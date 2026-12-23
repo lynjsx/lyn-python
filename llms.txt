@@ -69,7 +69,7 @@ def Index():                                    # capitalized = component; in ui
 - **Granular RBAC & Permission Objects (`lyn.Permissions`)**: Permissions in `.lynpy` are auto-discovered into `/_lyn/admin#rbac` (Roles, User Groups, Permission Objects, Access Inspector):
   - **JSX tags**: `<div permission="tasks.delete">...</div>` and `<BillingPanel permission="billing.view" />` (omitted in SSR + browser; `permission` attribute stripped from DOM HTML).
   - **Decorator**: `@permission("analytics.view", label="...", group="...", fallback="<p>Restricted</p>")` on components, pages, endpoints, or RPCs.
-  - **Runtime checks & hydration**: `isAllowed("key")` / `is_allowed("key")` in top component bodies, inline JSX, and server functions; SSR hydrates `<meta name="lyn-permissions" content="[...]">` (synced across SPA nav).
+  - **Runtime checks & hydration**: `isAllowed("key")` / `is_allowed("key")` in top component bodies, inline JSX, and server functions; SSR hydrates `<meta name="lyn-permissions" content="[...]">` (synced across SPA nav; only in pages whose browser code asks).
   - **Programmatic Roles & Groups**: `Permissions.ensure_tables()` (7 SQL tables when `Db` connected; in-memory fallback), `Permissions.define(...)`, `Permissions.create_role(name=..., permissions=[...])`, `Permissions.create_user_group(name=..., role_ids=[...], member_ids=[...])`, `Permissions.allowed(...)`, `Permissions.allowed_all(...)`, `Permissions.inspect_user(user_id)`. Supports wildcards (`*`, `tasks.*`, `billing:*`) and OR expressions (`tasks.edit|tasks.manage`).
   - **`Auth` gate delegation**: `Auth.can(ability)` runs explicit `Auth.define_gate(ability, cb)` first, then delegates to `Permissions.allowed(ability, user)`.
 
