@@ -102,7 +102,7 @@ Db.table("posts").where("id", 1).increment("views")
 ```
 
 An operator that isn't `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE`, `NOT LIKE`, `IN` or `NOT IN` raises `Db.Error`.
-`update()` and `delete()` refuse a query with a join, a limit or a group, which they would not honor.
+`update()` and `delete()` refuse a query with a join, a limit, an offset, a group or a having, which they would not honor.
 
 ## Transactions
 

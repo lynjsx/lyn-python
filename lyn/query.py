@@ -456,7 +456,7 @@ class Query:
 
     def _only_wheres(self, what: str) -> None:
         """A join, group, limit or offset would be left out of an UPDATE or DELETE, which then changes too many rows."""
-        for name, used in (("join", self._joins), ("group_by", self._groups)):
+        for name, used in (("join", self._joins), ("group_by", self._groups), ("having", self._havings)):
             if used:
                 raise DbError(f"{what}() can't follow {name}(): pick the rows with where (for example by id)")
         for name, number in (("limit", self._limit_val), ("offset", self._offset_val)):

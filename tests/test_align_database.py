@@ -194,6 +194,7 @@ class DatabaseCases:
         for bad in (
             lambda: Db.table("posts").limit(1).delete(),
             lambda: Db.table("posts").join("users", "users.id", "=", "posts.user_id").update({"views": 1}),
+            lambda: Db.table("posts").having("views", ">", 1).delete(),
             lambda: settings.upsert([{"key": "a"}, {"value": "b"}], "key"),
             lambda: settings.upsert({"value": "b"}, "key"),
         ):
