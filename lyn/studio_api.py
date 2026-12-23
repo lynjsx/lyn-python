@@ -461,12 +461,14 @@ class StudioApi:
             raise StudioError(f'Not run, because {problem}. To run it anyway, enable "Allow write queries"', 403)
         start = time.perf_counter()
         if problem is None:
-            rows, count = sql_guard.select(conn, sql, MAX_SQL_ROWS)
+            with sql_guard.time_limit(conn):
+                rows, count = sql_guard.select(conn, sql, MAX_SQL_ROWS)
             ms = round((time.perf_counter() - start) * 1000.0, 2)
             return {"type": "select", "rows": [json_safe(r) for r in rows], "count": count, "durationMs": ms}
         if (why := sql_guard.connection_problem(sql, conn.dialect)) is not None:
             raise StudioError(f"Not run, because {why}: what the app writes next would go wrong", 422)
-        affected = conn.execute_rowcount(sql)
+        with sql_guard.time_limit(conn):
+            affected = conn.execute_rowcount(sql)
         ms = round((time.perf_counter() - start) * 1000.0, 2)
         return {"type": "statement", "affected": affected, "durationMs": ms}
 

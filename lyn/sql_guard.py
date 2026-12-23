@@ -9,8 +9,10 @@ are refused instead of guessed. A port of lyn-php's SqlGuard; dialects are lyn-p
 from __future__ import annotations
 
 import re
+import time
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from ._dialects import DbError, tidy_up
@@ -157,6 +159,31 @@ def _tokens(sql: str, dialect: str) -> list[Token] | str:
                 out.append(("mark", ch))
                 i += 1
     return out
+
+
+# Seconds a statement that somebody typed may take
+LIMIT = 30.0
+
+
+@contextmanager
+def time_limit(conn: Any) -> Iterator[None]:
+    """Stops a statement on SQLite that takes longer than LIMIT: one that never ends would hold the connection, which is the
+    app's, and the database's lock until the server is stopped. A database server has limits of its own."""
+    if conn.dialect != "sqlite" or conn.native is not None:
+        yield
+        return
+    with conn._lock:
+        raw = conn._ensure_sqlite()
+        until = time.monotonic() + LIMIT
+        raw.set_progress_handler(lambda: time.monotonic() >= until, 10_000)
+        try:
+            yield
+        except Exception as exc:
+            if time.monotonic() < until or "interrupted" not in str(exc):
+                raise
+            raise DbError(f"Stopped: it took longer than {LIMIT:g} seconds") from exc
+        finally:
+            raw.set_progress_handler(None, 0)
 
 
 def select(conn: Any, sql: str, keep: int = 200) -> tuple[list[dict[str, Any]], int]:

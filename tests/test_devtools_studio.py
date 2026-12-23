@@ -419,6 +419,24 @@ class SqlGuardTest(StudioCase):
         self.assertEqual((len(rows), count, max(sizes)), (200, 1300, 500))
         self.assertEqual(sql_guard.select(conn, "SELECT 1 WHERE 0"), ([], 0))
 
+    def test_a_statement_that_never_ends_is_stopped_and_what_the_app_writes_next_is_there(self) -> None:
+        st = self.studio()
+        path = os.path.join(self.root, "app.sqlite3")
+        db = Db.connect(path)
+        db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+        endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n WHERE i < 0"
+        other = sqlite3.connect(path)
+        self.addCleanup(other.close)
+        with patch.object(sql_guard, "LIMIT", 0.2):
+            for number, sql in enumerate((endless, f"INSERT INTO notes {endless}")):
+                status, out = st.post("db/query", {"sql": sql, "allowWrite": True})
+                self.assertEqual((status, "took longer than 0.2 seconds" in out["error"], db.in_transaction()), (500, True, False), out)
+                db.table("notes").insert({"id": number})
+                self.assertEqual(other.execute("SELECT count(*) FROM notes").fetchone()[0], number + 1)
+        # What the app does afterwards isn't stopped
+        self.assertEqual(db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 100000) SELECT max(i) AS m FROM n"), [{"m": 100000}])
+        self.assertEqual(st.post("db/query", {"sql": "SELECT nothing FROM notes"})[0], 500)
+
     def test_what_would_change_the_app_s_connection_is_refused(self) -> None:
         st = self.studio()
         db = Db.connect(os.path.join(self.root, "app.sqlite3"), foreign_keys=True)
