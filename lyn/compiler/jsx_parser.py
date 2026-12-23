@@ -65,6 +65,8 @@ JSX_ATTR_RE = re.compile(r"^[A-Za-z_:][A-Za-z0-9_.:-]*")
 MULTI_OP_RE = re.compile(
     r"^(?:\*\*=|//=|<<=|>>=|:=|->|\*\*|//|==|!=|<=|>=|<<|>>|\+=|-=|\*=|/=|%=|&=|\|=|\^=|@=)"
 )
+# {/* a comment, whatever is in it */}, or braces with nothing but Python comments
+JSX_COMMENT_RE = re.compile(r"\{\s*(?:/\*.*?\*/\s*|(?:#[^\n]*\n\s*)+)\}", re.S)
 SINGLE_EXPR_OPS: frozenset[str] = frozenset("=,:;+-*/%!~<>&|^@")
 
 
@@ -474,8 +476,12 @@ class JsxParser:
                 children.append(self._parse_jsx_node())
                 continue
 
-            # Python expression `{ ... }`
+            # Python expression `{ ... }`, or a comment
             if self._peek() == "{":
+                comment = JSX_COMMENT_RE.match(self._src, self._pos)
+                if comment:
+                    self._advance(len(comment.group()))
+                    continue
                 eline = self._line
                 ecol = self._col
                 self._advance()

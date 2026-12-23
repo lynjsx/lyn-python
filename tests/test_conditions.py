@@ -853,6 +853,42 @@ class ComponentsInMarkupTest(_Case):
             self.assertIn(text, second)
         self.assertEqual(last, '<main><b class="gray">* last</b></main>')
 
+    def test_defaults_count_in_the_browser_too(self) -> None:
+        app = self.project({"ui/pages/index.lynpy": """
+            # it's a comment above an import
+            from math import (
+                floor,  # it's one (inside
+            )
+            LIMIT = 3
+
+
+            def Tag(
+                n: int = LIMIT + 2,  # it's five, (really)
+                t: str = "a, )",
+                b: bool = True,
+                l: list = ["x", "y"],
+                *,
+                note: str | None = "note",
+                children: str = "none",
+            ):
+                return <b title={note}>{n}|{t}|{"yes" if b else "no"}|{"+".join(l)}|{children}</b>
+
+
+            def Index():
+                on = state(False)
+                return <main>
+                    {/* it's a "comment } */}{# it's one
+                    }
+            import this
+                    <button id="b" onClick={lambda: (on := True)}>on</button><Tag /><i>{<p>don't {/* it's */}<Tag /><Tag n={0} t="" b={False} note={None}>c</Tag></p> if on else ""}</i></main>
+        """})
+        first, second = [s["html"] for s in self.drive(app, "", ["b"])]
+        full = '<b title="note">5|a, )|yes|x+y|none</b>'
+        self.assertIn("import this", first)
+        self.assertNotIn("it's", first)
+        self.assertIn(f"{full}<i></i>", first)
+        self.assertIn(f"{full}<i><p>don't {full}<b>0||no|x+y|c</b></p></i>", second)
+
     def test_its_code_comes_only_with_markup_that_uses_it(self) -> None:
         app = self.project({"ui/components/badge.lynpy": BADGE, "ui/pages/index.lynpy": """
             def Index():
