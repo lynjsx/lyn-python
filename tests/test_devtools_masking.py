@@ -178,13 +178,13 @@ class BindingsTest(DevtoolsCase):
 class AddressesTest(DevtoolsCase):
     AWAY = ("//evil.example", "/\\evil.example", "\\\\evil.example", "\\/evil.example", "/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "\t//evil.example", "\x01//evil.example", "\x1f/\\evil.example",
             "\0//evil.example", " //evil.example", "http:/evil.example", "http:evil.example", "HTTPS://evil.example", "\x02https://evil.example", "java\nscript:alert(1)", "data:text/html,x", "ht\ttp://evil.example")  # fmt: skip
-    HERE = ("/next?a=1", "next", "?a=1", "#a", "", "/a//b", "/\x01/evil.example", "/a:b", "./a:b", "/http://evil.example", "/é")
+    HERE = ("/next?a=1", "next", "?a=1", "#a", "", "/a//b", "/a b", "/a:b", "./a:b", "/http://evil.example", "/é")
 
     def test_redirects_stay_here(self) -> None:
         for address in self.AWAY:
             with self.subTest(address):
                 self.assertTrue(is_external_url(address))
-                with self.assertRaisesRegex(ValueError, "allow_external"):
+                with self.assertRaisesRegex(ValueError, "Refusing to redirect to an (external URL|address with a control character)"):
                     Response.redirect(address)
         for address in self.HERE:
             with self.subTest(address):
@@ -198,7 +198,8 @@ class AddressesTest(DevtoolsCase):
         for address in self.AWAY:
             res = call(app, "GET", f"/go?to={quote(address, safe='')}")
             self.assertEqual((res.status, res.headers.get("location")), (500, None), address)
-        self.assertEqual(call(app, "GET", "/go?to=%2Fa%0D%0AX-A%3A%201").headers["location"], "/a%0D%0AX-A: 1")
+        res = call(app, "GET", "/go?to=%2Fa%0D%0AX-A%3A%201")
+        self.assertEqual((res.status, "x-a" in res.headers, "location" in res.headers), (500, False, False))
 
     def test_what_a_page_may_link_to(self) -> None:
         for address in self.AWAY:

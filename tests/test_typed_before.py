@@ -17,6 +17,7 @@ from lyn.runtime.browser_runtime import DIST_DIR
 from test_feedback1_security import call, make_app
 
 NODE = shutil.which("node")
+JSDOM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "node_modules", "jsdom")
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "js", "typed_before.js")
 
 # Each field in markup that is rendered once ({in}: plain), in a block (block) and in a condition inside another block (nested)
@@ -43,6 +44,10 @@ FIELDS = """
 <textarea id="{in}-area" value={text}></textarea>
 <textarea id="{in}-lines" value={lines}></textarea>
 <textarea id="{in}-empty" value={none}></textarea>
+<select id="{in}-pick" value={pick} onChange={lambda e: (pick := e.target.value)}><option value="a">A</option><option value="b">B</option><option value="c">C</option></select>
+<select id="{in}-size" value={zero + 1}>{[<option key={size} value={size}>{size} pieces</option> for size in [0, 1, 2]]}</select>
+<select id="{in}-word" value={text}><option>other</option><option>saved</option><option>new</option></select>
+<select id="{in}-choose" value={none}><option value="a">A</option><option value="">Choose one</option></select>
 """
 
 PAGE = """
@@ -66,6 +71,10 @@ def Index():
         <div>{PLAIN}</div>
         <div>{<section>{n}{BLOCK}<input id="both-block" type="radio" name="both" checked={pick == "b"} /></section> if shown else None}</div>
         <div>{<section><b>x</b><i>{n}</i>{<u>{NESTED}<input id="both-nested" type="radio" name="both" checked={pick == "a"} /></u> if n >= 0 else None}</section> if shown else None}</div>
+        <select id="fixed" multiple value={["x", 'z & "y"']}><option value="x">X</option><option value="y" selected>Y</option><option value={'z & "y"'}>Z</option></select>
+        <select id="text" value="b"><option value="a">A</option><option value="b">B</option></select>
+        <select id="none" value="nowhere"><option value="1">1</option><option value="2">2</option></select>
+        <select id="grouped" value={2}><optgroup label="a > b"><option value="1">1</option><option value={2}>2</option></optgroup><option value="2">again</option></select>
         <ul>{[<li key={r}><b>{n}</b>{<u><input id={f"row-{r}"} type="radio" name="row" checked={r == zero + 1} /></u> if r > 0 else None}</li> for r in rows]}</ul>
     </form>
 """
@@ -87,15 +96,29 @@ class TypedBeforeTest(unittest.TestCase):
 
     def _case(self, name: str) -> None:
         self.assertEqual(self.page["status"], 200, self.page["body"])
-        out = subprocess.run([str(NODE), SCRIPT, name, "/dev/stdin", DIST_DIR], input=json.dumps({"/": self.page}),
-                             capture_output=True, text=True, timeout=120)
-        self.assertEqual(out.stdout.strip() + out.stderr.strip(), "ok")
+        doms = ["jsdom"] if name == "selects" else ["", "jsdom"]
+        if not os.path.isdir(JSDOM):
+            self.assertNotIn("CI", os.environ, "CI has jsdom (npm ci --ignore-scripts)")
+            doms.remove("jsdom")
+        for dom in doms:
+            with self.subTest(dom or "the small DOM"):
+                out = subprocess.run([str(NODE), SCRIPT, name, "/dev/stdin", DIST_DIR, dom], input=json.dumps({"/": self.page}),
+                                     capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.stdout.strip() + out.stderr.strip(), "ok")
+        if not doms:
+            self.skipTest("needs jsdom: npm ci --ignore-scripts")
 
     def test_the_server_fills_the_fields_in(self) -> None:
         body = str(self.page["body"])
         self.assertIn('<input id="block-text" value="saved"', body)
         self.assertIn('<textarea id="block-area">\nsaved</textarea>', body)
         self.assertIn('<textarea id="nested-lines">\n\r\nsecond\r\nthird</textarea>', body)
+
+    def test_inputs_as_a_browser_has_them(self) -> None:
+        self._case("inputs")
+
+    def test_a_select_shows_the_option_of_its_value(self) -> None:
+        self._case("selects")
 
     def test_untouched_fields_show_the_state(self) -> None:
         self._case("untouched")

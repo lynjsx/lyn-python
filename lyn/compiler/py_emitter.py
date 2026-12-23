@@ -820,6 +820,7 @@ class PyEmitter:
         attr_parts: list[str] = []
         raw_html_expr: str | None = None
         textarea_value: str | None = None
+        select_value: str | None = None
         perm_cond: str | None = None
 
         for attr in el.attrs:
@@ -880,16 +881,21 @@ class PyEmitter:
 
             html_name = "class" if attr.name == "className" else ("for" if attr.name == "htmlFor" else attr.name)
 
-            if tag.lower() == "textarea" and attr.name == "value":
-                # A textarea has no value attribute: the server writes the value as its content
+            if tag.lower() in ("textarea", "select") and attr.name == "value":
+                # Neither has a value attribute: the server writes the value as the textarea's content, and marks the
+                # select's option
                 if attr.kind == "expr":
                     if plan is not None and self._expr_reactive(attr.value):
                         if el_id is None:
                             el_id = self._next_el_id()
                         plan.attrs.append({"el": el_id, "attr": "value", "code": attr.value, "line": attr.line, **self._binding})
-                    textarea_value = f"({self._expression(attr.value, attr.code_line)})"
+                    field_value = f"({self._expression(attr.value, attr.code_line)})"
                 else:
-                    textarea_value = json.dumps(attr.value if attr.kind == "string" else "")
+                    field_value = json.dumps(attr.value if attr.kind == "string" else "")
+                if tag.lower() == "textarea":
+                    textarea_value = field_value
+                else:
+                    select_value = field_value
                 continue
 
             if attr.kind == "bool":
@@ -914,6 +920,12 @@ class PyEmitter:
             rendered = f"__LynRawHtml({open_tag})"
         elif textarea_value is not None:
             rendered = f"__LynRawHtml({open_tag} + __LynRawHtml.textarea_value({textarea_value}) + {json.dumps(f'</{tag}>')})"
+        elif select_value is not None:
+            if raw_html_expr is not None:
+                options = f"__LynRawHtml(__LynRawHtml.inner_html({raw_html_expr}))"
+            else:
+                options = f"__LynRawHtml.join([{', '.join(self._emit_jsx_python(c, plan) for c in el.children)}])"
+            rendered = f"__LynRawHtml({open_tag} + __LynRawHtml.select_options({select_value}, {options}) + {json.dumps(f'</{tag}>')})"
         elif raw_html_expr is not None:
             rendered = f"__LynRawHtml({open_tag} + __LynRawHtml.inner_html({raw_html_expr}) + {json.dumps(f'</{tag}>')})"
         else:

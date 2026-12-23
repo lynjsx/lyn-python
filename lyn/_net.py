@@ -13,6 +13,9 @@ _ADDRESS_HEADERS = (
 )  # fmt: skip
 # Also at the end of a longer name: X-Original-Forwarded-For, X-Vercel-Forwarded-For, X-Envoy-Connecting-IP
 _ADDRESS_ENDINGS = ("forwarded-for", "real-ip", "connecting-ip", "connecting-ipv6", "client-ip")
+# Of those, the names known to be a proxy's: only they can say that a proxy connects for this computer. Another one
+# (X-Acme-Client-IP) can only show that the visitor is elsewhere
+_KNOWN_ENDINGS = ("forwarded-for", *_ADDRESS_HEADERS)
 # The name the visitor used, from a proxy that asks this server for another one
 _NAME_HEADERS = ("x-forwarded-host", "x-original-host")
 # Added only by networks that are never on this computer
@@ -69,9 +72,10 @@ def remote_header(headers: Mapping[str, Any], *, through_server: bool = False) -
     for name, value, hosts in named:
         if any(h and not is_local_host(h) and (host is None or host_name(h) != host) for h in map(_unquoted, hosts)):
             return f"{name}: {value[:100]}"
+    for_whom = any(name == "forwarded" or name.endswith(_KNOWN_ENDINGS) for name, _, _ in said)
     for name, values in given.items():
         by_proxy = name in ("forwarded", "via", *_NAME_HEADERS) or name.startswith("x-forwarded-")
-        if name in _CDN_HEADERS or (by_proxy and not said):
+        if name in _CDN_HEADERS or (by_proxy and not for_whom):
             return f"{name}: {values[0][:100]}"
     return None
 

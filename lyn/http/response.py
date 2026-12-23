@@ -14,7 +14,7 @@ from .._json import dumps as json_dumps
 
 # CR, LF and NUL end a header line: a value holding one could add headers or split the response.
 _BAD_HEADER_RE = re.compile(r"[\r\n\x00]")
-_CONTROLS = "".join(map(chr, range(0x20)))
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _STREAM_END = object()
 # Streams wait for data in threads of their own. In the event loop's default pool (about CPU count + 4 threads, the
@@ -41,20 +41,17 @@ def _utf8(text: str) -> bytes:
 
 
 def is_external_url(location: Any) -> bool:
-    """True when a redirect target names a host (`https://x`, `//x`, `/\\x`) or a scheme (`javascript:`).
-
-    Browsers drop tabs and newlines, and any control character before an address, and treat `\\` like `/`, so
-    `/\\evil.example` and `/<TAB>/evil.example` count too.
+    """True when a redirect target names a host (`https://x`, `//x`, `/\\x`) or a scheme (`javascript:`), or may do so
+    for a browser: they read `\\` as `/`, and drop tabs, line breaks and what stands before an address. So one with a
+    space in front or a control character anywhere (`/<TAB>/evil.example`) counts as another site's.
     """
-    raw = re.sub(r"[\t\n\r]", "", str(location)).lstrip(_CONTROLS + " ").replace("\\", "/")
-    if raw.startswith("//"):
-        return True
-    return bool(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw))
+    raw = str(location).replace("\\", "/")
+    return raw.startswith(("//", " ")) or bool(_CONTROL_RE.search(raw) or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", raw))
 
 
 def safe_location(location: Any) -> str:
-    """A redirect target with CR, LF and NUL percent-encoded, so it can't add headers."""
-    return _BAD_HEADER_RE.sub(lambda m: "%{:02X}".format(ord(m.group(0))), str(location))
+    """A redirect target as a header may hold it: `/café?q=a b` is `/caf%C3%A9?q=a%20b`. What is percent-encoded stays."""
+    return re.sub(r"[^\x21-\x7e]+", lambda m: quote(re.sub("[\ud800-\udfff]", "\ufffd", m.group())), str(location))
 
 
 def without_controls(path: str) -> str:
@@ -136,7 +133,10 @@ class Response:
         allow_external: bool = False,
     ) -> Response:
         """A redirect to a path on this site. Another host (or a scheme) raises ValueError unless
-        `allow_external=True`, so a `?next=` taken from a link can't send users to another site."""
+        `allow_external=True`, so a `?next=` taken from a link can't send users to another site. One with a control
+        character always does."""
+        if _CONTROL_RE.search(str(location)):
+            raise ValueError(f"Refusing to redirect to an address with a control character: {str(location)[:200]!r}")
         if not allow_external and is_external_url(location):
             raise ValueError(f"Refusing to redirect to an external URL {str(location)[:200]!r}: pass allow_external=True")
         hdrs = {"location": safe_location(location)}
@@ -179,7 +179,8 @@ class Response:
         """The headers to send, checked: raises ValueError if one could inject a header (see check_header)."""
         for k, v in self.headers.items():
             check_header(k, v)
-        return [*self.headers.items(), *(("set-cookie", c) for c in self.cookies)]
+        given = ((k, safe_location(v) if k == "location" else v) for k, v in self.headers.items())
+        return [*given, *(("set-cookie", c) for c in self.cookies)]
 
     def iter_bytes(self) -> Iterator[bytes]:
         if self.is_stream and self._stream is not None:

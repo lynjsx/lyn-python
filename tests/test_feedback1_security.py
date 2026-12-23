@@ -466,7 +466,8 @@ class Feedback1SecurityTest(unittest.TestCase):
 
     # 13. Header injection
     def test_13_crlf_cannot_split_responses(self) -> None:
-        self.assertEqual(Response.redirect("/a\r\nSet-Cookie: x=1").headers["location"], "/a%0D%0ASet-Cookie: x=1")
+        with self.assertRaises(ValueError):
+            Response.redirect("/a\r\nSet-Cookie: x=1")
         res = Response.text("ok", headers={"x-test": "a\r\nSet-Cookie: x=1"})
         with self.assertRaises(ValueError):
             res.header_items()
@@ -488,7 +489,7 @@ class Feedback1SecurityTest(unittest.TestCase):
         finally:
             srv.stop()
         self.assertNotIn("\r\nSet-Cookie: pwn=1", raw)
-        self.assertIn("302", raw.split("\r\n", 1)[0])
+        self.assertIn(" 500 ", raw.split("\r\n", 1)[0])  # (an address with a line break is never sent on)
 
     # 14. Mass assignment
     def test_14_mass_assignment(self) -> None:
