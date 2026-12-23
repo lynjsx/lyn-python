@@ -473,7 +473,7 @@ class Cli:
             task_runs.child(target, str(opts["studio"]))
             return 0
         ran = Schedule.run_due()
-        print("No scheduled tasks due." if not ran else f"Ran scheduled task(s): {', '.join(ran)}")
+        print("No scheduled task ran." if not ran else f"Ran scheduled task(s): {', '.join(ran)}")
         return 0
 
     def _cmd_schedule_work(self) -> int:
@@ -492,7 +492,11 @@ class Cli:
         if not tasks:
             print("No scheduled tasks.")
         for task in tasks:
-            nxt = Schedule.next_runs(task)
+            try:
+                nxt = Schedule.next_runs(task)
+            except ValueError as exc:
+                print(f"{task.name:<24} never runs: {exc}")
+                continue
             print(f"{task.name:<24} {task.expression:<16} next {nxt[0].strftime('%Y-%m-%d %H:%M %Z').strip() if nxt else '-'}")
         return 0
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -23,7 +24,10 @@ from typing import Any, Callable
 
 from .auth import Auth, _request_box, _request_permissions
 from ._dialects import id_column
+from ._masking import message
 from .db import Db
+
+log = logging.getLogger("lyn")
 
 _UNSET = object()
 _PERM_KEY_RE = re.compile(r"[a-z0-9][a-z0-9._:*-]{0,188}")
@@ -263,12 +267,17 @@ class Permissions:
 
     @classmethod
     def has_tables(cls) -> bool:
-        if not Db.has_connection():
-            return False
+        """False as well when the database can't be reached: nobody has the permissions of a role that can't be read."""
         try:
-            return Db.has_table(cls.TABLE_ROLES) and Db.has_table(cls.TABLE_ROLE_PERMISSIONS)
-        except Exception:
+            return cls._tables_are_there()
+        except Exception as exc:
+            log.warning("The roles can't be read, so they give nobody a permission now: %s", message(exc))
             return False
+
+    @classmethod
+    def _tables_are_there(cls) -> bool:
+        """(Raises when the database can't be reached: "there are no roles" would be a wrong answer.)"""
+        return Db.has_connection() and Db.has_table(cls.TABLE_ROLES) and Db.has_table(cls.TABLE_ROLE_PERMISSIONS)
 
     @classmethod
     def ensure_tables(cls) -> None:
@@ -277,7 +286,7 @@ class Permissions:
             raise RuntimeError(
                 "No database connection configured. Connect a database via Db.connect() to manage roles and user groups."
             )
-        if cls._tables_ensured and cls.has_tables():
+        if cls._tables_ensured and cls._tables_are_there():
             return
 
         # The types are SQLite's, so tables of older versions stay the same. MySQL can't index TEXT or give it a default.
@@ -325,8 +334,10 @@ class Permissions:
                 UNIQUE(user_id, role_id)""",
         }
         for table, columns in tables.items():
-            conn.execute(f"CREATE TABLE IF NOT EXISTS {conn.quote_ident(table)} (\n                id {pk},{columns}\n            )")
-        cls._tables_ensured = True
+            # Looking first: PostgreSQL refuses even IF NOT EXISTS to an account that may not create tables
+            if not conn.has_table(table):
+                conn.execute(f"CREATE TABLE IF NOT EXISTS {conn.quote_ident(table)} (\n                id {pk},{columns}\n            )")
+        cls._tables_ensured = not conn.in_transaction()  # (a rollback takes them away again)
 
     # -------------------------------------------------------------------------
     # Static Discovery of Permission Objects Across a Lyn Python Project
@@ -485,7 +496,7 @@ class Permissions:
             )
 
         # 4. Custom DB-stored permission objects
-        if Db.has_connection() and Db.has_table(cls.TABLE_PERMISSIONS):
+        if cls.has_tables() and Db.has_table(cls.TABLE_PERMISSIONS):
             for row in Db.table(cls.TABLE_PERMISSIONS).order_by("perm_key", "asc").get():
                 k = cls.normalize_key(str(row.get("perm_key") or ""))
                 if not k:
@@ -565,7 +576,7 @@ class Permissions:
 
     @classmethod
     def list_roles(cls) -> list[dict[str, Any]]:
-        if not Db.has_connection() or not cls.has_tables():
+        if not cls._tables_are_there():
             return []
         roles = Db.table(cls.TABLE_ROLES).order_by("name", "asc").get()
         rp_rows = Db.table(cls.TABLE_ROLE_PERMISSIONS).get()

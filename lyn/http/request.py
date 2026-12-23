@@ -162,6 +162,8 @@ class Request:
         # Proxies whose X-Forwarded-For is believed (App sets this from Config.trusted_proxies).
         self.trusted_proxies: list[str] = []
         self.user: Any = None
+        # What was answered with a 500, for Studio's profiler
+        self.unexpected_error: BaseException | None = None
         self._query_cache: dict[str, str] | None = None
         self._query_lists_cache: dict[str, list[str]] | None = None
         self._json_error: JsonBodyError | None = None

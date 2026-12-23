@@ -214,7 +214,7 @@ class LiveTest(ActivityCase):
 
 # What a scheduled task can do to the process it runs in, and what tells that it ran
 TASKS = """
-import os, sys, time
+import os, shutil, subprocess, sys, time
 from lyn import Auth, Cache, Db, Mail, Schedule
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -251,6 +251,11 @@ def leaves_open():
     Db.connection().execute("INSERT INTO kept VALUES (1)")
 
 
+def starts():
+    note(str(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]).pid))
+    os.kill(os.getpid(), 9)
+
+
 def prints():
     print("printed by the task")
     print("and as an error", file=sys.stderr)
@@ -268,6 +273,8 @@ Schedule.cron("silent", "* * * * *", silent)
 Schedule.cron("waits", "* * * * *", wait, without_overlapping=True)
 Schedule.cron("exits", "* * * * *", lambda: sys.exit(3), without_overlapping=True)
 Schedule.cron("crashes", "* * * * *", lambda: os.kill(os.getpid(), 9), without_overlapping=True)
+Schedule.cron("cleans", "* * * * *", lambda: shutil.rmtree(os.environ["TMPDIR"], ignore_errors=True))
+Schedule.cron("starts", "* * * * *", starts, without_overlapping=True)
 Schedule.cron("prints", "* * * * *", prints)
 Schedule.cron("who", "* * * * *", lambda: note(repr(Auth.user())))
 Schedule.cron("open", "* * * * *", leaves_open)
@@ -337,8 +344,7 @@ class SchedulesTest(ActivityCase):
             return next((d.strftime("%Y-%m-%d %H:%M") for d in Schedule.next_runs(Schedule.tasks()[0], after=after)), None)
 
         for expression, after, wanted in (
-            ("0 0 29 2 *", datetime(2026, 12, 23), "2028-02-29 00:00"), ("0 0 29 2 *", datetime(2096, 3, 1), None), ("75 * * * *", datetime(2026, 1, 1), None),
-            ("0 24 * * *", datetime(2026, 1, 1), None), ("* * * * *", datetime(2026, 1, 1, 10, 0, 59), "2026-01-01 10:01"), ("0 0 31 2 *", datetime(2026, 1, 1), None),
+            ("0 0 29 2 *", datetime(2026, 12, 23), "2028-02-29 00:00"), ("0 0 29 2 *", datetime(2096, 3, 1), "2104-02-29 00:00"), ("* * * * *", datetime(2026, 1, 1, 10, 0, 59), "2026-01-01 10:01"), ("0 0 31 2 *", datetime(2026, 1, 1), None),
         ):  # fmt: skip
             started = time.monotonic()
             self.assertEqual(following(expression, after), wanted, expression)
@@ -384,6 +390,7 @@ class SchedulesTest(ActivityCase):
             task = self.tasks()[name]
             self.assertEqual((task["running"], task["lastRun"]["status"], task["lastRun"]["durationMs"], task["lastRun"]["error"]), (False, "failed", None, "The task's process ended before it finished"))
             self.assertTrue(Cache.add(f"lyn:schedule:{name}", 1))
+            Cache.forget(f"lyn:schedule:{name}")
 
     def test_what_it_prints_is_for_the_log(self) -> None:
         with self.quiet_child():
@@ -537,25 +544,81 @@ class SchedulesTest(ActivityCase):
         self.assertEqual(task_runs._taken_back(new), {})
 
     def test_a_lock_that_can_not_be_given_back(self) -> None:
-        path = self.write("r.json", '{"lock": "lyn:schedule:x"}')
-        for store in (Cache.MemoryStore(), None):
+        died = {"lock": "lyn:schedule:x", "mark": "its own"}
+        path = self.write("r.json", json.dumps(died))
+        for store in (Cache.MemoryStore(), Cache.FileStore(os.path.join(self.root, "locks"))):
             Cache.use(store)
-            Cache.add("lyn:schedule:x", 1)
-            if store is None:
-                Cache.use(type("Broken", (), {"forget": self.raises(OSError("down"))})())
-            self.assertEqual(task_runs._taken_back(path), {"lock": "lyn:schedule:x"})
-            self.write("r.json", '{"lock": "lyn:schedule:x"}')
-            if store is not None:
-                self.assertFalse(Cache.add("lyn:schedule:x", 1), "this process's own lock isn't that of the one that died")
+            Cache.add("lyn:schedule:x", "another run's")
+            self.assertEqual(task_runs._taken_back(path), died)
+            self.assertFalse(Cache.add("lyn:schedule:x", 1), "the lock of another run isn't that of the one that died")
+            self.write("r.json", json.dumps(died))
+        Cache.use(type("Broken", (), {"forget_if": self.raises(OSError("down"))})())
+        self.assertEqual(task_runs._taken_back(path), died)
 
     def test_the_lock_of_a_task_that_ended_is_left_alone(self) -> None:
         """It has given it back itself, and the one there now is another run's."""
         Cache.use(Cache.FileStore(os.path.join(self.root, "cache")))
-        Cache.add("lyn:schedule:x", 1)
-        task_runs._taken_back(self.write("r.json", '{"lock": "lyn:schedule:x", "status": "ran"}'))
+        Cache.add("lyn:schedule:x", "m")
+        task_runs._taken_back(self.write("r.json", '{"lock": "lyn:schedule:x", "mark": "m", "status": "ran"}'))
         self.assertFalse(Cache.add("lyn:schedule:x", 1))
-        task_runs._taken_back(self.write("r.json", '{"lock": "lyn:schedule:x"}'))
+        task_runs._taken_back(self.write("r.json", '{"lock": "lyn:schedule:x", "mark": "m"}'))
         self.assertTrue(Cache.add("lyn:schedule:x", 1))
+
+    def test_the_request_of_a_server_that_died(self) -> None:
+        folder = _fs.private_temp("task-runs")
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        dead, alive, fresh, odd = (os.path.join(folder, f"{pid}-{n}ab.json") for n, pid in enumerate((gone.pid, os.getpid(), gone.pid, "9" * 40)))
+        for path in (dead, alive, fresh, odd):
+            self.write(path, "{}")
+            self.addCleanup(task_runs._remove, path)
+        for path in (dead, alive, odd):
+            os.utime(path, (time.time() - 90,) * 2)
+        task_runs._remove_old(folder)
+        self.assertEqual([os.path.exists(path) for path in (dead, alive, fresh, odd)], [False, True, True, False])
+
+    def test_a_task_that_removes_the_temporary_files(self) -> None:
+        status, out = self.run_now("cleans")
+        self.assertEqual((status, out["status"], "result is gone" in out["error"]), (200, "failed", True), out)
+
+    def test_a_program_that_a_task_started_doesn_t_keep_its_lock(self) -> None:
+        for _ in range(2):  # (the second one runs though the first one's program still does)
+            self.assertEqual(self.run_now("starts")[1]["error"], "The task ended its process (SIGKILL)")
+        self.assertEqual(len(self.notes()), 2)
+        for pid in self.notes():
+            os.kill(int(pid), 9)
+
+    def test_its_locks_are_free_when_it_shows_as_ended(self) -> None:
+        Schedule.reset()
+        store = ActivityStore(os.path.join(self.root, "kept"))
+        store.renew()
+        self.addCleanup(ActivityStore.keep_in, None)
+        with patch("lyn.activity_store.in_tests", lambda: False):
+            ActivityStore.keep_in(os.path.join(self.root, "kept"))
+        for name, work in (("fine", lambda: 1), ("fails", lambda: 1 / 0)):
+            Schedule.reset()
+            Schedule.every_minute(name, work, without_overlapping=True)
+            seen: list[Any] = []
+
+            def release() -> None:
+                (run,) = store.runs().values()
+                seen.append((run["running"], Cache.add(f"lyn:schedule:{name}", 1)))
+
+            Schedule.run_task(Schedule.tasks()[0], datetime.now(), release=release)
+            self.assertEqual(seen, [(True, True)])  # once, while it still shows as running
+            (run,) = store.runs().values()
+            self.assertEqual((run["running"], run["last"]["status"]), (False, "ran" if name == "fine" else "failed"))
+            Cache.forget(f"lyn:schedule:{name}")
+            for file in os.listdir(os.path.join(self.root, "kept", "studio")):
+                if file == "schedule.json":
+                    os.remove(os.path.join(self.root, "kept", "studio", file))
+
+    def test_a_full_disk_doesn_t_stop_a_task(self) -> None:
+        store = ActivityStore(os.path.join(self.root, "kept"))
+        store.renew()
+        with patch("lyn.activity_store.os.write", self.raises(OSError(28, "No space left on device"))):
+            self.assertIsNone(store.run_started("a" * 40))
+        self.assertEqual(os.listdir(os.path.join(self.root, "kept", "studio", "runs")), [])
 
     def test_a_lock_whose_store_is_down(self) -> None:
         Schedule.reset()
@@ -596,9 +659,11 @@ class SchedulesTest(ActivityCase):
         path = self.write("run.json", json.dumps({"id": self.tasks()["waits"]["id"]}))
         task_runs.child(self.root, path)
         self.assertEqual(json.loads(self.read(path)), {"status": "skipped", "durationMs": None, "error": "Not run: it is still running"})
-        Db.connect(":memory:", name="odd").execute("BEGIN")
-        with patch.object(Db.connection("odd"), "execute", self.raises(OSError("gone"))):
-            task_runs._roll_back()  # (one that can't be ended doesn't keep the others)
+        odd, even = Db.connect(":memory:", name="odd"), Db.connect(":memory:", name="even")
+        with patch.object(odd, "execute", self.raises(OSError("gone"))), Db.nothing_left_open("a task"):
+            odd._ensure_sqlite().execute("BEGIN")
+            even.execute("BEGIN")
+        self.assertEqual((odd.in_transaction(), even.in_transaction()), (True, False))  # (one that can't be ended doesn't keep the others)
 
     def test_a_task_that_leaves_with_its_process(self) -> None:
         """`schedule:work` may end by it a little later: until then the run isn't one that goes on."""

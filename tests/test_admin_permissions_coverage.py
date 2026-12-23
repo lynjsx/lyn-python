@@ -670,10 +670,11 @@ def Home():
         )
         # _rbac_users query exception & _has_db_users_table exception
         Db.connection().execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, username TEXT, password TEXT, role TEXT)")
-        with patch.object(Db, "table", side_effect=RuntimeError("db fail")):
-            self.assertEqual(panel._rbac_users(), [])
-        with patch.object(Db, "has_table", side_effect=RuntimeError("db fail")):
-            self.assertFalse(AdminPanel._has_db_users_table())
+        # (test_devtools_unreachable.py: what the console answers then)
+        with patch.object(Db, "table", side_effect=RuntimeError("db fail")), self.assertRaises(RuntimeError):
+            panel._rbac_users()
+        with patch.object(Db, "has_table", side_effect=RuntimeError("db fail")), self.assertRaises(RuntimeError):
+            AdminPanel._has_db_users_table()
 
         # Login / Logout / Dev-login edge cases
         self.assertEqual(panel.handle(_make_req("/_lyn/admin/api/login", "GET", headers=hdr)).status, 405)
@@ -764,8 +765,8 @@ def Home():
         os.environ["APP_ENV"] = "production"
         self.assertFalse(db_panel._is_local_dev_quick_login_allowed(_make_req("/_lyn/admin")))
         os.environ.pop("APP_ENV", None)
-        with patch.object(Auth, "impersonatable_accounts", side_effect=RuntimeError("err")):
-            self.assertEqual(db_panel._dev_admin_accounts(_make_req("/_lyn/admin")), [])
+        with patch.object(Auth, "impersonatable_accounts", side_effect=RuntimeError("err")), self.assertRaises(RuntimeError):
+            db_panel._dev_admin_accounts(_make_req("/_lyn/admin"))  # (test_devtools_unreachable.py: what is answered then)
         with patch.object(Auth, "impersonatable_accounts", return_value=["not-a-dict", {"id": 1, "role": "admin"}]):
             accs = db_panel._dev_admin_accounts(_make_req("/_lyn/admin"))
             self.assertEqual(len(accs), 1)

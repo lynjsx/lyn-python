@@ -68,6 +68,11 @@ MULTI_OP_RE = re.compile(
 SINGLE_EXPR_OPS: frozenset[str] = frozenset("=,:;+-*/%!~<>&|^@")
 
 
+def _blank_lines(code: str) -> int:
+    """How many lines pass before the code begins."""
+    return code[: len(code) - len(code.lstrip())].count("\n")
+
+
 class JsxParser:
     def __init__(self, source: str, file: str = "<eval>") -> None:
         self._src = str(source)
@@ -415,11 +420,12 @@ class JsxParser:
                     attrs.append(AttrNode(name=name, kind="string", value="".join(val_chars), line=aline, col=acol))
                 elif self._peek() == "{":
                     self._advance()
+                    code_line = self._line
                     code = self._scan_python(stop_on_rbrace=True)
                     if self._peek() != "}":
                         self._error(f"Unterminated '{{' in attribute {name}", line=aline, col=acol)
                     self._advance()
-                    attrs.append(AttrNode(name=name, kind="expr", value=code.strip(), line=aline, col=acol))
+                    attrs.append(AttrNode(name=name, kind="expr", value=code.strip(), line=aline, col=acol, code_line=code_line + _blank_lines(code)))
                 else:
                     self._error(f"Attribute {name}= expects a string or {{expression}}")
             else:
@@ -479,7 +485,7 @@ class JsxParser:
                 self._advance()
                 stripped = code.strip()
                 if stripped:
-                    children.append(ExprNode(code=stripped, line=eline, col=ecol))
+                    children.append(ExprNode(code=stripped, line=eline, col=ecol, code_line=eline + _blank_lines(code)))
                 continue
 
             # Raw text until `<` or `{`

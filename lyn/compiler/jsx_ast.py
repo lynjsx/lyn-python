@@ -32,6 +32,7 @@ class AttrNode:
     value: Any
     line: int
     col: int
+    code_line: int = 0  # where the code of an expression starts (it may be on the line after the brace)
 
 
 @dataclass
@@ -71,3 +72,4 @@ class ExprNode:
     code: str
     line: int = 1
     col: int = 1
+    code_line: int = 0

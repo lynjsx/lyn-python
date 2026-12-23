@@ -14,7 +14,7 @@ import time
 from collections.abc import Mapping
 from contextvars import ContextVar
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Dict, Iterator, List
 
 from . import _dialects
 from ._dialects import IDENT_RE as _IDENT_RE
@@ -35,20 +35,54 @@ _COMMIT_RE = re.compile(r"^\s*(COMMIT|END)\b", re.IGNORECASE)
 
 log = logging.getLogger("lyn.db")
 
-# The queries of the request being handled, for Lyn Studio's profiler: a list while one records, else None
-_query_log: ContextVar[list[dict[str, Any]] | None] = ContextVar("lyn_query_log", default=None)
-MAX_LOGGED_QUERIES = 200
+
+class QueryLog(List[Dict[str, Any]]):
+    """The first queries of a request, for Lyn Studio's profiler, and how many there were and what they took in all. Of long
+    statements and values it has the start only: a request may write a thousand files, and the profile must not hold them."""
+
+    KEPT = 50
+    LONGEST_SQL = 200_000
+    LONGEST_VALUE = 2_000
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.total = 0
+        self.total_ms = 0.0
+
+    def add(self, conn: Connection, sql: str, params: Any, rows: int, ms: float) -> None:
+        self.total += 1
+        self.total_ms += ms
+        if len(self) < self.KEPT:
+            self.append(
+                {
+                    "connection": next((name for name, c in Db._connections.items() if c is conn), "default"),
+                    "time": time.time(),
+                    "sql": str(sql)[: self.LONGEST_SQL],
+                    "bindings": [self._shortened(v) for v in params or ()],
+                    "rows": int(rows) if isinstance(rows, int) and rows >= 0 else 0,
+                    "durationMs": round(ms, 3),
+                }
+            )
+
+    def _shortened(self, value: Any) -> Any:
+        if isinstance(value, (bytes, bytearray, memoryview)) and len(value) > self.LONGEST_VALUE:
+            return f"({value.nbytes if isinstance(value, memoryview) else len(value)} bytes)"
+        return value[: self.LONGEST_VALUE] if isinstance(value, str) else value
+
+
+# A log while one records the queries of the request being handled, else None
+_query_log: ContextVar[QueryLog | None] = ContextVar("lyn_query_log", default=None)
 # The connection that stands in for the default one (Db.as_default)
 _default_is: ContextVar[str | None] = ContextVar("lyn_default_connection", default=None)
 
 
 def record_queries() -> Any:
     """Starts recording this context's queries (Studio's profiler); returns the token for stop_recording()."""
-    return _query_log.set([])
+    return _query_log.set(QueryLog())
 
 
-def recorded_queries() -> list[dict[str, Any]]:
-    return list(_query_log.get() or [])
+def recorded_queries() -> QueryLog:
+    return _query_log.get() or QueryLog()
 
 
 def stop_recording(token: Any) -> None:
@@ -57,18 +91,8 @@ def stop_recording(token: Any) -> None:
 
 def _log_query(conn: Connection, sql: str, params: Any, rows: int, started: float) -> None:
     found = _query_log.get()
-    if found is None or len(found) >= MAX_LOGGED_QUERIES:
-        return
-    found.append(
-        {
-            "connection": next((name for name, c in Db._connections.items() if c is conn), "default"),
-            "time": time.time(),
-            "sql": str(sql),
-            "bindings": list(params or ()),
-            "rows": int(rows) if isinstance(rows, int) and rows >= 0 else 0,
-            "durationMs": round((time.perf_counter() - started) * 1000.0, 3),
-        }
-    )
+    if found is not None:
+        found.add(conn, sql, params, rows, (time.perf_counter() - started) * 1000.0)
 
 
 class LiveNotice:
@@ -240,6 +264,16 @@ class Connection:
             callbacks, self._raw_tx_callbacks = self._raw_tx_callbacks, []
             self._run_callbacks([cb for cb in callbacks if isinstance(cb, LiveNotice)])
             self._run_at_end()
+        finally:
+            self._lock.release()
+
+    def end_left_open(self, what: str) -> None:
+        if not self._lock.acquire(blocking=False):
+            return  # (it is another thread's, which goes on)
+        try:
+            if self._tx_depth == 0 and self._driver_in_transaction():
+                log.error("%s left a transaction open: what it wrote there is rolled back", what)
+                tidy_up(what, lambda: self.execute("ROLLBACK"))
         finally:
             self._lock.release()
 
@@ -690,6 +724,19 @@ class Db:
         """Connection.run_ended_callbacks() of every open connection: live() asks for it before it looks for events."""
         for conn in list(cls._connections.values()):
             conn.run_ended_callbacks()
+
+    @classmethod
+    @contextmanager
+    def nothing_left_open(cls, what: str) -> Iterator[None]:
+        """At the end of the block, takes back a transaction that was begun in it and never ended (a task's, a job's).
+        Left open it would hold what is written next, by others, and lose it at the end."""
+        before = [conn for conn in cls._connections.values() if conn.in_transaction()]
+        try:
+            yield
+        finally:
+            for conn in list(cls._connections.values()):
+                if not any(conn is c for c in before):
+                    conn.end_left_open(what)
 
     @classmethod
     def in_transaction(cls, name: str = "default") -> bool:

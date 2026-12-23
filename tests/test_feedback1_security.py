@@ -403,7 +403,9 @@ class Feedback1SecurityTest(unittest.TestCase):
         self.assertEqual(res.status, 500)
         self.assertNotIn("hunter2", res.body_string)
         app.project.config.debug = True
-        self.assertIn("hunter2", call(app, "GET", "/api/boom").body_string)
+        shown = call(app, "GET", "/api/boom").body_string
+        self.assertIn('"error": "password=', shown)
+        self.assertNotIn("hunter2", shown)  # (masked for the developer too: such a page ends up in a screenshot)
 
     def test_11_rpc_batch_errors_are_generic(self) -> None:
         app = self.app({"ui/pages/index.lynpy": '''

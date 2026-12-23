@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from . import _masking, table_reader, task_runs
-from ._masking import SECRET_ENV_RE, message
+from ._masking import is_secret_setting, message
 from .activity_store import ActivityStore
 from .auth import Auth
 from .cache import Cache
@@ -154,7 +154,7 @@ class StudioApi:
         out: list[dict[str, Any]] = []
         for k in sorted(rows):
             val = rows[k]
-            secret = bool(SECRET_ENV_RE.search(k))
+            secret = is_secret_setting(k)
             shown = (Env.mask_middle(val) if val else MASK + " (redacted)") if secret else val
             out.append({"key": k, "value": shown, "masked": secret, "fromFile": Env.loaded(k) is not None})
         return out
@@ -174,14 +174,16 @@ class StudioApi:
         entries = self._profiler.entries()
         errors = sum(1 for e in entries if int(e.get("status") or 200) >= 500 or e.get("error"))
         self._boot()
-        connected = Db.has_connection()
-        driver, tables = None, 0
+        # (never an error of the database's: this is the first thing Studio asks for)
+        connected, tables = Db.has_connection(), 0
+        driver = Db.drivers().get("default")
         if connected:
             try:
                 conn = Db.connection()
                 driver, tables = conn.dialect, len(conn.tables())
-            except Exception:
-                driver = None
+            except Exception as exc:
+                log.warning("the database can't be reached: %s", message(exc))
+                connected = False
         return {
             "pythonVersion": framework()["runtimeVersion"],
             "root": self._cfg.root,
@@ -360,10 +362,7 @@ class StudioApi:
 
     def impersonation(self, req: Request) -> dict[str, Any]:
         self._boot()
-        try:
-            accounts = Auth.impersonatable_accounts(50)
-        except Exception:
-            accounts = []
+        accounts = Auth.impersonatable_accounts(50)
         return {**self._impersonation_state(), "accounts": [shown_row(with_id(a)) for a in accounts]}
 
     def impersonation_start(self, req: Request) -> dict[str, Any]:
@@ -501,17 +500,10 @@ class StudioApi:
     # --- queue --------------------------------------------------------------------------------------------------
 
     @staticmethod
-    def _queue_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
-        now = time.time()
-        waiting = [r for r in records if r["status"] == "queued"]
-        return {
-            "pending": sum(1 for r in waiting if (r.get("available_at") or 0) <= now),
-            "delayed": sum(1 for r in waiting if (r.get("available_at") or 0) > now),
-            "reserved": sum(1 for r in records if r["status"] == "running"),
-            "failed": sum(1 for r in records if r["status"] == "failed"),
-            # lyn-python has one queue
-            "queues": {"default": sum(1 for r in records if r["status"] in ("queued", "running"))},
-        }
+    def _queue_stats() -> dict[str, Any]:
+        counts = Queue.manager().counts()
+        # lyn-python has one queue
+        return {**counts, "queues": {"default": counts["pending"] + counts["delayed"] + counts["reserved"]}}
 
     @staticmethod
     def _masked(text: Any) -> str | None:
@@ -527,9 +519,8 @@ class StudioApi:
         connected, made = manager.store_is_there()
         if not connected:
             return {"connected": False, "initialized": False, "stats": None, "jobs": [], "failed": [], "progress": []}
-        records = manager.records() if made else []
-        active = [r for r in records if r["status"] in ("queued", "running")][:50]
-        failed = [r for r in records if r["status"] == "failed"][-50:]
+        active, failed, recent = manager.newest(50, 50, 25) if made else ([], [], [])
+        nothing = {"pending": 0, "delayed": 0, "reserved": 0, "failed": 0, "queues": {"default": 0}}
         jobs = [
             {
                 "id": r["id"],
@@ -562,7 +553,7 @@ class StudioApi:
                 "attempts": r.get("attempts", 0),
                 "failed_at": self._ts(manager.updated_at(r)),
             }
-            for r in reversed(failed)
+            for r in failed
         ]
         progress = [
             {
@@ -576,45 +567,48 @@ class StudioApi:
                 "error": self._masked(r.get("error")),
                 "updatedAt": self._ts(manager.updated_at(r)),
             }
-            for r in list(reversed(records))[:25]
+            for r in recent
         ]
-        return {"connected": True, "initialized": made, "stats": self._queue_stats(records), "jobs": jobs, "failed": dead, "progress": progress}
+        return {"connected": True, "initialized": made, "stats": self._queue_stats() if made else nothing, "jobs": jobs, "failed": dead, "progress": progress}
 
-    def _job_id(self, data: _Fields) -> str:
+    def _queue_fields(self, req: Request) -> _Fields:
+        """The fields of an action on the queue, whose jobs need a store."""
+        self._boot()
+        if not Queue.manager().store_is_there()[0]:
+            raise StudioError("Database is not connected", 400)
+        return _Fields(req)
+
+    @staticmethod
+    def _failed_job(data: _Fields) -> str:
         want = data.id()
-        if not want:
+        if want is None:
             raise StudioError("Specify a failed job id or all=true", 400)
-        for r in Queue.manager().records():
-            if str(want) == str(r["id"]):
-                return str(r["id"])
-        raise StudioError("No such job", 404)
+        if not Queue.manager().is_failed(str(want)):
+            raise StudioError("No failed job has this id", 404)
+        return str(want)
 
     def queue_work(self, req: Request) -> dict[str, Any]:
-        self._boot()
-        max_jobs = _Fields(req).number("maxJobs", 25, 1, 100)
+        data = self._queue_fields(req)
+        asked, max_jobs = data.text("queue"), data.number("maxJobs", 25, 1, 100)
         processed = 0
-        while processed < max_jobs and Queue.work_next() is not None:
+        # (there is one queue: another one's jobs aren't these)
+        while asked in ("", "default") and processed < max_jobs and Queue.work_next() is not None:
             processed += 1
-        return {"ok": True, "processed": processed, "stats": self._queue_stats(Queue.manager().records())}
+        return {"ok": True, "processed": processed, "stats": self._queue_stats()}
 
     def queue_retry(self, req: Request) -> dict[str, Any]:
-        self._boot()
-        data = _Fields(req)
+        data = self._queue_fields(req)
         if data.flag("all"):
-            count = Queue.retry_failed()
-            return {"ok": True, "retried": count, "stats": self._queue_stats(Queue.manager().records())}
-        job = self._job_id(data)
-        count = Queue.retry_failed(job)
-        return {"ok": True, "retried": count, "jobId": job, "stats": self._queue_stats(Queue.manager().records())}
+            return {"ok": True, "retried": Queue.retry_failed(), "stats": self._queue_stats()}
+        job = self._failed_job(data)
+        return {"ok": True, "retried": Queue.retry_failed(job), "jobId": job, "stats": self._queue_stats()}
 
     def queue_forget(self, req: Request) -> dict[str, Any]:
-        self._boot()
-        data = _Fields(req)
+        data = self._queue_fields(req)
         if data.flag("all"):
-            removed = Queue.forget_failed()
-            return {"ok": True, "removed": removed, "stats": self._queue_stats(Queue.manager().records())}
-        removed = Queue.forget_failed(self._job_id(data))
-        return {"ok": removed > 0, "removed": removed, "stats": self._queue_stats(Queue.manager().records())}
+            return {"ok": True, "removed": Queue.forget_failed(), "stats": self._queue_stats()}
+        removed = Queue.forget_failed(self._failed_job(data))
+        return {"ok": removed > 0, "removed": removed, "stats": self._queue_stats()}
 
     # --- cache --------------------------------------------------------------------------------------------------
 
@@ -645,21 +639,20 @@ class StudioApi:
     # --- activity -----------------------------------------------------------------------------------------------
 
     @staticmethod
-    def _transport() -> tuple[str, bool]:
-        """What the live events go through (never where it is), and whether the app's other processes see them."""
+    def _transport() -> str:
+        """What the live events go through (never where it is). Opens nothing."""
         transport = LiveHub._transport
         if transport is None:
-            return "memory", False
-        name = {DatabaseTransport: "database", RedisTransport: "redis"}.get(type(transport), type(transport).__name__)
-        shared = getattr(transport, "shared", None)
-        return name, bool(shared()) if callable(shared) else False
+            return "memory"
+        return {DatabaseTransport: "database", RedisTransport: "redis"}.get(type(transport), type(transport).__name__)
 
     def live(self, req: Request) -> dict[str, Any]:
         self._boot()
-        name, shared, events, error = "custom", False, None, None
+        name, shared, events, error = self._transport(), False, None, None
         among: list[str] = []
         try:
-            name, shared = self._transport()
+            asks = getattr(LiveHub._transport, "shared", None)  # whether the app's other processes see them
+            shared = bool(asks()) if callable(asks) else False
             if LiveHub._transport is not None and not hasattr(LiveHub._transport, "listing"):
                 error = f"{name} has no listing(), so its events can't be shown"
             else:

@@ -19,6 +19,7 @@ from lyn.db import Connection
 from lyn.env import Env
 from lyn.errors import LynError
 from lyn.http.request import Request
+from lyn.http.response import Response
 from lyn.migrations import Migrator
 from lyn.service import Service
 from lyn.ui.registry import RemoteRegistry
@@ -571,8 +572,8 @@ class QueueTest(StudioCase):
     def test_ids_that_are_none(self) -> None:
         self.fail_one()
         st = self.studio()
-        for body, status in (({}, 400), ({"id": None}, 400), ({"id": 0}, 400), ({"id": ""}, 400), ({"id": True}, 422), ({"id": [1]}, 422), ({"id": 1.5}, 422),
-                             ({"id": "nope"}, 404), ({"id": BIG}, 404), ({"id": "../../etc/passwd"}, 404)):  # fmt: skip
+        for body, status in (({}, 400), ({"id": None}, 400), ({"id": ""}, 400), ({"id": True}, 422), ({"id": [1]}, 422), ({"id": 1.5}, 422),
+                             ({"id": "nope"}, 404), ({"id": 0}, 404), ({"id": BIG}, 404), ({"id": "../../etc/passwd"}, 404)):  # fmt: skip
             for action in ("queue/retry", "queue/forget"):
                 with self.subTest(action, body=body):
                     self.assertEqual(st.post(action, body)[0], status)
@@ -632,7 +633,72 @@ class QueueTest(StudioCase):
         Queue.reset()
         Queue.use_database()
         self.fail_one()
+        self.assertEqual([f["exception_class"] for f in self.studio().get("queue")["failed"]], ["KeyError", ""])  # (the column is added)
+
+    def test_a_jobs_table_that_can_t_be_changed(self) -> None:
+        self.store("database")
+        self.fail_one()
+        db = Db.connection()
+        db.execute("ALTER TABLE _lyn_jobs DROP COLUMN error_class") if sqlite3.sqlite_version_info >= (3, 35) else self.skipTest("old SQLite")
+        real = db.execute
+
+        def refuses(sql: str, params: Any = ()) -> int:
+            if sql.startswith("ALTER"):
+                raise sqlite3.OperationalError("permission denied")
+            return real(sql, params)
+
+        Queue.reset()
+        Queue.use_database()
+        with db.transaction():  # (a server would commit it)
+            self.assertFalse(Queue.manager()._add_error_class(db))
+        with patch.object(db, "execute", refuses), self.assertLogs("lyn", "WARNING"):
+            self.fail_one()
         self.assertEqual([f["exception_class"] for f in self.studio().get("queue")["failed"]], ["", ""])
+        # Two processes at once: the second one finds it made
+        Queue.manager()._add_error_class(db)
+        self.assertTrue(Queue.manager()._add_error_class(db))
+        self.assertTrue(Queue.manager()._told_of_errors(db))
+
+    def test_the_lists_are_the_newest_ones(self) -> None:
+        for kind in ("memory", "database"):
+            with self.subTest(kind):
+                self.reset()
+                self.store(kind)
+                Queue.define("bad", lambda payload, job: 1 / 0, max_attempts=1)
+                Queue.define("good", lambda payload, job: payload)
+                late, early = Queue.dispatch("bad", 1, delay=5), Queue.dispatch("bad", 2)
+                Queue.work_next()
+                with patch("lyn.queue.time.time", lambda now=time.time() + 6: now):
+                    Queue.work_next()  # dispatched first, failed last
+                for n in range(60):
+                    Queue.dispatch("good", n, delay=0 if n else 500)
+                out = self.studio().get("queue")
+                self.assertEqual([f["id"] for f in out["failed"]], [late, early])
+                self.assertEqual((len(out["jobs"]), len(out["progress"]), out["jobs"][0]["payload"], out["progress"][0]["jobId"]), (50, 25, 0, Queue.manager().records()[-1]["id"]))
+                self.assertEqual(out["stats"], {"pending": 59, "delayed": 1, "reserved": 0, "failed": 2, "queues": {"default": 60}})
+
+    def test_what_the_queue_s_actions_are_given(self) -> None:
+        self.store("memory")
+        job = self.fail_one()
+        waits = Queue.dispatch("sync", delay=500)
+        st = self.studio()
+        for action in ("retry", "forget"):
+            for body, status in (({}, 400), ({"id": ""}, 400), ({"id": 0}, 404), ({"id": "nope"}, 404), ({"id": waits}, 404), ({"id": [job]}, 422)):
+                self.assertEqual(st.post(f"queue/{action}", body)[0], status, (action, body))
+        self.assertEqual(st.post("queue/work", {"queue": ["default"]})[0], 422)
+        ready = Queue.dispatch("sync")
+        self.assertEqual(st.post("queue/work", {"queue": "mails"})[1]["processed"], 0)
+        self.assertEqual({r["id"]: r["status"] for r in Queue.manager().records()}[ready], "queued")
+        self.assertEqual(st.post("queue/work", {"queue": "default"})[1]["processed"], 1)
+
+    def test_a_queue_whose_database_isn_t_there(self) -> None:
+        Queue.use_database("jobs")
+        st = self.studio()
+        for action, body in (("work", {"maxJobs": "x"}), ("retry", {}), ("forget", {"id": []})):  # (before the fields are looked at)
+            self.assertEqual(st.post(f"queue/{action}", body), (400, {"error": "Database is not connected"}))
+        self.assertEqual(st.get("queue")["connected"], False)
+        Queue.reset()  # in memory it needs none
+        self.assertEqual([st.post(f"queue/{action}", {"all": True})[0] for action in ("work", "retry", "forget")], [200] * 3)
 
 
 class CacheTest(StudioCase):
@@ -908,8 +974,107 @@ class ProfilerTest(StudioCase):
         from lyn.studio import RequestProfiler
 
         for broken in (b'{"password": "hunter2', b'{"a":' * 100_000):
-            self.assertEqual(RequestProfiler._preview(broken, "application/json"), f"(malformed JSON, {len(broken)} bytes)")
-        self.assertEqual(RequestProfiler._preview("é".encode() * 600, "text/plain"), "é" * 512 + "…")
+            self.assertEqual(RequestProfiler._preview(broken, "application/json", set()), f"(malformed JSON, {len(broken)} bytes)")
+        self.assertEqual(RequestProfiler._preview("é".encode() * 600, "text/plain", set()), "é" * 512 + "…")
+        self.assertIsNone(RequestProfiler._preview(b"", "text/plain", set()))
+
+    def recorded(self, *, body: bytes = b"", ctype: str = "application/json", res: Any = None, headers: dict[str, str] | None = None, error: str | None = None, queries: Any = None, path: str = "/save") -> dict[str, Any]:
+        from lyn.studio import RequestProfiler
+
+        profiler = RequestProfiler()
+        req = Request.build(method="POST", path=path, headers={"content-type": ctype, **(headers or {})}, body=body)
+        profiler.record_request(req, res, 1.0, queries=queries, error=error)
+        return profiler.entries()[0]
+
+    def test_no_form_of_a_secret_is_kept(self) -> None:
+        """Whatever the request sent as a password is taken out of the answer, the statements and the error, as each writes it."""
+        import html
+        from urllib.parse import quote, quote_plus
+
+        secret = 'hunter2-Zoë "x"'
+        forms = (secret, quote(secret, safe=""), quote_plus(secret), json.dumps(secret)[1:-1], html.escape(secret), json.dumps(secret, ensure_ascii=False)[1:-1])
+        for form in forms:
+            for kind in ("text/plain", "text/html", ""):
+                with self.subTest(form, kind=kind):
+                    e = self.recorded(body=json.dumps({"password": secret}).encode(), res=Response(form + " and more", status=200, headers={"content-type": kind}), error=f"ValueError: no {form}",
+                                      headers={"x-note": form}, queries=[{"sql": f"SELECT 1 /* {form} */", "bindings": [], "durationMs": 1.0}])  # fmt: skip
+                    self.assertNotIn("hunter2", json.dumps(e, ensure_ascii=False))
+                    self.assertEqual((e["error"], e["queries"][0]["sql"]), ("ValueError: no ••••••••", "SELECT 1 /* •••••••• */"))
+                    self.assertEqual(e["response"]["preview"], "•••••••• and more")
+
+    def test_numbers_sent_as_secrets(self) -> None:
+        e = self.recorded(body=b'{"otp": 123456, "pin_token": 12, "page": 7}', res=Response.json({"code": 123456, "page": 7, "n": 12}), queries=[{"sql": "SELECT 1 WHERE n = ? AND m = ?", "bindings": [123456, 7], "durationMs": 0}])
+        self.assertNotIn("123456", json.dumps(e))
+        self.assertEqual((e["params"]["body"]["page"], e["response"]["preview"], e["queries"][0]["bindings"]), (7, {"code": "••••••••", "page": 7, "n": 12}, ["••••••••", 7]))
+
+    def test_answers_that_say_secrets_of_their_own(self) -> None:
+        secret = "hunter2 &amp; x"
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"
+        for text, kind, wanted in (
+            ('{"token": "hunter2", "ok": true}', "text/plain", {"token": "••••••••", "ok": True}),
+            (f'[{{"note": "see {jwt}"}}]', "application/json", [{"note": "see ••••••••"}]),
+            ('{"token": "hunter2", "ok": tr', "text/plain", '{"token": ••••••••, "ok": tr'), ('{"a": 1, "tokens": ["one", "hunter2"', "text/plain", '{"a": 1, "tokens": [••••••••'), ('{"fn": "x", "args": ["me", "hunter2"', "", '{"fn": "x", "args": [••••••••'),
+            (f'<input type="hidden" name="csrf_token" value="{secret}"><meta name="api-key" content="{secret}"><b>Hi</b>', "text/html", '<input type="hidden" name="csrf_token" value="••••••••"><meta name="api-key" content="••••••••"><b>Hi</b>'),
+            (f'<input value="{secret}" type="hidden" name="_token"><input value="Ann" name="user">', "text/html", '<input value="••••••••" type="hidden" name="_token"><input value="Ann" name="user">'),
+            (f'<input name="user" value="Ann"><p title="{jwt}">', "text/html", '<input name="user" value="Ann"><p title="••••••••">'), ("email=a&api_key=hunter2&page=2", "text/plain", "email=a&api_key=••••••••&page=2"),
+            (f"key: {jwt} done", "", "key: •••••••• done"), ("x $2y$10$abcdefghijklmnopqrstuv y", "", "x •••••••• y"), (Auth.hash_password("x", iterations=1000), "text/plain", "••••••••"), ("redis://app:hunter2@h/", "text/plain", "redis://••••••••@h/"),
+            ('<a href="/x?token=hunter2&amp;page=2">x</a>', "text/html", '<a href="/x?token=••••••••&amp;page=2">x</a>'), ("1 + 1 = 2, a = b ☕", "text/plain", "1 + 1 = 2, a = b ☕"),
+            ('{"className": "Card", "n": 1.5}', "application/json", {"className": "Card", "n": 1.5}),
+        ):  # fmt: skip
+            with self.subTest(text[:60], kind=kind):
+                e = self.recorded(res=Response(text, status=200, headers={"content-type": kind}))
+                self.assertEqual(e["response"]["preview"], wanted)
+        # A field that is cut off by the profiler itself
+        e = self.recorded(res=Response("." * 480 + '<input type="hidden" name="csrf_token" value="hunter2-and-more">', status=200, headers={"content-type": "text/html"}))
+        self.assertNotIn("hunter", e["response"]["preview"])
+        e = self.recorded(res=Response("." * 470 + '<input value="hunter2-and-more-of-it" type="hidden" name="csrf_token">', status=200, headers={"content-type": "text/html"}))
+        self.assertNotIn("hunter", e["response"]["preview"])
+
+    def test_addresses_in_headers(self) -> None:
+        e = self.recorded(path="/reset?token=hunter2&page=2#x", headers={"referer": "http://localhost/reset?token=hunter2&page=2", "accept": "text/html;q=0.9"},
+                          res=Response("", status=302, headers={"location": "/next?page=2#access_token=hunter2&state=1", "link": "</a?api_key=hunter2>; rel=next"}))  # fmt: skip
+        self.assertNotIn("hunter2", json.dumps(e))
+        self.assertEqual((e["headers"]["referer"], e["headers"]["accept"]), ("http://localhost/reset?token=••••••••&page=2", "text/html;q=0.9"))
+        self.assertEqual((e["response"]["headers"]["location"], e["response"]["headers"]["link"]), ("/next?page=2#access_token=••••••••&state=1", "</a?api_key=••••••••>; rel=next"))
+
+    def test_long_statements_and_errors(self) -> None:
+        note = "… (cut at 100,000 characters)"
+        secret = "hunter2-Zoë"
+        for sql, kept in (("é" + "x" * 99_999,) * 2, ("é" + "x" * 100_000, "é" + "x" * 99_999 + note), ("😀" * 120_000, "😀" * 100_000 + note), ("x" * 99_990 + secret + " y" * 9, "x" * 99_990 + "••••••••" + " y" + note)):
+            with self.subTest(len(sql)):
+                e = self.recorded(body=json.dumps({"password": secret}).encode(), queries=[{"sql": sql, "bindings": [], "durationMs": 0}])
+                self.assertTrue(e["queries"][0]["sql"] == kept)
+        e = self.recorded(error="x" * 5000, queries=[{"sql": "SELECT 'redis://app:hunter2@h/', password = 'hunter2'", "bindings": [], "durationMs": 0}])
+        self.assertEqual((e["error"], e["queries"][0]["sql"]), ("x" * 1000 + "…", "SELECT 'redis://••••••••@h/', password = ••••••••"))
+
+    def test_a_request_with_many_and_long_queries(self) -> None:
+        """The profile holds the first 50 and the start of long values; it says how many there were."""
+        from lyn.db import record_queries, recorded_queries, stop_recording
+
+        Db.connect(":memory:").execute("CREATE TABLE f (a, b)")
+        token = record_queries()
+        try:
+            for n in range(60):
+                Db.connection().execute("INSERT INTO f (a, b) VALUES (?, ?)", ["x" * 1_000_000, b"y" * 1_000_000])
+            Db.connection().query("SELECT '" + "z" * 300_000 + "'")
+            found = recorded_queries()
+        finally:
+            stop_recording(token)
+        self.assertEqual((len(found), found.total, [len(v) for v in found[0]["bindings"]], found[0]["bindings"][1]), (50, 61, [2000, 15], "(1000000 bytes)"))
+        self.assertGreater(found.total_ms, sum(q["durationMs"] for q in found))
+        e = self.recorded(queries=found)
+        self.assertEqual((e["queryCount"], len(e["queries"]), e["totalSqlMs"], e["queries"][0]["bindings"][1]), (61, 50, round(found.total_ms, 2), "(1000000 bytes)"))
+        # A long secret is known by its start
+        long = "s" * 3000
+        token = record_queries()
+        try:
+            Db.connection().query("SELECT ?", [long])
+            Db.connection().query(f"SELECT 1 /* {long * 100} */")
+            found = recorded_queries()
+        finally:
+            stop_recording(token)
+        self.assertEqual(len(found[1]["sql"]), 200_000)
+        self.assertEqual(self.recorded(body=json.dumps({"password": long}).encode(), queries=found[:1])["queries"][0]["bindings"], ["••••••••"])
 
     def test_clearing_and_its_limit(self) -> None:
         st = Studio(self.site)

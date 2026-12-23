@@ -16,6 +16,7 @@ import weakref
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import quote, urlsplit
 
+from .. import error_details
 from .._json import dumps as json_dumps
 from .._net import parse_ip, rate_limit_address
 from ..activity_store import ActivityStore
@@ -29,7 +30,7 @@ from ..middleware import Middleware, middleware_of, user_after
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
 from ..runtime.raw_html import RawHtml
-from ..runtime.server_registry import check_auth, check_permissions, coerce_argument, parse_annotation, public_error
+from ..runtime.server_registry import check_auth, check_permissions, coerce_argument, parse_annotation
 from ..service import SIG_HEADER, Service
 from ..storage import Storage
 from ..studio import RequestProfiler, Studio
@@ -402,7 +403,7 @@ class App:
                     ms,
                     queries=queries,
                     route=self._profile_route(req),
-                    error=self._profile_error(res),
+                    error=self._profile_error(req, res),
                     user=user,
                     impersonating=impersonating,
                     param_names=self._rpc_param_names,
@@ -428,8 +429,9 @@ class App:
             return {"kind": "page", "pattern": page[0].pattern, "handler": page[0].comp_def.name, "params": page[1]}
         return None
 
-    @staticmethod
-    def _profile_error(res: Response) -> str | None:
+    def _profile_error(self, req: Request, res: Response) -> str | None:
+        if req.unexpected_error is not None:  # whoever got the answer: Studio is the developer's
+            return error_details.text(req.unexpected_error, self.project.config.root)
         if res.status < 500:
             return None
         try:
@@ -504,48 +506,30 @@ class App:
             return True
         return "text/html" in accept or req.header("x-lyn-navigate") == "1"
 
-    def _error_html(self, exc: BaseException) -> Response:
-        """HTML 500 error page formatted for browsers and `hmr.js`'s compile-error overlay."""
+    def _error_html(self, req: Request, exc: BaseException) -> Response:
+        """The HTML 500 page, which `hmr.js` shows over the page that is open. (error_details: who may read what)"""
         log.error("Lyn request failed", exc_info=exc)
-        if self.project.config.debug_enabled():
-            kind = "Compile error" if isinstance(exc, CompileError) else type(exc).__name__
-            detail = f"{kind}: {exc}"
-        else:
-            detail = "Internal Server Error"
-        body = (
-            "<!DOCTYPE html>\n"
-            '<html lang="en">\n'
-            "<head>\n"
-            '<meta charset="utf-8">\n'
-            "<title>Lyn error</title>\n"
-            "</head>\n"
-            "<body>\n"
-            '<pre style="white-space:pre-wrap;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;'
-            'padding:1.5rem;color:#b91c1c">'
-            f"{RawHtml.escape(detail)}"
-            "</pre>\n"
-            "</body>\n"
-            "</html>\n"
-        )
+        req.unexpected_error = exc
+        body = error_details.page(exc, self.project.config, req)
         return Response.html(body, status=500, headers={"cache-control": "no-store"})
 
-    def _page_error(self, exc: BaseException) -> Response:
+    def _page_error(self, req: Request, exc: BaseException) -> Response:
         """The HTML answer when rendering a page raises: an RpcError's own status and message (they are meant for
-        the client), else the 500 page (details only in debug mode, always escaped)."""
+        the client), else the 500 page."""
         if isinstance(exc, RpcError):
             body = (
                 '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Lyn error</title>\n</head>\n'
                 f"<body>\n<p>{RawHtml.escape(str(exc))}</p>\n</body>\n</html>\n"
             )
             return Response.html(body, status=exc.status, headers={"cache-control": "no-store"})
-        return self._error_html(exc)
+        return self._error_html(req, exc)
 
     def _error_response(self, req: Request, exc: BaseException) -> Response:
         if self._wants_html_error(req, exc):
-            return self._error_html(exc)
-        return self._error_json(exc)
+            return self._error_html(req, exc)
+        return self._error_json(exc, req)
 
-    def _error_json(self, exc: BaseException) -> Response:
+    def _error_json(self, exc: BaseException, req: Request | None = None) -> Response:
         """The JSON answer for an exception: its own message for errors meant for the client, a generic one else."""
         no_store = {"cache-control": "no-store"}
         if isinstance(exc, ValidationError):
@@ -556,8 +540,9 @@ class App:
                 headers["retry-after"] = str(exc.retry_after)
             return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=exc.status, headers=headers)
         log.error("Lyn request failed", exc_info=exc)
-        msg = public_error(exc, debug=self.project.config.debug_enabled())
-        return Response.json({"ok": False, "error": msg}, status=500, headers=no_store)
+        if req is not None:
+            req.unexpected_error = exc
+        return Response.json({"ok": False, **error_details.fields(exc, self.project.config, req)}, status=500, headers=no_store)
 
     def _route_request(self, req: Request) -> Response:
         try:
@@ -679,7 +664,9 @@ class App:
         res = self.project.render_page_route(route, request_path=req.path, request=req)
         return Response.html(res["html"], status=404)
 
-    def _resolve_user(self, req: Request) -> Any:
+    def _resolve_user(self, req: Request, *, called: bool = False) -> Any:
+        """Who makes the request. `called`: it is for an endpoint or a server function, which the Admin Console calls for
+        whoever is signed in to it. On the app's own pages that person is nobody: the console's session isn't the app's."""
         user = req.user
         if user is None and self.project.config.auth_resolver is not None:
             user = self.project.config.auth_resolver(req)
@@ -689,13 +676,9 @@ class App:
             self.project.boot()  # the bootstrap sets the secret and connects the database the user is in
             user = Auth.user_from_request(req)
         if user is None:
-            adm_tok = req.cookies.get("_lyn_admin_session")
-            if adm_tok:
-                from ..admin_panel import AdminPanel
-
+            if called and self._admin is not None and self._admin.made_by_console(req):
                 self.project.boot()  # it looks the account up, and the bootstrap connects the database
-                quick = self._admin is not None and self._admin._is_local_dev_quick_login_allowed(req)
-                user = AdminPanel.decode_session(adm_tok, quick=quick)
+                user = self._admin.session_user(req)
         if user is None:
             user = Auth.user()
         if req.user is None and user is not None:
@@ -736,7 +719,7 @@ class App:
         if not isinstance(payload, dict):
             return Response.json({"ok": False, "error": "Invalid JSON payload"}, status=400)
 
-        user = self._resolve_user(req)
+        user = self._resolve_user(req, called=True)
         tok = Auth.push_request_user(user)
         try:
             result = self.project.server_registry.dispatch(payload, request=req, user=user)
@@ -853,7 +836,7 @@ class App:
         if req.method in UNSAFE_METHODS and req.media_type in SIMPLE_BODY_TYPES and is_cross_site(req):
             return Response.json({"ok": False, "error": "Cross-site request refused"}, status=403)
 
-        user = self._resolve_user(req)
+        user = self._resolve_user(req, called=True)
         fn = getattr(route.mod, route.fn_def.name)
         tok = Auth.push_request_user(user)
         try:
@@ -977,7 +960,7 @@ class App:
             if expects_json:
                 raise
             # A page is HTML, whatever the client accepts (curl sends */*): the error page, not JSON
-            return self._page_error(exc)
+            return self._page_error(req, exc)
         if rendered.get("redirect"):
             return Response.redirect(
                 rendered["redirect"], status=rendered["status"], allow_external=bool(rendered.get("allow_external"))

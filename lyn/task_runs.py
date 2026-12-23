@@ -51,7 +51,6 @@ def listing(store: ActivityStore) -> list[dict[str, Any]]:
     for index, (task, key) in enumerate(zip(tasks, store.task_keys(tasks))):
         problem = following = None
         try:
-            Schedule._check(task.name, task.expression)
             following = next(iter(Schedule.next_runs(task)), None)
         except Exception as exc:
             problem = _masking.message(exc) or type(exc).__name__
@@ -93,7 +92,7 @@ def run_now(root: str, wanted: str, wait: float = WAIT) -> dict[str, Any]:
     try:
         folder = private_temp("task-runs")
         _remove_old(folder)
-        path = os.path.join(folder, secrets.token_hex(12) + ".json")
+        path = os.path.join(folder, f"{os.getpid()}-{secrets.token_hex(12)}.json")
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE), "w", encoding="utf-8") as fh:
             json.dump({"id": wanted}, fh)
         env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (PACKAGE_ROOT, os.environ.get("PYTHONPATH", "")) if p)}
@@ -111,7 +110,10 @@ def run_now(root: str, wanted: str, wait: float = WAIT) -> dict[str, Any]:
     except subprocess.TimeoutExpired:
         threading.Thread(target=_see_it_end, args=(process, path), name="lyn-task-run", daemon=True).start()
         return {"ok": True, "status": "running", "durationMs": None, "error": None}
+    there = os.path.exists(path)
     result = _taken_back(path)
+    if "status" not in result and not there:
+        return _failed("The task's result is gone: did the task remove temporary files that aren't its own?")
     if "status" in result:
         return {"ok": result["status"] == "ran", **{k: result.get(k) for k in ("status", "durationMs", "error")}}
     if code >= 0:
@@ -124,10 +126,25 @@ def _remove_old(folder: str) -> None:
     for name in os.listdir(folder):
         path = os.path.join(folder, name)
         try:
-            if name.endswith((".json", ".lock")) and os.path.getmtime(path) < time.time() - 7 * 86_400:
+            age = time.time() - os.path.getmtime(path)
+            if name.endswith((".json", ".lock")) and (age > 7 * 86_400 or (age > 60 and not _is_waited_for(name))):
                 _remove(path)
         except OSError:
             pass  # another process has removed it just now
+
+
+def _is_waited_for(name: str) -> bool:
+    """Whether the server that made this request (its process id begins the name) is still there."""
+    pid = name.partition("-")[0]
+    if name.endswith(".lock") or not pid.isdecimal() or os.name == "nt":  # (os.kill() ends a process on Windows)
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except OSError:
+        pass  # another account's: the number was given again
+    return True
 
 
 def _signal(number: int) -> str:
@@ -147,13 +164,12 @@ def _taken_back(path: str) -> dict[str, Any]:
     goes too: the cache would keep it for a day."""
     result = _read(path)
     _remove(path)
-    lock = result.get("lock")
+    lock, mark = result.get("lock"), result.get("mark")
     if "status" not in result and isinstance(lock, str):
         from .cache import Cache
 
         try:
-            if not isinstance(Cache.store(), Cache.MemoryStore):  # (that one was the process's own)
-                Cache.forget(lock)
+            Cache.forget_if(lock, mark)  # (only that run's: it may have ended by itself, and be another one's now)
         except Exception:
             log.exception("the lock %s of a task whose process died can't be given back", lock)
     return result
@@ -175,8 +191,9 @@ def child(root: str, path: str) -> None:
             _answer(path, {"status": "skipped", "durationMs": None, "error": STILL_RUNNING})
             return
         try:
-            result = Schedule.run_task(task, datetime.now(), locked=lambda: _answer(path, {"lock": Schedule.lock_name(task)}))
-            _roll_back()
+            result = Schedule.run_task(
+                task, datetime.now(), locked=lambda name, mark: _answer(path, {"lock": name, "mark": mark}), release=lambda: unlock(fd)
+            )
             if result["status"] == "skipped":
                 result["error"] = STILL_RUNNING
             elif result["status"] == "failed":
@@ -186,18 +203,6 @@ def child(root: str, path: str) -> None:
             unlock(fd)
     finally:
         os.close(fd)
-
-
-def _roll_back() -> None:
-    """Ends the transactions the task left open: what isn't committed didn't happen."""
-    from .db import Db
-
-    for conn in list(Db._connections.values()):
-        try:
-            if conn.in_transaction():
-                conn.execute("ROLLBACK")
-        except Exception:
-            log.exception("a transaction that a task left open can't be rolled back")
 
 
 def _read(path: str) -> dict[str, Any]:

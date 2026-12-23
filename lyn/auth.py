@@ -264,6 +264,13 @@ class Auth:
         return user
 
     @classmethod
+    def id_of(cls, user: Any) -> Any:
+        """The key of a user: the column configure(id_column=) names, whatever else the table calls `id`."""
+        if isinstance(user, dict):
+            return user[cls._id_column] if cls._id_column in user else user.get("id")
+        return getattr(user, cls._id_column, getattr(user, "id", None))
+
+    @classmethod
     def public_user(cls, user: Any) -> Any:
         """A user dict without its password columns; anything else as it is."""
         if not isinstance(user, dict):
@@ -529,6 +536,7 @@ class Auth:
         try:
             row = Db.table(cls._table).where(column, value).first()
         except Exception:
+            Db.has_table(cls._table)  # (raises as well when it is the database that can't be reached)
             return None  # no such column, or (PostgreSQL) not a value of its type
         return cls.public_user(dict(row)) if row is not None else None
 
@@ -540,11 +548,11 @@ class Auth:
             return []
         from .table_reader import any_text
 
-        try:
-            with any_text(Db.connection()):
-                rows = Db.table(cls._table).order_by(cls._id_column, "asc").limit(int(limit)).get()
-        except Exception:
-            return []
+        with any_text(Db.connection()):
+            found = Db.table(cls._table).limit(int(limit))
+            if any(c["name"] == cls._id_column for c in Db.columns(cls._table)):
+                found = found.order_by(cls._id_column, "asc")
+            rows = found.get()
         out: list[dict[str, Any]] = []
         for row in rows:
             clean = dict(row)

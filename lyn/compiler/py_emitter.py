@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import re
-import textwrap
+import tokenize
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,7 +24,14 @@ from .jsx_ast import (
     TextNode,
 )
 
-JSX_PLACEHOLDER_RE = re.compile(r"\(__lyn_jsx__\((\d+)\)\s*\)")
+# The end of a line inside a statement, until lay_out(): it belongs to an expression in brackets or to a text, so that the
+# lines after it are never indented
+_NL = "\ufdd0"
+# The line of the .lynpy file that what follows is on, in brackets: lay_out() puts it there
+_AT = "\ufdd1"
+_PLACE_RE = re.compile(f"({_NL}|{_AT}\\d+{_AT})")
+
+JSX_PLACEHOLDER_RE = re.compile(rf"\(__lyn_jsx__\((\d+)\)([\s{_NL}]*)\)")
 EVENT_ATTR_RE = re.compile(r"^on([A-Z].*)$")
 LYN_DECORATORS = frozenset({"route", "auth", "rate_limit", "service"})
 
@@ -54,6 +62,59 @@ def line_table(python_code: str) -> list[tuple[int, tuple[int, int] | None]]:
         else:
             table.append((min(base + (i - start), max(end, base)), (base, max(end, base))))
     return table
+
+
+def lay_out(code: str) -> str:
+    """Generated code with the ends of lines inside its statements, and every expression of the markup on its own line of the
+    .lynpy file: a traceback names that line, and not the first one of the statement."""
+    out: list[str] = []
+    current = 1
+    for text in code.split("\n"):
+        mark = _LINE_MARK_RE.match(text)
+        if mark:
+            current = int(mark.group(1))
+            out.append(text)
+            continue
+        if _NL in text or _AT in text:
+            pieces = _PLACE_RE.split(text)
+            for i in range(1, len(pieces), 2):
+                wanted = current + 1 if pieces[i] == _NL else int(pieces[i][1:-1])
+                pieces[i] = "\n" * max(0, wanted - current)
+                current = max(current, wanted)
+            text = "".join(pieces)
+        out.append(text)
+        current += 1
+    return "\n".join(out)
+
+
+def _inside(code: str) -> str:
+    """The code of an expression, whose lines all belong to one statement."""
+    return code.replace("\n", _NL)
+
+
+def _place(line: int) -> str:
+    return f"{_AT}{line}{_AT}"
+
+
+def _indented(code: str, by: str = "    ") -> str:
+    return "\n".join(by + line if line.strip() else line for line in code.split("\n"))
+
+
+def _continued_lines(source: str) -> set[int]:
+    """The lines that go on with a statement begun on a line before: inside brackets or a text, or after a backslash."""
+    found: set[int] = set()
+    start: int | None = None
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.NEWLINE:
+                if start is not None:
+                    found.update(range(start + 1, token.start[0] + 1))
+                start = None
+            elif start is None and token.type not in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
+                start = token.start[0]
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return found
 
 
 def compile_module(python_code: str, filename: str) -> Any:
@@ -225,7 +286,7 @@ class PyEmitResult:
 
     def finish(self) -> str:
         """The module, once the browser code is compiled (see finish_component)."""
-        return "\n".join(code if name is None else finish_component(code, self.island_plans[name]) for name, code in self.parts)
+        return lay_out("\n".join(code if name is None else finish_component(code, self.island_plans[name]) for name, code in self.parts))
 
 
 class PyEmitter:
@@ -234,6 +295,7 @@ class PyEmitter:
         self._module_name = module_name
         self._jsx_nodes = analysis.jsx_nodes
         self._py_src = analysis.python_source
+        self._continued = _continued_lines(self._py_src)
         self._island_plans: dict[str, IslandPlan] = {}
         self._el_counter = 0
         self._text_counter = 0
@@ -279,17 +341,21 @@ class PyEmitter:
                 parts.append((item.name if item.is_interactive else None, self._emit_component(item)))
             parts.append((None, ""))
 
-        return PyEmitResult("\n".join(code for _, code in parts), self._island_plans, parts)
+        return PyEmitResult(lay_out("\n".join(code for _, code in parts)), self._island_plans, parts)
 
     def _slice(self, node: ast.AST | None) -> str:
         if node is None:
             return ""
         seg = ast.get_source_segment(self._py_src, node)
         if seg is not None:
-            col = getattr(node, "col_offset", 0) or 0
-            if col > 0 and "\n" in seg:
-                return textwrap.dedent((" " * col) + seg)
-            return seg
+            first, *rest = seg.split("\n")
+            line, col = getattr(node, "lineno", 1), getattr(node, "col_offset", 0) or 0
+            for i, text in enumerate(rest, start=1):
+                if line + i in self._continued:
+                    first += _NL + text
+                else:
+                    first += "\n" + (text[col:] if not text[:col].strip() else text.lstrip())
+            return first
         # (made by the compiler, so without a source of its own)
         return re.sub(r"__lyn_jsx__\(\d+\)", lambda m: f"({m.group(0)})", ast.unparse(node))
 
@@ -313,7 +379,7 @@ class PyEmitter:
         body_lines: list[str] = []
         for stmt in fn.ast_node.body:
             code = self._replace_jsx_in_python(self._slice(stmt), None)
-            body_lines.append(textwrap.indent(line_mark(stmt) + "\n" + code, "    "))
+            body_lines.append(_indented(line_mark(stmt) + "\n" + code))
         if not body_lines:
             body_lines.append("    pass")
         parts.extend(body_lines)
@@ -367,7 +433,7 @@ class PyEmitter:
         if not compiled:
             compiled.append("return __LynRawHtml('')")
 
-        body_str = "\n".join(textwrap.indent(chunk, "    ") for chunk in compiled if chunk)
+        body_str = "\n".join(_indented(chunk) for chunk in compiled if chunk)
         dec_lines: list[str] = []
         for dec in comp.ast_node.decorator_list:
             dec_name = None
@@ -414,7 +480,7 @@ class PyEmitter:
         ):
             spec = next((cs for cs in comp.call_specs if cs.line == stmt.lineno), None)
             if spec is not None:
-                init_code = spec.options["initial"]["code"] if "initial" in spec.options else "None"
+                init_code = _inside(spec.options["initial"]["code"]) if "initial" in spec.options else "None"
                 lines = [f"__lyn_call_init = ({init_code})"]
                 if "data" in spec.vars:
                     v = spec.vars["data"]
@@ -464,12 +530,12 @@ class PyEmitter:
             if fname == "state":
                 sv = next((s for s in comp.state_vars if s.name == vname), None)
                 if sv is not None:
-                    return f"{vname} = ({sv.init_code})\n__lyn_state[{vname!r}] = {vname}"
+                    return f"{vname} = ({_inside(sv.init_code)})\n__lyn_state[{vname!r}] = {vname}"
             elif fname == "context":
                 cv = next((c for c in comp.context_vars if c.name == vname), None)
                 if cv is not None:
                     return (
-                        f"{vname} = __LynContextStore.read({cv.key_code}, {cv.default_code})\n"
+                        f"{vname} = __LynContextStore.read({_inside(cv.key_code)}, {_inside(cv.default_code)})\n"
                         f"__lyn_state[{vname!r}] = {vname}"
                     )
             elif fname == "live":
@@ -479,14 +545,14 @@ class PyEmitter:
                     if lv.channel_code is not None:
                         return "\n".join(
                             [
-                                f"{vname} = ({lv.init_code})",
+                                f"{vname} = ({_inside(lv.init_code)})",
                                 f"__lyn_state[{vname!r}] = {vname}",
-                                f"__lyn_live[{vname!r}] = __LynLiveHub.subscription_meta({lv.channel_code}, rpc={rpc_name!r}, args={rpc_args})",
+                                f"__lyn_live[{vname!r}] = __LynLiveHub.subscription_meta({_inside(lv.channel_code)}, rpc={rpc_name!r}, args={rpc_args})",
                             ]
                         )
                     return "\n".join(
                         [
-                            f"{vname}, __lyn_auto_ch = __LynLiveHub.track_channels(lambda: ({lv.init_code}))",
+                            f"{vname}, __lyn_auto_ch = __LynLiveHub.track_channels(lambda: ({_inside(lv.init_code)}))",
                             f"__lyn_state[{vname!r}] = {vname}",
                             f"__lyn_live[{vname!r}] = __LynLiveHub.subscription_meta(__lyn_auto_ch, rpc={rpc_name!r}, args={rpc_args})",
                         ]
@@ -499,7 +565,9 @@ class PyEmitter:
             if mutated:
                 header, sep, rest = src.partition("\n")
                 nonlocal_stmt = f"    nonlocal {', '.join(sorted(mutated))}"
-                return f"{header}\n{nonlocal_stmt}\n{rest}" if sep else src
+                body_line = stmt.lineno + header.count(_NL) + 1
+                mark = f"    # lyn:line={body_line}:{max(body_line, stmt.end_lineno or 0)}"
+                return f"{header}\n{nonlocal_stmt}\n{mark}\n{rest}" if sep else src
             return src
 
         # 4. `return <jsx>`
@@ -522,7 +590,7 @@ class PyEmitter:
             self._binding["guard"] = self._flow.shown_when(stmt)
             if plan is not None and isinstance(stmt, (ast.Assign, ast.Expr)):
                 plan.locals.append(id(stmt))
-                mark = f"{_LOCAL_MARK}{len(plan.locals) - 1}\n"
+                mark = f"{_LOCAL_MARK}{len(plan.locals) - 1}\n{line_mark(stmt)}\n"
             if id(stmt) in self._flow.promoted:
                 plan = None  # the browser renders this markup itself
         return mark + self._replace_jsx_in_python(self._slice(stmt), plan, is_root=False)
@@ -553,7 +621,7 @@ class PyEmitter:
                 f"__LynRawHtml('<!--pe:b:{slot}-->' + {html} + '<!--/pe:b:{slot}-->')", comp, plan, contents=True
             )
         mark = flow.marks.get(id(stmt))
-        reached = f"{_REACHED_MARK}{mark.id}\n" if mark is not None else ""
+        reached = f"{_REACHED_MARK}{mark.id}\n{line_mark(stmt)}\n" if mark is not None and stmt is not None else ""
         if value is None:
             return f"{reached}return __LynRawHtml('')"
         self._enter(stmt)  # type: ignore[arg-type]
@@ -570,11 +638,11 @@ class PyEmitter:
     ) -> str:
         def body(stmts: list[ast.stmt]) -> str:
             chunks = [line_mark(s) + "\n" + self._emit_component_stmt(s, comp, plan, state_var_names) for s in stmts]
-            return textwrap.indent("\n".join(chunks), "    ")
+            return _indented("\n".join(chunks))
 
         lines: list[str] = [f"if {self._emit_test(if_node, plan)}:", body(if_node.body)]
         if len(if_node.orelse) == 1 and isinstance(if_node.orelse[0], ast.If):
-            lines.append("el" + self._emit_if(if_node.orelse[0], comp, plan, state_var_names))
+            lines.append(line_mark(if_node.orelse[0]) + "\nel" + self._emit_if(if_node.orelse[0], comp, plan, state_var_names))
         elif if_node.orelse:
             lines.extend(["else:", body(if_node.orelse)])
         return "\n".join(lines)
@@ -600,7 +668,12 @@ class PyEmitter:
         return f"__LYN_TEST_{len(plan.tests) - 1}__"
 
     def _source(self, node: ast.AST) -> str:
-        return self._replace_jsx_in_python(self._slice(node), None)
+        code = self._replace_jsx_in_python(self._slice(node), None)
+        return f"({code})" if _NL in code else code  # (its brackets aren't part of an expression: `if (a and⏎b):`)
+
+    def _expression(self, code: str, line: int) -> str:
+        """The code of an expression in the markup, for a place inside brackets."""
+        return _place(line) + self._replace_jsx_in_python(_inside(code), None)
 
     def _emit_compound(
         self, stmt: ast.stmt, comp: ComponentDef, plan: IslandPlan | None, state_var_names: set[str]
@@ -615,7 +688,7 @@ class PyEmitter:
                 else:
                     code = self._emit_component_stmt(s, comp, plan, state_var_names)
                 chunks.append(line_mark(s) + "\n" + code)
-            return textwrap.indent("\n".join(chunks), indent)
+            return _indented("\n".join(chunks), indent)
 
         def header(node: ast.AST) -> str:
             """The statement's first line: the statement without its blocks."""
@@ -701,7 +774,7 @@ class PyEmitter:
                     ")",
                 ]
             )
-        return f"return __LynRawHtml.wrap({rendered_expr})"
+        return f"return __LynRawHtml.wrap(({rendered_expr}))"
 
     def _compile_python_expr_with_jsx(
         self, node: ast.expr, comp: ComponentDef, plan: IslandPlan | None, is_root: bool = False
@@ -720,7 +793,9 @@ class PyEmitter:
     def _replace_jsx_in_python(self, code: str, plan: IslandPlan | None, is_root: bool = False) -> str:
         def repl(match: re.Match[str]) -> str:
             jid = int(match.group(1))
-            return f"({self._emit_jsx_python(self._jsx_nodes[jid], plan, is_root=is_root)})"
+            node = self._jsx_nodes[jid]
+            last = node.line + len(re.findall(rf"[\n{_NL}]", match.group(2)))
+            return f"({self._emit_jsx_python(node, plan, is_root=is_root)}{_place(last)})"
 
         return JSX_PLACEHOLDER_RE.sub(repl, code)
 
@@ -752,7 +827,7 @@ class PyEmitter:
                 if attr.kind == "string":
                     perm_cond = f"is_allowed({attr.value!r})"
                 elif attr.kind == "expr":
-                    perm_val = self._replace_jsx_in_python(attr.value, None)
+                    perm_val = self._expression(attr.value, attr.code_line)
                     perm_cond = f"is_allowed(str({perm_val}))"
                 break
 
@@ -785,7 +860,7 @@ class PyEmitter:
                 raw_html_expr = (
                     json.dumps(attr.value)
                     if attr.kind == "string"
-                    else f"({self._replace_jsx_in_python(attr.value, None)})"
+                    else f"({self._expression(attr.value, attr.code_line)})"
                 )
                 continue
 
@@ -812,7 +887,7 @@ class PyEmitter:
                         if el_id is None:
                             el_id = self._next_el_id()
                         plan.attrs.append({"el": el_id, "attr": "value", "code": attr.value, "line": attr.line, **self._binding})
-                    textarea_value = f"({self._replace_jsx_in_python(attr.value, None)})"
+                    textarea_value = f"({self._expression(attr.value, attr.code_line)})"
                 else:
                     textarea_value = json.dumps(attr.value if attr.kind == "string" else "")
                 continue
@@ -826,7 +901,7 @@ class PyEmitter:
                     if el_id is None:
                         el_id = self._next_el_id()
                     plan.attrs.append({"el": el_id, "attr": attr.name, "code": attr.value, "line": attr.line, **self._binding})
-                py_val = self._replace_jsx_in_python(attr.value, None)
+                py_val = self._expression(attr.value, attr.code_line)
                 attr_parts.append(f"__LynRawHtml.attr({html_name!r}, ({py_val}))")
 
         if el_id is not None:
@@ -866,18 +941,18 @@ class PyEmitter:
             slot = self._next_block_id()
             plan.blocks.append({"slot": slot, "code": code, "line": expr_node.line, **self._binding})  # type: ignore[union-attr]
             plan.component.uses_blocks = True  # type: ignore[union-attr]
-            ssr_expr = self._replace_jsx_in_python(code, None)
+            ssr_expr = self._expression(code, expr_node.code_line)
             return (
                 f"__LynRawHtml('<!--pe:b:{slot}-->' + __LynRawHtml.render_value({ssr_expr}) + '<!--/pe:b:{slot}-->')"
             )
         if reactive:
             slot = self._next_text_id()
             plan.texts.append({"slot": slot, "code": code, "line": expr_node.line, **self._binding})  # type: ignore[union-attr]
-            ssr_expr = self._replace_jsx_in_python(code, None)
+            ssr_expr = self._expression(code, expr_node.code_line)
             # The closing marker keeps static text after the value out of the value's text node.
             return f"__LynRawHtml('<!--pe:t:{slot}-->' + __LynRawHtml.render_value({ssr_expr}) + '<!--/pe:t:{slot}-->')"
 
-        ssr_expr = self._replace_jsx_in_python(code, None)
+        ssr_expr = self._expression(code, expr_node.code_line)
         return f"__LynRawHtml(__LynRawHtml.render_value({ssr_expr}))"
 
     def _emit_component_tag_python(self, comp_node: ComponentNode, plan: IslandPlan | None) -> str:
@@ -903,14 +978,14 @@ class PyEmitter:
                 if a.kind == "string":
                     perm_arg = json.dumps(a.value)
                 elif a.kind == "expr":
-                    perm_arg = f"({self._replace_jsx_in_python(a.value, None)})"
+                    perm_arg = f"({self._expression(a.value, a.code_line)})"
                 continue
             if a.kind == "string":
                 val_py = json.dumps(a.value)
             elif a.kind == "bool":
                 val_py = "True"
             else:
-                val_py = f"({self._replace_jsx_in_python(a.value, None)})"
+                val_py = f"({self._expression(a.value, a.code_line)})"
             items.append(f"{a.name!r}: {val_py}")
 
         if comp_node.children:
@@ -918,7 +993,7 @@ class PyEmitter:
             items.append(f"'children': __LynRawHtml.join([{', '.join(kids)}])")
 
         perm_kw = f", permission={perm_arg}" if perm_arg is not None else ""
-        return f"__LynCtx.call_component({comp_node.name!r}, globals(), {{{', '.join(items)}}}{perm_kw})"
+        return f"__LynCtx.call_component({_place(comp_node.line)}{comp_node.name!r}, globals(), {{{', '.join(items)}}}{perm_kw})"
 
     def _handler_binding(self) -> dict[str, Any]:
         """(a handler runs later, so it reads the locals as the component left them)"""
@@ -1014,11 +1089,12 @@ class PyEmitter:
         kwonly_started = False
         has_rest = False
         for p in params:
-            ann = f": {p.annotation}" if p.annotation else ""
+            ann = f": {_inside(p.annotation)}" if p.annotation else ""
+            default = _inside(p.default_code or "")
             if p.kind == "req":
                 parts.append(f"{p.name}{ann}")
             elif p.kind == "opt":
-                parts.append(f"{p.name}{ann}={p.default_code}")
+                parts.append(f"{p.name}{ann}={default}")
             elif p.kind == "rest":
                 has_rest = True
                 parts.append(f"*{p.name}")
@@ -1031,7 +1107,7 @@ class PyEmitter:
                 if not kwonly_started and not has_rest:
                     parts.append("*")
                     kwonly_started = True
-                parts.append(f"{p.name}{ann}={p.default_code}")
+                parts.append(f"{p.name}{ann}={default}")
             elif p.kind == "keyrest":
                 parts.append(f"**{p.name}")
         return ", ".join(parts)

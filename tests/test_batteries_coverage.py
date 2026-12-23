@@ -338,8 +338,8 @@ class AuthCoverageTest(unittest.TestCase):
         self.assertEqual(Auth.impersonatable_accounts(), [])
         Db.connect(":memory:")
         Db.connection().execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)")
-        with patch.object(Db, "table", side_effect=RuntimeError("boom")):
-            self.assertEqual(Auth.impersonatable_accounts(), [])
+        with patch.object(Db, "table", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+            Auth.impersonatable_accounts()
 
         # _clear_permissions_cache error swallowed
         with patch("lyn.permissions.Permissions.clear_cache", side_effect=RuntimeError("boom")):

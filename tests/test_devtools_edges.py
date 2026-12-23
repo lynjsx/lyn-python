@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from devtools_base import PASSWORD, DevtoolsCase, Studio, call
+from devtools_base import PASSWORD, DevtoolsCase, Studio, call, data
 from test_devtools_studio import StudioCase
 from lyn import App, Auth, Config, Db, Project, Queue
 from lyn import studio as studio_module
@@ -274,8 +274,9 @@ class RequestEdgesTest(StudioCase):
     def test_accounts_that_cannot_be_read(self) -> None:
         Db.connect(":memory:").execute("CREATE TABLE users (name TEXT)")
         st = self.studio()
-        with patch.object(Auth, "impersonatable_accounts", side_effect=RuntimeError("x")):
-            self.assertEqual(st.get("impersonation")["accounts"], [])
+        with patch.object(Auth, "impersonatable_accounts", side_effect=RuntimeError("the disk is gone")):
+            res = st.ask("GET", "impersonation")
+            self.assertEqual((res.status, data(res)["error"]), (500, "the disk is gone"))
 
     def test_hsts(self) -> None:
         for value, header in ((True, "max-age=31536000"), ("max-age=60", "max-age=60"), (False, None), (None, None)):

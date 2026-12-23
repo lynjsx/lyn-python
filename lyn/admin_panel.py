@@ -33,7 +33,7 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from . import _masking
+from . import _masking, error_details
 from ._net import host_name, is_local_host, is_local_visitor, is_loopback, rate_limit_address, remote_header
 from .admin import Admin
 from .auth import Auth
@@ -47,7 +47,6 @@ from .http.uploaded_file import UploadedFile
 from .permissions import Permissions
 from .port_info import ADMIN_FEATURES, admin_docs, admin_text, fill, framework, json_for_script, read_ui_file
 from .runtime.server_registry import check_auth, check_permissions, declared_guards, finite_float, user_can
-from .table_reader import any_text
 
 # A parameter's type in the words the page knows: it converts what is typed, or a CSV's cells, by it
 _VALUE_TYPES = {"int": "int", "float": "float", "bool": "bool", "str": "string", "list": "array", "dict": "array"}
@@ -371,6 +370,22 @@ class AdminPanel:
         return path == self.prefix or path.startswith(self.prefix + "/")
 
     def handle(self, request: Request) -> Response:
+        try:
+            return self._handle(request)
+        except RpcError:
+            raise  # what it says is for the visitor
+        except Exception as exc:
+            # Such as a database that is down: whether the console has a sign-in isn't known then, so nobody gets in
+            if not request.path.startswith(self.prefix + "/api/"):
+                raise  # the app's own error page
+            return self._with_security_headers(self._unexpected(request, exc))
+
+    def _unexpected(self, request: Request, exc: Exception, **more: Any) -> Response:
+        log.error("Lyn Admin request failed", exc_info=exc)
+        request.unexpected_error = exc
+        return Response.json({"ok": False, **error_details.fields(exc, self.project.config, request), **more}, status=500)
+
+    def _handle(self, request: Request) -> Response:
         sub = request.path[len(self.prefix) :]
         is_api = sub.startswith("/api/")
 
@@ -497,6 +512,10 @@ class AdminPanel:
                 )
 
         # 3. Admin-only plain .lynpy functions (not endpoints and not called from browser JSX, explicitly @admin)
+        named: dict[str, set[str]] = {}
+        for entry in self.project.all_functions():
+            if getattr(getattr(entry["mod"], entry["fn_def"].name, None), "_lyn_admin", None) is not None:
+                named.setdefault(entry["fn_def"].name, set()).add(entry["file"])
         for entry in self.project.all_functions():
             fn_def = entry["fn_def"]
             if (entry["file"], fn_def.name) in seen_fn_keys:
@@ -513,6 +532,8 @@ class AdminPanel:
                 kind="admin_rpc",
                 file_path=entry["file"],
                 endpoint=None,
+                # Of functions with one name in several files, each has its file's in its id
+                in_file=len(named[fn_def.name]) > 1,
             )
             if built is not None:
                 register_item(
@@ -551,7 +572,7 @@ class AdminPanel:
                 name = reg["name"] if reg else item["group"]
                 group_map[key] = {
                     "name": name,
-                    "slug": self._slugify(name),
+                    "slug": "",
                     "icon": reg["icon"] if reg else "",
                     "order": reg["order"] if reg else (item["groupOrder"] if item["groupOrder"] is not None else item["order"]),
                     "description": reg["description"] if reg else "",
@@ -567,6 +588,19 @@ class AdminPanel:
 
         groups = list(group_map.values())
         groups.sort(key=lambda g: (int(g["order"]), str(g["name"]).lower()))
+        # Two groups never share a tab, and none takes the place of the console's own: "R&D" and "R D", or two names
+        # without a Latin letter, would come to the same slug
+        taken = {"overview", "rbac", "docs"}
+        for group in groups:
+            base = slug = self._slugify(group["name"])
+            n = 1
+            while slug in taken:
+                n += 1
+                slug = f"{base}-{n}"
+            group["slug"] = slug
+            taken.add(slug)
+        for item in items:  # (each is its handler's `meta` too)
+            item["groupSlug"] = group_map[str(item["group"]).lower()]["slug"]
 
         return {"groups": groups, "items": items, "handlers": handlers}
 
@@ -578,10 +612,13 @@ class AdminPanel:
         kind: str,
         file_path: str,
         endpoint: Any,
+        in_file: bool = False,
     ) -> dict[str, Any] | None:
         adm: Admin | None = getattr(fn_obj, "_lyn_admin", None)
         method = (endpoint.methods[0] if endpoint and endpoint.methods else "POST") if endpoint is not None else "POST"
         item_id = f"endpoint:{method}:{endpoint.pattern}" if endpoint is not None else f"{kind}:{fn_def.name}"
+        if in_file:
+            item_id += ":" + self.project.rel_path(file_path).replace(os.sep, "/")
         source = f"{self.project.rel_path(file_path)}:{fn_def.line}"
 
         if adm is not None:
@@ -621,7 +658,8 @@ class AdminPanel:
             if p == "/admin" or p.startswith("/admin/") or p == "/api/admin" or p.startswith("/api/admin/") or "/admin/" in p:
                 return True
         short = str(fn_def.name).lower()
-        norm_file = str(file_path).replace("\\", "/").lower()
+        # (from the project's folder on: an app may itself be in a folder called admin)
+        norm_file = "/" + self.project.rel_path(str(file_path)).replace("\\", "/").lower()
         if short.startswith("admin_") or "/admin/" in norm_file:
             return True
         auth_ann = getattr(fn_def, "auth", None)
@@ -906,9 +944,6 @@ class AdminPanel:
             return Response.json({"ok": False, "error": _masking.message(exc)}, status=exc.status)
         except ValueError as exc:
             return Response.json({"ok": False, "error": _masking.message(exc)}, status=422)
-        except Exception as exc:
-            msg = _masking.message(exc) if (self.allow_loopback_dev or self.project.config.debug_enabled()) else "Internal Server Error"
-            return Response.json({"ok": False, "error": msg}, status=500)
 
     def _rbac_access(self, request: Request) -> _RbacAccess:
         """What the caller may do in Access Control; raises AuthError 403 without the right to open it.
@@ -1067,34 +1102,20 @@ class AdminPanel:
                 "allowed": Permissions.allowed(check_key, info["user"]),
             }
         # The row may hold anything (API tokens, TOTP secrets, reset codes): the inspector shows who it is, no more.
-        shown = (Auth.id_column(), "id", "name", "fullName", "username", "email", "role")
-        info["user"] = {k: v for k, v in info["user"].items() if k in shown}
+        info["user"] = self._normalize_user(info["user"])
         return Response.json({"ok": True, **info})
 
-    def _rbac_users(self) -> list[dict[str, Any]]:
-        table = Auth.table_name()
-        id_col = Auth.id_column()
-        pw_col = Auth.password_column()
-        if not Db.has_connection() or not Db.has_table(table):
-            return []
-        try:
-            with any_text(Db.connection()):
-                rows = Db.table(table).order_by(id_col, "asc").limit(200).get()
-        except Exception:
-            return []
+    @staticmethod
+    def _rbac_users() -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        for row in rows:
-            clean = dict(row)
-            clean.pop(pw_col, None)
-            clean.pop("password", None)
-            clean.pop("password_hash", None)
-            uid = clean.get(id_col, "")
+        for row in Auth.impersonatable_accounts(200):
+            uid = str(Auth.id_of(row) if Auth.id_of(row) is not None else "")
             out.append(
                 {
-                    "id": str(uid),
-                    "name": str(clean.get("name") or clean.get("email") or f"#{uid}"),
-                    "email": str(clean.get("email") or ""),
-                    "role": str(clean.get("role") or ""),
+                    "id": uid,
+                    "name": str(row.get("name") or row.get("email") or f"#{uid}"),
+                    "email": str(row.get("email") or ""),
+                    "role": str(row.get("role") or ""),
                 }
             )
         return out
@@ -1120,8 +1141,9 @@ class AdminPanel:
                 admin_rpcs_count += 1
 
         perm_objects = Permissions.discover_in_project(self.project)
-        roles_count = len(Permissions.list_roles()) if (Db.has_connection() and Permissions.has_tables()) else 0
-        groups_count = len(Permissions.list_user_groups()) if (Db.has_connection() and Db.has_table(Permissions.TABLE_GROUPS)) else 0
+        stored = Permissions.has_tables()  # (whoever signs in without the database still gets to the tools that work)
+        roles_count = len(Permissions.list_roles()) if stored else 0
+        groups_count = len(Permissions.list_user_groups()) if stored else 0
 
         studio_val = self.studio_url() if callable(self.studio_url) else self.studio_url
         guarded = (
@@ -1239,8 +1261,7 @@ class AdminPanel:
             return Response.json(body, status=exc.status, headers=hdrs)
         except Exception as exc:
             ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            msg = _masking.message(exc) if (self.allow_loopback_dev or self.project.config.debug_enabled()) else "Internal Server Error"
-            return Response.json({"ok": False, "status": 500, "error": msg, "durationMs": ms}, status=500)
+            return self._unexpected(request, exc, status=500, durationMs=ms)
         finally:
             Auth.pop_request_user(tok)
 
@@ -1384,10 +1405,24 @@ class AdminPanel:
 
     @staticmethod
     def _has_db_users_table() -> bool:
-        try:
-            return Db.has_connection() and Db.has_table(Auth.table_name())
-        except Exception:
-            return False
+        return Db.has_connection() and Db.has_table(Auth.table_name())
+
+    def made_by_console(self, request: Request) -> bool:
+        """Whether the console's page makes this call of an endpoint or a server function. It says so in a header, or its
+        address is the Referer: then the sign-in to the console counts."""
+        if self._require_admin_call(request) is None:
+            return True
+        page = urlsplit(request.header("referer"))
+        return (
+            self.handles(page.path)
+            and page.netloc.lower() == request.header("host").strip().lower()
+            and request.header("sec-fetch-site").strip().lower() in ("", "same-origin")
+            and request.header("sec-fetch-dest").strip().lower() in ("", "empty")  # (not a link that was followed)
+        )
+
+    def session_user(self, request: Request) -> dict[str, Any] | None:
+        """Whoever is signed in to the console."""
+        return self._admin_session_user(request)
 
     def _admin_session_user(self, request: Request) -> dict[str, Any] | None:
         tok = request.cookies.get(self.COOKIE_NAME)
@@ -1415,14 +1450,14 @@ class AdminPanel:
     def _normalize_user(user: Any) -> dict[str, Any] | None:
         if isinstance(user, dict):
             return {
-                "id": user.get("id", user.get(Auth.id_column())),
+                "id": Auth.id_of(user),
                 "name": user.get("name") or user.get("fullName") or user.get("email"),
                 "email": user.get("email"),
                 "role": user.get("role"),
             }
         if user is not None:
             return {
-                "id": getattr(user, "id", getattr(user, Auth.id_column(), None)),
+                "id": Auth.id_of(user),
                 "name": getattr(user, "name", getattr(user, "email", None)),
                 "email": getattr(user, "email", None),
                 "role": getattr(user, "role", None),
@@ -1434,7 +1469,9 @@ class AdminPanel:
             return Response.json({"ok": False, "error": "Method Not Allowed"}, status=405, headers={"allow": "POST"})
 
         payload = request.json
-        given = payload if isinstance(payload, dict) else {}
+        if not isinstance(payload, dict):
+            return Response.json({"ok": False, "error": "Send a JSON object"}, status=400)
+        given = payload
         identity = self._typed(given.get("email")).strip() or self._typed(given.get("username")).strip()
         password = self._typed(given.get("password"))
 
@@ -1593,7 +1630,9 @@ class AdminPanel:
                 status=403,
             )
         payload = request.json
-        target_id = str(payload.get("id")) if isinstance(payload, dict) and payload.get("id") is not None else ""
+        if not isinstance(payload, dict):
+            return Response.json({"ok": False, "error": "Send a JSON object"}, status=400)
+        target_id = str(payload["id"]) if payload.get("id") is not None else ""
         if not target_id:
             return Response.json({"ok": False, "error": "Specify an admin account id"}, status=422)
 
@@ -1601,7 +1640,7 @@ class AdminPanel:
         accounts = self._dev_admin_accounts(request)
         picked: dict[str, Any] | None = None
         for acc in accounts:
-            if str(acc.get("id", acc.get(Auth.id_column(), ""))) == target_id:
+            if str(Auth.id_of(acc)) == target_id:
                 picked = acc
                 break
         if picked is None:
@@ -1641,10 +1680,7 @@ class AdminPanel:
     def _dev_admin_accounts(self, request: Request) -> list[dict[str, Any]]:
         if not self._is_local_dev_quick_login_allowed(request):
             return []
-        try:
-            all_accs = Auth.impersonatable_accounts(500)
-        except Exception:
-            return []
+        all_accs = Auth.impersonatable_accounts(500)
         admins: list[dict[str, Any]] = []
         for acc in all_accs:
             if not isinstance(acc, dict):
@@ -1734,7 +1770,8 @@ class AdminPanel:
         headers.setdefault("x-frame-options", "DENY")
         headers.setdefault("content-security-policy", "frame-ancestors 'none'")
         headers.setdefault("cross-origin-resource-policy", "same-origin")
-        headers.setdefault("referrer-policy", "no-referrer")
+        # (what the page calls of the app is told by its address: made_by_console())
+        headers.setdefault("referrer-policy", "same-origin")
         return Response(response.body_bytes, status=response.status, headers=headers)
 
     @staticmethod
@@ -1912,7 +1949,7 @@ class AdminPanel:
         for acc in self._dev_admin_accounts(request) if request is not None else []:
             accounts.append(
                 {
-                    "id": str(acc.get("id", acc.get(Auth.id_column(), ""))),
+                    "id": str(Auth.id_of(acc)),
                     "name": str(acc["name"]) if acc.get("name") is not None else None,
                     "email": str(acc["email"]) if acc.get("email") is not None else None,
                     "role": str(acc["role"]) if acc.get("role") is not None else None,

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import decimal
+import html
 import ipaddress
 import json
 import logging
@@ -32,12 +33,13 @@ import threading
 import time
 import uuid
 from typing import Any, Callable
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, quote_plus, urlsplit
 
 from . import _masking
-from ._masking import message
+from ._masking import is_secret_name, message
 from .activity_store import ActivityStore
-from ._sql_columns import ANY, placeholder_columns
+from ._sql_columns import UNKNOWN, placeholders
+from .db import QueryLog
 from ._net import host_name, is_local_visitor, is_loopback, remote_header
 from .env import MASK, Env
 from .http.request import Request
@@ -110,11 +112,12 @@ class RequestProfiler:
     """
 
     MAX_ENTRIES = 80
-    REDACT_HEADERS = ("cookie", "set-cookie", "authorization", "x-csrf-token", "x-api-key", "proxy-authorization")
-    REDACT_KEYS = ("password", "password_confirmation", "passwd", "pwd", "passphrase", "secret", "token",
-                   "access_token", "refresh_token", "api_key", "apikey", "private_key", "credit_card", "card_number", "cvv", "cvc",
-                   "ssn", "otp", "credential", "csrf", "signature")  # fmt: skip
-    _HASH_RE = re.compile(r"^(?:\$(2[abxy]|argon2i|argon2id)\$|pbkdf2\$)")
+    MAX_SQL = 100_000
+    # The fields of a page, and what a JSON text that can't be parsed says
+    _FIELD_RE = re.compile(r'''(?P<before>\bname="(?P<name>[^"<>]*)"[^<>]*?\s(?:value|content)=")[^"]+''')
+    _FIELD_AFTER_RE = re.compile(r'''(?P<before>\s(?:value|content)=")[^"<>]*(?P<after>"[^<>]*?\sname="(?P<name>[^"<>]*)")''')
+    _JSON_VALUE_RE = re.compile(r'''(?P<before>"(?P<name>[^"\\]*(?:\\.[^"\\]*)*)"\s*:\s*)(?:"[^"\\]*(?:\\.[^"\\]*)*"?|[^\s,}\]"\[{]+)''', re.DOTALL)
+    _JSON_LIST_RE = re.compile(r'''"(?P<name>[^"\\]*(?:\\.[^"\\]*)*)"\s*:\s*[\[{]''', re.DOTALL)
 
     def __init__(self) -> None:
         self._entries: list[dict[str, Any]] = []
@@ -151,24 +154,21 @@ class RequestProfiler:
         if isinstance(body, dict) and ("fn" in body or "batch" in body):
             body = self._redact_rpc(body, secrets_seen, param_names)
             rpc = body
-        queries = list(queries or [])
-        total_sql = sum(float(q.get("durationMs") or 0) for q in queries)
+        queries = queries if queries is not None else QueryLog()
+        total_sql = queries.total_ms if isinstance(queries, QueryLog) else sum(float(q.get("durationMs") or 0) for q in queries)
         res_headers = self._redact_headers(dict(res.headers), secrets_seen) if res is not None else {}
         size = 0
         preview: Any = None
         if res is not None and not getattr(res, "is_stream", False):
             raw = res.body_bytes
             size = len(raw)
-            preview = self._preview(raw, res.headers.get("content-type", ""))
-            if isinstance(preview, str):
-                preview = re.sub(r'(name="csrf-token" content=")[^"]*', rf"\1{MASK}", preview)
-            preview = self._scrub_value(preview, secrets_seen)
+            preview = self._preview(raw, res.headers.get("content-type", ""), secrets_seen)
         entry = {
             "id": os.urandom(4).hex(),
             "time": _now_hms(),
             "timestamp": time.time(),
             "method": req.method,
-            "uri": path + ("?" + self._redact_query_string(req.query_string) if req.query_string else ""),
+            "uri": path + ("?" + self._scrub(_masking.fields(req.query_string), secrets_seen) if req.query_string else ""),
             "path": path,
             "ip": req.remote_ip,
             "status": status,
@@ -184,10 +184,10 @@ class RequestProfiler:
             "headers": self._redact_headers(dict(req.headers), secrets_seen),
             "context": {"user": self._user_summary(user), "isImpersonating": bool(impersonating), "values": {}},
             "response": {"status": status, "size": size, "headers": res_headers, "preview": preview},
-            "queryCount": len(queries),
+            "queryCount": queries.total if isinstance(queries, QueryLog) else len(queries),
             "totalSqlMs": round(total_sql, 2),
-            "queries": [self._redact_query(q, secrets_seen) for q in queries[:50]],
-            "error": _masking.secrets(self._scrub(error, secrets_seen)) if error else error,
+            "queries": [self._redact_query(q, secrets_seen) for q in queries[: QueryLog.KEPT]],
+            "error": message(self._scrub(error, secrets_seen)) if error else error,
         }
         with self._lock:
             self._entries.insert(0, entry)
@@ -216,11 +216,6 @@ class RequestProfiler:
     # -- redaction --
 
     @classmethod
-    def is_sensitive_key(cls, key: str) -> bool:
-        low = re.sub(r"[-_. ]", "", str(key).lower())  # cardNumber, card_number, card-number
-        return any(p.replace("_", "") in low for p in cls.REDACT_KEYS)
-
-    @classmethod
     def _sanitize(cls, value: Any, depth: int = 0) -> Any:
         if depth > 6:
             return "…"
@@ -230,7 +225,7 @@ class RequestProfiler:
                 if i >= 100:
                     out["…"] = f"({len(value) - 100} more)"
                     break
-                out[str(k)] = MASK if cls.is_sensitive_key(str(k)) else cls._sanitize(v, depth + 1)
+                out[str(k)] = MASK if is_secret_name(str(k)) else cls._sanitize(v, depth + 1)
             return out
         if isinstance(value, (list, tuple)):
             return [cls._sanitize(v, depth + 1) for v in list(value)[:100]]
@@ -242,12 +237,13 @@ class RequestProfiler:
             return
         if isinstance(value, dict):
             for k, v in value.items():
-                cls._collect(v, found, key if key is not None and cls.is_sensitive_key(key) else str(k), depth + 1)
+                cls._collect(v, found, key if key is not None and is_secret_name(key) else str(k), depth + 1)
         elif isinstance(value, (list, tuple)):
             for v in value:
                 cls._collect(v, found, key, depth + 1)
-        elif key is not None and cls.is_sensitive_key(key) and isinstance(value, str) and value:
-            found.add(value)
+        elif key is not None and is_secret_name(key) and value and isinstance(value, (str, int, float)):
+            # (a number too: SQL binds it, and an answer repeats it)
+            found.add(str(value))
 
     def _body(self, req: Request, found: set[str]) -> Any:
         raw = req.body or b""
@@ -286,74 +282,98 @@ class RequestProfiler:
             for i, value in enumerate(args):
                 # A function that isn't known can't be matched by name: keep nothing that could be a secret
                 name = None if names is None else (names[i] if i < len(names) else (names[-1] if names else None))
-                if (names is None and value is not None) or (name is not None and self.is_sensitive_key(name)):
+                if (names is None and value is not None) or (name is not None and is_secret_name(name)):
                     self._collect({"secret": value}, found)
                     args[i] = MASK
         elif isinstance(args, dict):
             for k, v in list(args.items()):
-                if self.is_sensitive_key(k):
+                if is_secret_name(k):
                     args[k] = MASK
         return payload
 
     @classmethod
     def _redact_headers(cls, headers: dict[str, str], found: set[str]) -> dict[str, str]:
-        out = {}
-        for k, v in headers.items():
-            if k.lower() in cls.REDACT_HEADERS or cls.is_sensitive_key(k):
-                out[k] = MASK
-            elif k.lower() in ("referer", "location") and "?" in v:  # an address may carry a token of its own
-                before, _, query = v.partition("?")
-                out[k] = cls._scrub(f"{before}?{cls._redact_query_string(query)}", found)
-            else:
-                out[k] = cls._scrub(v, found)
-        return out
-
-    @classmethod
-    def _redact_query_string(cls, query: str) -> str:
-        pairs = (part.partition("=") for part in query.split("&"))
-        return "&".join(f"{k}={MASK}" if eq and cls.is_sensitive_key(unquote(k)) else k + eq + v for k, eq, v in pairs)
+        return {k: cls._scrub(_masking.header(k, v), found) for k, v in headers.items()}
 
     @staticmethod
     def _scrub(text: str, found: set[str]) -> str:
-        """`text` without the secrets seen in the request (not ones too short to be told from ordinary text) and without
-        the passwords in addresses."""
-        for secret in sorted((s for s in found if len(s) >= 4), key=len, reverse=True):
-            text = text.replace(secret, MASK).replace(quote(secret, safe=""), MASK)
+        """`text` without the secrets seen in the request (not ones too short to be told from ordinary text), as they are and as
+        an address, JSON or a page writes them, and without the passwords in addresses."""
+        forms: set[str] = set()
+        for secret in found:
+            if len(secret) >= 4:
+                forms.update((secret, quote(secret, safe=""), quote_plus(secret), json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1], html.escape(secret)))
+        for form in sorted(forms, key=len, reverse=True):
+            text = text.replace(form, MASK)
         return _masking.addresses(text)
 
     @classmethod
     def _scrub_value(cls, value: Any, found: set[str]) -> Any:
         if isinstance(value, str):
-            return cls._scrub(value, found)
+            return _masking.tokens(cls._scrub(value, found))
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return MASK if len(str(value)) >= 4 and str(value) in found else value
         if isinstance(value, dict):
             return {cls._scrub(k, found): cls._scrub_value(v, found) for k, v in value.items()}
         return [cls._scrub_value(v, found) for v in value] if isinstance(value, list) else value
 
     def _redact_query(self, q: dict[str, Any], found: set[str]) -> dict[str, Any]:
+        sql = str(q.get("sql") or "")
         bindings = list(q.get("bindings") or [])
-        columns = placeholder_columns(str(q.get("sql") or ""))
-        if len(columns) != len(bindings):
-            columns = [ANY] * len(bindings)  # it wasn't read as the database reads it
+        hidden: dict[int, bool] = {}  # (thousands of values can have the same columns)
         out = []
-        for value, column in zip(bindings, columns):
-            is_text = isinstance(value, (str, bytes, bytearray, memoryview))
-            sensitive = (column is not None and self.is_sensitive_key(column)) or (
-                is_text and (column == ANY or value in found or (isinstance(value, str) and bool(self._HASH_RE.match(value))))
-            )
+        for value, place in zip(bindings, placeholders(sql, len(bindings))):
+            columns = place.columns
+            if id(columns) not in hidden:
+                hidden[id(columns)] = any(is_secret_name(c) for c in columns)
+            sensitive = hidden[id(columns)]
+            if not sensitive and isinstance(value, (str, bytes, bytearray, memoryview)):
+                # The column isn't known: keep nothing that could be a secret
+                sensitive = UNKNOWN in columns or (isinstance(value, str) and (self._was_seen(value, found) or _masking.tokens(value) != value))
+            elif not sensitive and isinstance(value, (int, float)):
+                sensitive = str(value) in found
             out.append(MASK if sensitive else json_safe(value))
-        return {**q, "bindings": out}
+        shown = _masking.secrets(self._scrub(sql, found), sql=True)
+        if len(shown) > self.MAX_SQL:
+            shown = f"{shown[: self.MAX_SQL]}… (cut at {self.MAX_SQL:,} characters)"
+        return {**q, "sql": shown, "bindings": out}
+
+    @staticmethod
+    def _was_seen(value: str, found: set[str]) -> bool:
+        # (of a long one only the start was recorded)
+        return value in found or (len(value) == QueryLog.LONGEST_VALUE and any(s.startswith(value) for s in found))
 
     @classmethod
-    def _preview(cls, raw: bytes, ctype: str) -> Any:
+    def _preview(cls, raw: bytes, ctype: str, found: set[str]) -> Any:
         if not raw:
             return None
         text = raw.decode("utf-8", "replace")
-        if "json" in ctype.lower():
+        is_json = "json" in ctype.lower()
+        if is_json or text.lstrip()[:1] in ("{", "["):
             try:
-                return cls._sanitize(json.loads(text))
+                return cls._scrub_value(cls._sanitize(json.loads(text)), found)
             except (ValueError, RecursionError):
-                return f"(malformed JSON, {len(raw)} bytes)"  # nothing in it can be masked by name
+                if is_json:
+                    return f"(malformed JSON, {len(raw)} bytes)"  # nothing in it can be masked by name
+        text = cls._scrub(text, found)  # before the cut, which could leave half a secret
+        text = cls._redact_text(text[:8192])
         return text if len(text) <= 512 else text[:512] + "…"
+
+    @classmethod
+    def _redact_text(cls, text: str) -> str:
+        """A text that isn't parsed, without the values of secret names: JSON that breaks off, a form or a query, the fields and
+        metas of a page; and without tokens and password hashes."""
+
+        def hide(m: re.Match[str]) -> str:
+            return m["before"] + MASK + (m.groupdict().get("after") or "") if is_secret_name(html.unescape(m["name"])) else m[0]
+
+        text = cls._JSON_VALUE_RE.sub(hide, text)
+        for opened in cls._JSON_LIST_RE.finditer(text):
+            if opened["name"] == "args" or is_secret_name(opened["name"]):  # where it ends isn't known, and arguments go by position
+                text = text[: opened.end()] + MASK
+                break
+        text = cls._FIELD_AFTER_RE.sub(hide, cls._FIELD_RE.sub(hide, text))
+        return _masking.tokens(_masking.fields(text))
 
     @staticmethod
     def _user_summary(user: Any) -> dict[str, Any] | None:
@@ -368,7 +388,7 @@ def with_id(user: dict[str, Any]) -> dict[str, Any]:
     account in its list by it, and impersonation/start takes it."""
     from .auth import Auth
 
-    return {**user, "id": user.get(Auth.id_column(), user.get("id", "?"))}
+    return {**user, "id": "?" if Auth.id_of(user) is None else Auth.id_of(user)}
 
 
 def _peak_memory_mb() -> float | None:

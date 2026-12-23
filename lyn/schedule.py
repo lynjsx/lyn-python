@@ -16,11 +16,13 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable
 
+from . import _cron
 from .activity_store import ActivityStore
 
 log = logging.getLogger("lyn")
@@ -39,9 +41,22 @@ class ScheduledTask:
     without_overlapping: bool = False
     # When a run's lock ends by itself: its process died
     lock_minutes: int = 1440
+    # What is wrong with the time or the timezone it was registered with
+    mistake: str | None = None
 
     def local(self, dt: datetime) -> datetime:
         return dt if self.timezone is None else dt.astimezone(self.timezone)
+
+    def problem(self) -> str | None:
+        """Why it can't be told when this task runs, or None. It never runs by itself then, and the app and the other
+        tasks go on."""
+        if self.mistake is not None:
+            return self.mistake
+        try:
+            _cron.parse(self.expression)
+        except ValueError as exc:
+            return str(exc)
+        return None
 
 
 def _zone(value: str | tzinfo | None) -> tzinfo | None:
@@ -85,28 +100,38 @@ class Schedule:
         lock_minutes: int = 1440,
     ) -> Any:
         """`timezone`: "Asia/Tokyo" or a tzinfo. `without_overlapping`: skip a run while the one before it goes on, in
-        any process that shares this one's Cache store (a folder, Redis)."""
-        cls._check(str(name), str(expression))
-        zone = _zone(timezone)
+        any process that shares this one's Cache store (a folder, Redis).
+
+        An expression that can't be read doesn't stop the app: that task never runs, and says so in the log each time the
+        scheduler looks, in `lynpy schedule:list` and in Lyn Studio."""
+        mistake = zone = None
+        try:
+            zone = _zone(timezone)
+        except ValueError as exc:
+            mistake = str(exc)
+        task = ScheduledTask(str(name), str(expression), lambda: None, zone, bool(without_overlapping), int(lock_minutes), mistake)
 
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
-            cls._tasks.append(
-                ScheduledTask(str(name), str(expression), func, zone, bool(without_overlapping), int(lock_minutes))
-            )
+            cls._tasks.append(replace(task, fn=func))
             return func
 
         return decorator if fn is None else decorator(fn)
 
     @classmethod
-    def _check(cls, name: str, expression: str) -> None:
-        fields = expression.split()
+    def _at(cls, name: str, hhmm: object, end: str, fn: Callable[..., Any] | None, opts: dict[str, Any]) -> Any:
+        """cron() at a time of the day; `end`: the other fields."""
         try:
-            if len(fields) != 5:
-                raise ValueError
-            for field in fields:
-                cls._field_matches(field, -1)
-        except ValueError:
-            raise ValueError(f"{name}: {expression!r} isn't a cron expression of five fields (*, */n, n, a-b, a,b)") from None
+            hour, minute = _cron.time_of_day(hhmm)
+        except ValueError as exc:
+            told = str(exc)
+
+            def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+                cls.cron(name, str(hhmm), func, **opts)
+                cls._tasks[-1].mistake = told
+                return func
+
+            return decorator if fn is None else decorator(fn)
+        return cls.cron(name, f"{minute} {hour} {end}", fn, **opts)
 
     @classmethod
     def every_minute(cls, name: str, fn: Callable[..., Any] | None = None, **opts: Any) -> Any:
@@ -118,19 +143,18 @@ class Schedule:
 
     @classmethod
     def hourly(cls, name: str, fn: Callable[..., Any] | None = None, *, minute: int = 0, **opts: Any) -> Any:
-        return cls.cron(name, f"{int(minute)} * * * *", fn, **opts)
+        return cls.cron(name, f"{minute} * * * *", fn, **opts)
 
     @classmethod
     def daily_at(cls, name: str, hhmm: str = "00:00", fn: Callable[..., Any] | None = None, **opts: Any) -> Any:
-        h, m = (int(x) for x in str(hhmm).split(":", 1))
-        return cls.cron(name, f"{m} {h} * * *", fn, **opts)
+        return cls._at(name, hhmm, "* * *", fn, opts)
 
     @classmethod
     def weekly(
         cls, name: str, *, day: int = 0, hhmm: str = "00:00", fn: Callable[..., Any] | None = None, **opts: Any
     ) -> Any:
-        h, m = (int(x) for x in str(hhmm).split(":", 1))
-        return cls.cron(name, f"{m} {h} * * {int(day)}", fn, **opts)
+        """`day`: 0 is Sunday (7 too), 1 Monday."""
+        return cls._at(name, hhmm, f"* * {day}", fn, opts)
 
     @classmethod
     def job(cls, name: str, expression: str, job: str, payload: Any = None, *, priority: int = 0, **opts: Any) -> None:
@@ -141,18 +165,18 @@ class Schedule:
 
     @classmethod
     def next_runs(cls, task: ScheduledTask, count: int = 1, after: datetime | None = None) -> list[datetime]:
-        """When a task runs next, looking at most four years ahead (29 February)."""
+        """When a task runs next, looking at most eight years ahead (29 February). A ValueError when that can't be told."""
+        if (problem := task.problem()) is not None:
+            raise ValueError(problem)
         start = (after or datetime.now()).astimezone(task.timezone)
         at = start.replace(second=0, microsecond=0).timestamp()
         zone = task.timezone
         out: list[datetime] = []
-        fields = task.expression.split()
-        if not all(any(cls._field_matches(expr, v) for v in range(n)) for expr, n in zip(fields, (60, 24))):
-            return out  # minute 75: never
-        for day in range(4 * 366):
+        cron = _cron.parse(task.expression)
+        for day in range(8 * 366):
             # A day none of whose minutes can match is passed over at once (the day before and after too: the zone)
             noon = start + timedelta(days=day)
-            if not any(cls._day_matches(fields, noon + timedelta(days=d)) for d in (-1, 0, 1)):
+            if not any(cron.day(noon + timedelta(days=d)) for d in (-1, 0, 1)):
                 at += 86400
                 continue
             # Where the clocks don't change, the times of a day are counted up: asking the system for each is slow on
@@ -162,49 +186,59 @@ class Schedule:
             for minute in range(1440):
                 at += 60
                 when = first + timedelta(minutes=minute) if plain else datetime.fromtimestamp(at, zone)
-                if cls._matches_wall_clock(fields, when) if plain else cls.matches(task.expression, when):
+                if cron.minute(when) if plain else cls._due(cron, when):
                     out.append(when)
                     if len(out) >= count:
                         return out
         return out
 
-    @classmethod
-    def _day_matches(cls, fields: list[str], day: datetime) -> bool:
-        values = (day.day, day.month, (day.weekday() + 1) % 7)
-        return all(cls._field_matches(expr, val) for expr, val in zip(fields[2:], values))
+    # Minutes that passed while a task or the computer took its time, whose tasks work() still runs
+    CATCH_UP = 60
 
     @classmethod
     def work(cls, *, stop: Callable[[], bool] = lambda: False, sleep: Callable[[float], Any] = time.sleep) -> None:
-        """Runs the due tasks every minute until `stop()` is true: `lynpy schedule:work`."""
+        """Runs the due tasks every minute until `stop()` is true: `lynpy schedule:work`. A task that was due while
+        another one ran for longer than a minute runs after it, once however often it was due."""
         last = -1
         while not stop():
             now = time.time()
-            if int(now // 60) != last:
-                last = int(now // 60)
-                cls.run_due()
+            minute = int(now // 60)
+            if minute != last:
+                passed = minute - last - 1 if 0 <= last < minute else 0
+                last = minute
+                if passed:
+                    cls._catch_up(now, passed)
+                else:
+                    cls.run_due(datetime.fromtimestamp(now))
             sleep(min(1.0, 60 - time.time() % 60))
 
     @classmethod
-    def matches(cls, expression: str, dt: datetime | None = None) -> bool:
-        now = dt or datetime.now()
-        fields = str(expression).strip().split()
-        if len(fields) != 5:
-            return False
-        if cls._matches_wall_clock(fields, now):
-            # The second pass through a repeated hour: a fixed-time entry already ran in the first one
-            return not (cls._fixed_time(fields) and cls._in_repeated_hour(now))
-        return cls._fixed_time(fields) and cls._matches_skipped_time(fields, now)
+    def _catch_up(cls, now: float, passed: int) -> None:
+        looked = min(passed, cls.CATCH_UP)
+        log.warning(
+            "the scheduler is %d minute(s) late: tasks that were due run now%s", passed,
+            f", those of the first {passed - looked} minute(s) are left out" if looked < passed else "",
+        )  # fmt: skip
+        cls._tell_problems()
+        seen: list[ScheduledTask] = []
+        for ago in range(looked, -1, -1):
+            cls.run_due(datetime.fromtimestamp((now // 60 - ago) * 60 if ago else now), without=seen)
 
     @classmethod
-    def _matches_wall_clock(cls, fields: list[str], wall: datetime) -> bool:
-        # Standard cron weekday: Sunday=0, Monday=1 .. Saturday=6
-        cron_wday = (wall.weekday() + 1) % 7
-        values = (wall.minute, wall.hour, wall.day, wall.month, cron_wday)
-        return all(cls._field_matches(expr, val) for expr, val in zip(fields, values))
+    def matches(cls, expression: str, dt: datetime | None = None) -> bool:
+        """Whether an expression names this minute. (One that can't be read names none.)"""
+        try:
+            cron = _cron.parse(str(expression))
+        except ValueError:
+            return False
+        return cls._due(cron, dt or datetime.now())
 
-    @staticmethod
-    def _fixed_time(fields: list[str]) -> bool:
-        return not fields[0].startswith("*") and not fields[1].startswith("*")
+    @classmethod
+    def _due(cls, cron: _cron.Cron, now: datetime) -> bool:
+        if cron.minute(now):
+            # The second pass through a repeated hour: a fixed-time entry already ran in the first one
+            return not (cron.fixed_time and cls._in_repeated_hour(now))
+        return cron.fixed_time and cls._matches_skipped_time(cron, now)
 
     @classmethod
     def _in_repeated_hour(cls, dt: datetime) -> bool:
@@ -218,7 +252,7 @@ class Schedule:
         return delta < 0 and at <= ts < at - delta
 
     @classmethod
-    def _matches_skipped_time(cls, fields: list[str], dt: datetime) -> bool:
+    def _matches_skipped_time(cls, cron: _cron.Cron, dt: datetime) -> bool:
         """In the first minute after the clocks went forward, True if the entry's time fell in the wall-clock
         minutes that were skipped, so it runs late rather than not at all that day."""
         ts = dt.timestamp()
@@ -230,7 +264,7 @@ class Schedule:
             return False
         # The skipped wall-clock minutes, read as the UTC fields of (instant + old offset)
         for wall in range(at + before, at + before + delta, 60):
-            if cls._matches_wall_clock(fields, datetime.fromtimestamp(wall, timezone.utc)):
+            if cron.minute(datetime.fromtimestamp(wall, timezone.utc)):
                 return True
         return False
 
@@ -272,33 +306,74 @@ class Schedule:
 
     @classmethod
     def due_tasks(cls, dt: datetime | None = None) -> list[ScheduledTask]:
+        """(Without those of which it can't be told: see ScheduledTask.problem.)"""
         now = dt or datetime.now()
-        return [t for t in cls._tasks if cls.matches(t.expression, t.local(now))]
+        return [t for t in cls._tasks if t.mistake is None and cls.matches(t.expression, t.local(now))]
 
     @classmethod
-    def run_due(cls, dt: datetime | None = None) -> list[str]:
-        """Runs the due tasks and returns the names of those that worked. One that raises is logged, and the others
-        still run."""
-        now = dt or datetime.now()
-        return [t.name for t in cls.due_tasks(now) if cls.run_task(t, now)["status"] == "ran"]
+    def _tell_problems(cls) -> None:
+        for task in cls._tasks:
+            if (problem := task.problem()) is not None:
+                log.error("the scheduled task %s doesn't run: %s", task.name, problem)
 
     @classmethod
-    def run_task(cls, task: ScheduledTask, now: datetime, *, locked: Callable[[], Any] | None = None) -> dict[str, Any]:
+    def run_due(cls, dt: datetime | None = None, *, without: list[ScheduledTask] | None = None) -> list[str]:
+        """Runs the due tasks and returns the names of those that worked. One that raises, or whose time can't be read, is
+        logged, and the others still run. `without`: tasks to leave out, to which those that ran are added."""
+        now = dt or datetime.now()
+        if without is None:
+            cls._tell_problems()
+        done = []
+        for task in cls.due_tasks(now):
+            if without is not None:
+                if any(task is t for t in without):
+                    continue
+                without.append(task)
+            if cls.run_task(task, now)["status"] == "ran":
+                done.append(task.name)
+        return done
+
+    @classmethod
+    def run_task(
+        cls,
+        task: ScheduledTask,
+        now: datetime,
+        *,
+        locked: Callable[[str, str], Any] | None = None,
+        release: Callable[[], Any] | None = None,
+    ) -> dict[str, Any]:
         """Runs a task, due or not, unless the lock of `without_overlapping` is taken: `{"status": "ran", "failed" or
-        "skipped", "durationMs", "error"}`. `locked` is called once that lock is this run's."""
+        "skipped", "durationMs", "error"}`. `locked` is called with the lock's name and this run's mark in it, once it is
+        this run's. `release` gives back what the caller holds for the run. Both are given back before the run shows as
+        ended: who sees that may start the next one."""
         from .cache import Cache
+        from .db import Db
 
-        lock = cls.lock_name(task) if task.without_overlapping else None
+        lock, mark = cls.lock_name(task) if task.without_overlapping else None, secrets.token_hex(12)
         try:
-            if lock is not None and not Cache.add(lock, 1, ttl=task.lock_minutes * 60):
+            if lock is not None and not Cache.add(lock, mark, ttl=task.lock_minutes * 60):
                 return {"status": "skipped", "durationMs": None, "error": None}
         except Exception as exc:  # (Redis is down: the tasks without a lock still run)
             log.exception("the scheduled task %s wasn't run: its lock can't be taken", task.name)
             return {"status": "failed", "durationMs": None, "error": str(exc)}
+
+        def free() -> None:
+            nonlocal lock, release
+            held, lock = lock, None  # (once)
+            give, release = release, None
+            try:
+                if held is not None:
+                    Cache.forget_if(held, mark)
+            except Exception:
+                log.exception("the lock of the scheduled task %s can't be given back: it ends by itself", task.name)
+            finally:
+                if give is not None:
+                    give()
+
         kept = run = None
         try:
             if lock is not None and locked is not None:
-                locked()
+                locked(lock, mark)
             kept = ActivityStore.keeping()  # Studio's list, in development
             keys = [] if kept is None else kept.task_keys(cls._tasks)
             at = next((i for i, t in enumerate(cls._tasks) if t is task), None)
@@ -306,20 +381,21 @@ class Schedule:
             started = time.perf_counter()
             status, error = "ran", None
             try:
-                task.fn(task.local(now)) if _takes_time(task.fn) else task.fn()
+                with Db.nothing_left_open(f"the scheduled task {task.name}"):
+                    task.fn(task.local(now)) if _takes_time(task.fn) else task.fn()
             except Exception as exc:
                 log.exception("the scheduled task %s failed", task.name)
                 status, error = "failed", exc
             ms = round((time.perf_counter() - started) * 1000, 2)
+            free()
             if kept is not None:
-                kept.run_ended(run, status, ms, error, keys)
-                run = None
+                ended, run = run, None
+                kept.run_ended(ended, status, ms, error, keys)
             return {"status": status, "durationMs": ms, "error": None if error is None else str(error)}
         finally:
             if kept is not None:
                 kept.run_lost(run)  # sys.exit() in the task: this process may well end now
-            if lock is not None:
-                Cache.forget(lock)
+            free()
 
     @staticmethod
     def lock_name(task: ScheduledTask) -> str:
@@ -328,21 +404,3 @@ class Schedule:
     @classmethod
     def reset(cls) -> None:
         cls._tasks = []
-
-    @staticmethod
-    def _field_matches(expr: str, value: int) -> bool:
-        for part in expr.split(","):
-            if part == "*":
-                return True
-            if part.startswith("*/"):
-                step = int(part[2:])
-                if step > 0 and value % step == 0:
-                    return True
-            elif "-" in part:
-                a_s, b_s = part.split("-", 1)
-                if int(a_s) <= value <= int(b_s):
-                    return True
-            else:
-                if int(part) == value:
-                    return True
-        return False

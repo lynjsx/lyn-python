@@ -7,10 +7,12 @@ import json
 import logging
 import os
 import random
+import re
 import socket
 import threading
 import time
-from typing import Any, Callable
+from itertools import islice
+from typing import Any, Callable, Iterator
 
 from ._fs import FileLock, make_private_dir, write_private
 
@@ -109,6 +111,15 @@ class MemoryStore:
         with self._lock:
             self._data.pop(str(key), None)
         return True
+
+    def forget_if(self, key: str, value: Any) -> bool:
+        """Removes the key only while it has this value, in one step: a lock that is still the caller's own."""
+        with self._lock:
+            entry = self._data.get(str(key))
+            if entry is None or entry[0] != value or (entry[1] is not None and time.time() > entry[1]):
+                return False
+            del self._data[str(key)]
+            return True
 
     def flush(self) -> bool:
         with self._lock:
@@ -235,6 +246,16 @@ class FileStore:
         self._remove(self._file_for(key))
         return True
 
+    def forget_if(self, key: str, value: Any) -> bool:
+        """Removes the key only while it has this value, in one step across processes."""
+        path = self._file_for(key)
+        with self._lock:
+            payload = self._read(path)
+            if payload is None or self._expired(payload) or payload.get("value") != value:
+                return False
+            self._remove(path)
+            return True
+
     def flush(self) -> bool:
         for fn in os.listdir(self._dir):
             path = os.path.join(self._dir, fn)
@@ -314,14 +335,64 @@ class RedisStore:
         self.command("DEL", f"{self._prefix}{key}")
         return True
 
+    def forget_if(self, key: str, value: Any) -> bool:
+        """Removes the key only while it has this value, in one step."""
+        script = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
+        return bool(self.command("EVAL", script, "1", f"{self._prefix}{key}", json.dumps(value)))
+
+    def _keys(self) -> Iterator[str]:
+        """The names of the cache's entries, some at a time. (Live events have two keys here too, which aren't.)"""
+        pattern = re.sub(r"([\\*?\[\]^-])", r"\\\1", self._prefix) + "*"
+        own = (f"{self._prefix}live:cursor", f"{self._prefix}live:events")
+        at, seen = "0", set()
+        while True:
+            at, found = self.command("SCAN", at, "MATCH", pattern, "COUNT", "1000")
+            for key in found:
+                if key not in seen and key not in own:
+                    seen.add(key)  # (SCAN may give one twice)
+                    yield key[len(self._prefix) :]
+            if str(at) == "0":
+                return
+
+    def entries(self, limit: int = 200) -> list[dict[str, Any]]:
+        """The live keys (never their values), for Lyn Studio's Cache view: `{"key", "bytes", "expiresAt"}`."""
+        keys = list(islice(self._keys(), max(0, int(limit))))
+        told = self._commands([[name, f"{self._prefix}{key}"] for key in keys for name in ("STRLEN", "PTTL")], errors=True)
+        out = []
+        for key, size, left in zip(keys, told[::2], told[1::2]):
+            if left == -2:
+                continue  # it has ended since
+            ends = int(time.time() + left / 1000) if isinstance(left, int) and left >= 0 else None
+            out.append({"key": key, "bytes": size if isinstance(size, int) else 0, "expiresAt": ends})
+        return out
+
+    def flush(self) -> bool:
+        """Removes this cache's keys, not the whole database: other apps, and other things, may use it too."""
+        keys = [f"{self._prefix}{key}" for key in self._keys() if not key.startswith(PROTECTED_PREFIXES)]
+        for i in range(0, len(keys), 1000):
+            self.command("DEL", *keys[i : i + 1000])
+        return True
+
     def command(self, *parts: str) -> Any:
+        return self._commands([list(parts)])[0]
+
+    def _commands(self, commands: list[list[str]], *, errors: bool = False) -> list[Any]:
+        """Several commands on one connection. `errors`: one that Redis refuses has its error as the answer."""
+        out: list[Any] = []
         with socket.create_connection((self._host, self._port), timeout=self._timeout) as sock:
             rf = sock.makefile("rb")
             if self._password:
                 self._send_resp(sock, ["AUTH", self._password])
                 self._read_resp(rf)
-            self._send_resp(sock, [str(p) for p in parts])
-            return self._read_resp(rf)
+            for parts in commands:
+                self._send_resp(sock, [str(p) for p in parts])
+                try:
+                    out.append(self._read_resp(rf))
+                except RuntimeError as exc:
+                    if not errors:
+                        raise
+                    out.append(exc)
+        return out
 
     @staticmethod
     def _send_resp(sock: socket.socket, args: list[str]) -> None:
@@ -406,6 +477,17 @@ class Cache:
     @classmethod
     def forget(cls, key: str) -> bool:
         return cls.store().forget(key)
+
+    @classmethod
+    def forget_if(cls, key: str, val: Any) -> bool:
+        """Removes a key only while it has this value: who took a lock with `add(key, mark)` gives back that one, not one
+        that another process has taken since it ended. False when there was nothing to remove."""
+        store = cls.store()
+        if hasattr(store, "forget_if"):
+            return bool(store.forget_if(key, val))
+        if store.get(key) != val:  # (an app's own store, in two steps)
+            return False
+        return bool(store.forget(key))
 
     @classmethod
     def _limit_key(cls, key: str, per: float) -> str:

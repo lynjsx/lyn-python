@@ -11,7 +11,7 @@ from typing import Any
 from unittest.mock import patch
 
 from devtools_base import PASSWORD, DevtoolsCase, call, cookies, data
-from lyn import App, Auth, Cache, Db
+from lyn import App, Auth, Cache, Config, Db, Project
 from lyn.admin import Admin
 from lyn.admin_panel import AdminPanel
 from lyn.cache import FileStore
@@ -52,6 +52,96 @@ class Base(DevtoolsCase):
     def api(self, app: App, cookie: str, method: str, action: str, body: Any = None) -> tuple[int, Any]:
         res = call(app, method, API + action, {**LOCAL, "cookie": cookie}, body)
         return res.status, data(res)
+
+
+class WhoItIsTest(Base):
+    """A table whose key isn't its column `id`: then `id` is another number, and maybe another account's key."""
+
+    def two(self) -> None:
+        Db.connect(":memory:").execute("CREATE TABLE users (uid INTEGER PRIMARY KEY, id INTEGER, name TEXT, email TEXT, password TEXT, role TEXT)")
+        stored = Auth.hash_password(PASSWORD, iterations=1000)
+        for uid, other, name, role in ((1, 2, "Root", "admin"), (2, 1, "Mia", "member"), (3, 9, "Olaf", "owner")):
+            Db.table("users").insert({"uid": uid, "id": other, "name": name, "email": f"{name.lower()}@x.io", "password": stored, "role": role})
+        Auth.configure(id_column="uid")
+
+    def test_the_account_of_the_console_is_the_one_with_the_key(self) -> None:
+        self.two()
+        desk = Permissions.create_role("Desk", permissions=["support.console"])
+        Permissions.create_user_group("Desk", role_ids=[desk["id"]], member_ids=["2"])  # Mia: Root's `id` is 2 as well
+        app = self.app()
+        app.admin(ability="support.console")
+        self.assertEqual([self.sign_in(app, f"{who}@x.io").status for who in ("mia", "olaf")], [200, 403])
+        res = self.sign_in(app, "mia@x.io")
+        self.assertEqual(data(res)["user"], {"id": 2, "name": "Mia", "email": "mia@x.io", "role": "member"})
+        self.assertEqual(self.api(app, cookies(res), "GET", "schema")[1]["user"]["id"], 2)
+
+    def test_the_quick_sign_in_and_the_lists(self) -> None:
+        self.two()
+        app = self.app()
+        page = call(app, "GET", "/_lyn/admin/login").body_string
+        self.assertEqual([(a["id"], a["name"]) for a in json.loads(page.partition('"devAccounts":')[2].partition("]")[0] + "]")], [("1", "Root"), ("3", "Olaf")])
+        self.assertEqual(self.quick(app, id=2).status, 403)
+        res = self.quick(app, id=1)
+        self.assertEqual((res.status, data(res)["user"]["id"], data(res)["user"]["name"]), (200, 1, "Root"))
+        out = self.api(app, cookies(res), "GET", "rbac")[1]
+        self.assertEqual([(u["id"], u["name"]) for u in out["users"]], [("1", "Root"), ("2", "Mia"), ("3", "Olaf")])
+        out = self.api(app, cookies(res), "GET", "rbac/inspect?userId=2")[1]
+        self.assertEqual(out["user"], {"id": 2, "name": "Mia", "email": "mia@x.io", "role": "member"})
+
+    def test_any_kind_of_user(self) -> None:
+        class Person:
+            id = 5
+            uid = 7
+            name = "Ann"
+
+        Auth.configure(id_column="uid")
+        self.assertEqual([Auth.id_of(u) for u in ({"id": 5, "uid": 7}, {"uid": None, "id": 5}, {"id": 5}, {}, Person(), object())], [7, None, 5, None, 7, None])
+        self.assertEqual(AdminPanel._normalize_user(Person())["id"], 7)
+
+
+class WhoseSessionTest(Base):
+    """The console's session is the console's: on the app's own pages its administrator is nobody."""
+
+    FILES = {
+        "ui/pages/index.lynpy": "from lyn import Auth\n\n\ndef who(n: int):\n    return str((Auth.user() or {}).get('name'))\n\n\ndef Index():\n    said = state('')\n\n    def go(e):\n        said = who(1)\n\n    return <button onClick={go}>{said}|{str((Auth.user() or {}).get('name'))}</button>\n",
+        "ui/api/me.lynpy": 'from lyn import Auth, auth, route\n\n\n@auth\n@route("/api/admin/me")\ndef me():\n    return {"name": Auth.user()["name"]}\n',
+    }
+
+    def test_pages_endpoints_and_server_functions(self) -> None:
+        os.environ.update(LYN_ADMIN_EMAIL="ops@x.io", LYN_ADMIN_PASSWORD="a long enough password")
+        app = self.app(files=self.FILES)
+        app.admin()
+        cookie = cookies(self.sign_in(app, "ops@x.io", "a long enough password"))
+        rpc = {"cookie": cookie, "x-lyn-rpc": "1", "origin": "http://localhost:8080"}
+        call_who = {"fn": "who", "args": [1]}
+        self.assertIn("None</button>", call(app, "GET", "/", {"cookie": cookie}).body_string.replace("<!--/pe:t:1-->", ""))
+        self.assertEqual(call(app, "GET", "/api/admin/me", {"cookie": cookie}).status, 401)
+        self.assertEqual(data(call(app, "POST", "/_lyn/rpc", rpc, call_who))["result"], "None")
+        console = {"referer": "http://localhost:8080/_lyn/admin", "sec-fetch-site": "same-origin", "sec-fetch-dest": "empty"}
+        for headers in ({"x-lyn-admin": "1", "origin": "http://localhost:8080"}, console, {"referer": "http://localhost:8080/_lyn/admin/"}):
+            with self.subTest(headers):
+                res = call(app, "GET", "/api/admin/me", {"cookie": cookie, **headers})
+                self.assertEqual((res.status, data(res)), (200, {"name": "ops@x.io"}))
+                self.assertEqual(data(call(app, "POST", "/_lyn/rpc", {**rpc, **headers}, call_who))["result"], "ops@x.io")
+                self.assertIn("None</button>", call(app, "GET", "/", {"cookie": cookie, **headers}).body_string.replace("<!--/pe:t:1-->", ""))
+        for headers in (
+            {**console, "referer": "http://localhost:8080/_lyn/administrators"}, {**console, "referer": "http://localhost:8080/"}, {**console, "referer": "http://evil.example/_lyn/admin"}, {**console, "referer": "::"},
+            {**console, "sec-fetch-dest": "document"}, {**console, "sec-fetch-site": "cross-site"}, {"x-lyn-admin": "1", "origin": "http://evil.example"}, {"x-lyn-admin": "1", "sec-fetch-site": "cross-site"},
+        ):  # fmt: skip
+            with self.subTest(headers):
+                self.assertEqual(call(app, "GET", "/api/admin/me", {"cookie": cookie, **headers}).status, 401)
+        # The page the console is on lets its calls say where they come from
+        self.assertEqual(call(app, "GET", "/_lyn/admin", {"cookie": cookie}).headers["referrer-policy"], "same-origin")
+
+    def test_whoever_is_signed_in_to_the_app_is_that_person_everywhere(self) -> None:
+        app = self.app(files=self.FILES)
+        self.users(("Root", "admin"), ("Mia", "member"))
+        console = cookies(self.sign_in(app))
+        self.assertIn("|None</button>", call(app, "GET", "/", {"cookie": console}).body_string)
+        both = f"{console}; {Auth.session_cookie_name()}={Auth.encode_session({'id': 2, 'name': 'Mia'})}"
+        self.assertIn("|Mia</button>", call(app, "GET", "/", {"cookie": both}).body_string)
+        self.assertEqual(data(call(app, "GET", "/api/admin/me", {"cookie": both, "x-lyn-admin": "1", "origin": "http://localhost:8080"})), {"name": "Mia"})
+        self.assertEqual(self.api(app, both, "GET", "schema")[1]["user"]["name"], "Root")
 
 
 class QuickSignInTest(Base):
@@ -183,7 +273,7 @@ class PasswordSignInTest(Base):
             self.reset()
             os.environ.update(env)
             app = self.console()
-            for body in (None, [], "x", 5, {}, {"email": None, "password": None}, {"email": ["a"], "password": {"b": 1}},
+            for body in ({}, {"email": None, "password": None}, {"email": ["a"], "password": {"b": 1}},
                          {"email": True, "password": True}, {"email": "root@x.io"}, {"password": "x"},
                          {"email": "root@x.io\0", "password": "x"}, {"email": "   ", "password": "x"}):  # fmt: skip
                 with self.subTest(env=env, body=body):
@@ -514,6 +604,45 @@ class SchemaTest(Base):
         for args in ({"note": "y"}, {"note": "y", "by": {"method": "HACK"}}):
             status, out = self.api(app, "", "POST", "invoke", {"id": item["id"], "args": args})
             self.assertEqual((status, out.get("result")), (200, {"method": "POST", "note": "y", "picture": None}), out)
+
+    def test_tabs_have_addresses_of_their_own(self) -> None:
+        names = ("R&D", "R D", "r-d", "Overview", "RBAC", "Docs", "\u041b\u044e\u0434\u0438", "\u8ca1\u52d9", "General")
+        files = {f"ui/tools{i}.lynpy": f"from lyn import admin\n\n\n@admin(group={name!r})\ndef tool_{i}():\n    return 1\n" for i, name in enumerate(names)}
+        out = data(call(self.app(files=files), "GET", API + "schema", LOCAL))
+        slugs = {g["name"]: g["slug"] for g in out["groups"]}
+        self.assertEqual(len(set(slugs.values())), len(names))
+        self.assertEqual(set(slugs.values()) & {"overview", "rbac", "docs"}, set())
+        self.assertEqual(sorted(slugs[n] for n in ("R&D", "R D", "r-d")), ["r-d", "r-d-2", "r-d-3"])
+        self.assertEqual(sorted((slugs["\u041b\u044e\u0434\u0438"], slugs["\u8ca1\u52d9"], slugs["General"])), ["general", "general-2", "general-3"])
+        self.assertEqual({(it["group"], it["groupSlug"]) for it in out["items"]}, set(slugs.items()))
+
+    def test_functions_of_one_name_in_two_files(self) -> None:
+        tool = "from lyn import admin\n\n\n@admin(title={0!r})\ndef prune():\n    return {0!r}\n\n\n@admin\ndef only_{1}():\n    return 1\n"
+        app = self.app(files={"ui/tools/orders.lynpy": tool.format("orders", "a"), "ui/tools/users.lynpy": tool.format("users", "b"), "ui/plain.lynpy": "def prune():\n    return 'plain'\n"})
+        items = {it["id"]: it["title"] for it in data(call(app, "GET", API + "schema", LOCAL))["items"]}
+        self.assertEqual(items, {"admin_rpc:prune:ui/tools/orders.lynpy": "orders", "admin_rpc:prune:ui/tools/users.lynpy": "users", "admin_rpc:only_a": "Only A", "admin_rpc:only_b": "Only B"})
+        for name in ("orders", "users"):
+            self.assertEqual(data(call(app, "POST", API + "invoke", LOCAL, {"id": f"admin_rpc:prune:ui/tools/{name}.lynpy"}))["result"], name)
+        self.assertEqual(call(app, "POST", API + "invoke", LOCAL, {"id": "admin_rpc:prune"}).status, 404)
+
+    def test_an_app_in_a_folder_called_admin(self) -> None:
+        """Only folders of the app count for "its file is in a folder admin": not where the app itself is."""
+        root = os.path.join(self.root, "admin", "shop")
+        fn = "from lyn import route\n\n\n@route({!r})\ndef {}():\n    return 1\n"
+        self.write("ui/pages/index.lynpy", "def Index():\n    return <p>hi</p>\n", root)
+        self.write("ui/api/orders.lynpy", fn.format("/api/orders", "orders"), root)
+        self.write("ui/admin/tools.lynpy", fn.format("/api/tools", "tools"), root)
+        app = App(Project(Config.load_file(root))).hot()
+        self.assertEqual([it["id"] for it in data(call(app, "GET", API + "schema", LOCAL))["items"]], ["endpoint:GET:/api/tools"])
+
+    def test_a_body_that_is_no_object(self) -> None:
+        app = self.app()
+        for action in ("login", "dev-login"):
+            for body in (b"", b"[]", b"5", b'"x"', b"null", [{"email": "a"}]):
+                with self.subTest(action, body=body):
+                    res = call(app, "POST", API + action, LOCAL, body)
+                    self.assertEqual((res.status, data(res)["error"]), (400, "Send a JSON object"))
+            self.assertEqual(call(app, "POST", API + action, LOCAL, b"{bad").status, 400)
 
     def test_invoke(self) -> None:
         app, _ = self.schema()

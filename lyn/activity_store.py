@@ -202,12 +202,15 @@ class ActivityStore:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, FILE_MODE)
         except OSError:
             return None
-        if not try_lock(fd):  # (a file system without locks)
-            os.close(fd)
-            _remove(path)
-            return None
-        os.write(fd, b"1")  # empty: not locked yet
-        return Run(task, at, path, fd)
+        try:
+            if try_lock(fd):  # (not on a file system without locks)
+                os.write(fd, b"1")  # empty: not locked yet
+                return Run(task, at, path, fd)
+        except OSError:
+            pass  # the disk is full
+        os.close(fd)
+        _remove(path)
+        return None
 
     def run_ended(self, run: Run | None, status: str, ms: float, error: object, tasks: Iterable[str]) -> None:
         """Notes how a run ended: ran or failed. `tasks`: the keys of all tasks there are; others are forgotten."""
@@ -225,7 +228,10 @@ class ActivityStore:
     def run_lost(run: Run | None) -> None:
         """Gives the lock back and leaves the file: the run counts as one whose process is gone."""
         if run is not None:
-            unlock(run.fd)
+            try:
+                unlock(run.fd)
+            except OSError:
+                pass  # (closing it does the same)
             os.close(run.fd)
 
     @staticmethod

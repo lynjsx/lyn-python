@@ -13,7 +13,6 @@ from unittest.mock import patch
 from devtools_base import DevtoolsCase, Studio, call, data, together
 from lyn import _masking
 from lyn import App, Auth, Cache, Db, LiveHub, Queue, Schedule
-from lyn._sql_columns import placeholder_columns
 from lyn.admin_panel import AdminPanel
 from lyn.auth import _request_permissions
 from lyn.db import Connection
@@ -46,6 +45,8 @@ class TextsTest(DevtoolsCase):
             ('{"dsn":"app:S3cr@db","to":"x"}', '{"dsn":"••••••••@db","to":"x"}'), ('{"to":"ann@x.example"}', '{"to":"ann@x.example"}'), ('{"id":5,"to":"ann@x.example"}', '{"id":5,"to":"ann@x.example"}'),
             ("to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b", "to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b"),
             ("https://example.com/a", "https://example.com/a"), ("write to ann@example.com", "write to ann@example.com"), ("ann@example.com: see https://x.io", "ann@example.com: see https://x.io"),
+            ('{"url":":S3cr@host"}', '{"url":"••••••••@host"}'), ('dsn=":s3cret@host"', 'dsn="••••••••@host"'), ("dsn=':s3cret@host'", "dsn='••••••••@host'"), ("{'to':'ann@x.example'}", "{'to':'ann@x.example'}"),
+            ('{\\"to\\":\\"ann@x.example\\"}', '{\\"to\\":\\"ann@x.example\\"}'), ('":S3cr@host"', '"••••••••@host"'),
             ("no password given", "no password given"), ("", ""), ("a \ud800 b", "a \ufffd b"),
         ):  # fmt: skip
             with self.subTest(text):
@@ -65,6 +66,33 @@ class TextsTest(DevtoolsCase):
         self.assertEqual(_masking.message("token pa ss/wörd and more"), "token ••••••••")
         self.assertEqual(_masking.message("GET /?p=pa%20ss%2Fw%C3%B6rd"), "GET /?p=••••••••")
         self.assertEqual(_masking.message("abc"), "abc")  # (too short to be told from a word)
+
+    def test_settings_that_are_no_secrets(self) -> None:
+        """A folder is in the message of each error in one of its files, and `file` or `true` are words."""
+        settings = {"PWD": "/somewhere/else", "SSH_AUTH_SOCK": "/tmp/agent.sock", "KEY_FOLDER": self.root, "SESSION_DRIVER": "file", "AUTH_ENABLED": "true", "AUTH_STORE": "database", "SESSION_LIFETIME": "3600", "APP_URL": "http://localhost:8080",
+                    "HOOK_WEBHOOK": "T01/B02/x9", "DB_PASSWORD": "redis", "SLACK_URL": "https://hooks.example.com/T01/B07", "KEY_FILE": "/nowhere/at/all.pem"}  # fmt: skip
+        self.write(".env", "\n".join(f"{k}={v}" for k, v in settings.items()))
+        with patch.dict(os.environ):
+            Env.load(os.path.join(self.root, ".env"))
+            for name, value in settings.items():
+                with self.subTest(name):
+                    hidden = name in ("HOOK_WEBHOOK", "DB_PASSWORD", "SLACK_URL", "KEY_FILE")
+                    self.assertEqual(_masking.message(f"it is {value}, yes"), "it is ••••••••, yes" if hidden else f"it is {value}, yes")
+
+    def test_names_of_secrets(self) -> None:
+        for name in ("password", "user_password", "PWD", "apiKey", "api-key", "X-Session-Token", "cardNumber", "ssn", "userSsn", "SSN", "otp", "otp_codes", "loginOtp", "csrf_token", "cvc", "Authorization", "'$.token'"):
+            self.assertTrue(_masking.is_secret_name(name), name)
+        for name in ("className", "hotpink", "page", "accept", "note", "", "Karotpe", "assn"):
+            self.assertFalse(_masking.is_secret_name(name), name)
+
+    def test_headers(self) -> None:
+        for name, value, wanted in (
+            ("Cookie", "a=b", "••••••••"), ("x-api-key", "a", "••••••••"), ("X-Session-Token", "a", "••••••••"), ("accept", "text/html;q=0.9", "text/html;q=0.9"),
+            ("Location", "/next?access_token=x&page=2#id_token=y", "/next?access_token=••••••••&page=2#id_token=••••••••"), ("location", "/a#access_token=x", "/a#access_token=••••••••"),
+            ("Link", "</a?token=x>; rel=next, <redis://u:p@h/>", "</a?token=••••••••>; rel=next, <redis://••••••••@h/>"), ("Referer", "https://x.example/?api%5Fkey=x", "https://x.example/?api%5Fkey=••••••••"),
+        ):  # fmt: skip
+            with self.subTest(name, value=value):
+                self.assertEqual(_masking.header(name, value), wanted)
 
     def test_lengths(self) -> None:
         self.assertEqual(_masking.message("x" * 1000), "x" * 1000)
@@ -113,63 +141,6 @@ class TextsTest(DevtoolsCase):
             self.assertNotIn("et@1", text)
 
 
-class ColumnsTest(unittest.TestCase):
-    def test_which_column_a_value_belongs_to(self) -> None:
-        for sql, wanted in (
-            ("INSERT INTO t (a, secret, b) VALUES (1, ?, ?)", ["secret", "b"]),
-            ("INSERT INTO t VALUES (?, ?)", ["*", "*"]),
-            ("insert or replace into main.t (a, `secret`) values (?, lower(?)), (?, ?)", ["a", "secret", "a", "secret"]),
-            ("INSERT INTO t AS x (a, secret) VALUES (coalesce(?, ?), ?) ON CONFLICT (a) DO UPDATE SET secret = ?, a = ? RETURNING *", ["a", "a", "secret", "secret", "a"]),
-            ("INSERT INTO t (a, secret) SELECT ?, ? FROM x WHERE token = ? AND b = ?", ["a", "secret", "token", "b"]),
-            ("INSERT INTO t SELECT ?, ? FROM x WHERE z = ?", ["*", "*", "z"]),
-            ("INSERT INTO t (SELECT ? LIMIT ?)", ["*", "*"]),
-            ("UPDATE users SET name = ?, password = COALESCE(?, password) WHERE id = ?", ["name", "password", "id"]),
-            ("SELECT * FROM u WHERE lower(email) = ? AND id IN (?, ?) LIMIT ? OFFSET ?", ["email", "id", "id", None, None]),
-            ("SELECT * FROM u WHERE token BETWEEN ? AND ? AND a LIKE ?", ["token", "token", "a"]),
-            ("SELECT * FROM u WHERE ? = password OR data->>'api_key' = ?", ["password", "api_key"]),
-            ('SELECT * FROM u WHERE "token"::text = ? AND CAST(secret AS TEXT) <> ?', ["token", "secret"]),
-            ("UPDATE t SET (a, secret) = (?, ?) WHERE x = ?", ["a", "secret", "x"]),
-            ("SELECT 'it''s ?' -- ? \n , ? /* ? */ FROM a WHERE b ?? 'x' AND token=?", [None, "token"]),
-            ("SELECT * FROM u WHERE a = %s AND secret = %s", ["a", "secret"]),
-            ("SELECT * FROM u WHERE secret = ?2 AND a = ?1", ["a", "secret"]),
-            ("INSERT INTO t (a) VALUES (?), (?, ?)", ["a", "a", "*"]),
-            ("DELETE FROM t WHERE password IS NOT ? AND replace(a, ?, ?) = ?", ["password", None, None, "a"]),
-            ("SELECT $$ ? $$, $x$ ? $x$, ? WHERE [secret] = ?", [None, "secret"]),
-            ("SELECT CASE WHEN secret = ? THEN ? ELSE ? END", ["secret", None, None]),
-            ("SELECT * FROM t WHERE n %s = ? AND b = ?", ["n", "b"]),
-            ("UPDATE t SET secret = ? || salt", ["secret"]),
-            ("SELECT * FROM t WHERE secret = ?1 LIMIT ?1", ["secret"]),
-            ("SELECT * FROM t WHERE token BETWEEN lower(?) AND ?", ["token", "token"]),
-            ("INSERT INTO t (a, secret) SELECT a, b FROM x WHERE n > 1 LIMIT ?", [None]),
-            ("SELECT * FROM u WHERE concat(secret, 'x') = ?", ["secret"]),
-            ("INSERT LOW_PRIORITY IGNORE INTO t (a, secret) VALUES (?, ?)", ["a", "secret"]),
-            ("WITH x AS (INSERT INTO t (a, secret) VALUES (?, ?) RETURNING a) SELECT * FROM x WHERE a = ?", ["a", "secret", "a"]),
-            ("INSERT INTO t (a, secret) (VALUES (?, ?))", ["*", "*"]),
-            ("INSERT INTO t (a, secret) VALUES ((?), ?)", ["a", "secret"]),
-            ("SELECT * FROM t WHERE (id, token) IN ((?, ?), (?, ?)) AND a = ?", ["*", "*", "*", "*", "a"]),
-            ("INSERT INTO t (a, secret, b) SELECT coalesce(?, ?), ?, lower(?)", ["a", "a", "secret", "b"]),
-            ("INSERT INTO t (a, secret, b) VALUES (x.y, ?, ?)", ["secret", "b"]),
-            ("SELECT * FROM t WHERE coalesce(a, secret) = ? AND id IN (?, ?)", ["secret", "id", "id"]),
-            (")))?", [None]), ("INSERT INTO t (a", []), ("INSERT INTO", []), ("data ->> ? = ?", [None, "data"]), ("", []),
-        ):  # fmt: skip
-            with self.subTest(sql):
-                self.assertEqual(placeholder_columns(sql), wanted)
-
-
-    def test_long_and_deep_statements(self) -> None:
-        many = "INSERT INTO t (a, secret) VALUES " + ",".join(["(?,?)"] * 16_383)
-        began = time.monotonic()
-        self.assertEqual(placeholder_columns(many)[-2:], ["a", "secret"])
-        for part in ("it''s ", "\\'"):
-            self.assertEqual(placeholder_columns("UPDATE t SET a = '" + part * 30_000 + "', secret = ?"), ["secret"])
-        for sql in ("(" * 190_000 + " ?", "f(" * 501 + "?" + ")" * 501, "UPDATE t SET a = '" + "x" * 200_000 + "', secret = ?"):
-            self.assertEqual(placeholder_columns(sql), [], "not read")
-        self.assertEqual(placeholder_columns("SELECT * FROM t WHERE secret = " + "f(" * 499 + "?" + ")" * 499), ["secret"])
-        for part in ("CASE ", "[x", "/*", '"', "$a", "VALUES "):
-            placeholder_columns("x" + part * (190_000 // len(part)) + " ?")
-        self.assertLess(time.monotonic() - began, 8)
-
-
 class BindingsTest(DevtoolsCase):
     PAGE = "from lyn import Db\n\n\ndef Index():\n    db = Db.connection()\n    db.execute({sql!r}, {params!r})\n    return <p>1</p>\n"
 
@@ -184,6 +155,8 @@ class BindingsTest(DevtoolsCase):
             ("UPDATE t SET a = ?, password = coalesce(?, password) WHERE b = ?", ["x", "hunter2", 5], ["x", "••••••••", 5]),
             ("INSERT INTO t VALUES (?, ?, ?)", ["ann", b"hunter2", 5], ["••••••••", "••••••••", 5]),  # which is which isn't said
             ("INSERT INTO t (a, password) SELECT ?, ?", ["ann", "hunter2"], ["ann", "••••••••"]),
+            ("SELECT * FROM t WHERE COALESCE(password, '') = ? AND b = ?", ["hunter2", "shown"], ["••••••••", "shown"]),
+            ("SELECT * FROM t WHERE (password, a) = (?, ?) AND b = ?", ["hunter2", "ann", "x"], ["••••••••", "••••••••", "x"]),
         ):
             with self.subTest(sql):
                 self.assertEqual(self.shown(sql, params), wanted)
@@ -193,13 +166,13 @@ class BindingsTest(DevtoolsCase):
         stored = Auth.hash_password("x", iterations=1000)
         self.assertEqual(self.shown("UPDATE t SET a = ?, b = ?", [stored, b"abc"]), ["••••••••", "(3 bytes)"])
         profiler = Studio(self.app()).app._studio._profiler
-        self.assertEqual(profiler._redact_query({"sql": "SELECT ?, ?, ?", "bindings": ["hunter2", "x", 5]}, {"hunter2"})["bindings"], ["••••••••", "x", 5])
+        self.assertEqual(profiler._redact_query({"sql": "SELECT ?, ?, ?, ?", "bindings": ["hunter2", "x", 5, 123456]}, {"hunter2", "123456"})["bindings"], ["••••••••", "x", 5, "••••••••"])
         self.assertEqual(profiler._redact_query({"bindings": ["x"]}, set())["bindings"], ["••••••••"])
         self.assertEqual(profiler._redact_query({"sql": "SELECT '" + "x" * 200_000 + "', ?, ?", "bindings": ["x", 5]}, set())["bindings"], ["••••••••", 5])
 
     def test_one_that_was_read_otherwise_than_the_database_reads_it(self) -> None:
-        with patch("lyn.studio.placeholder_columns", lambda sql: ["a"]):
-            self.assertEqual(self.shown("INSERT INTO t (a, b) VALUES (?, ?)", ["ann", 5]), ["••••••••", 5])
+        profiler = Studio(self.app()).app._studio._profiler
+        self.assertEqual(profiler._redact_query({"sql": "SELECT ? # it's", "bindings": ["x", 5]}, set())["bindings"], ["••••••••", 5])
 
 
 class AddressesTest(DevtoolsCase):
