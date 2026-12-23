@@ -10,7 +10,7 @@ Mails hold sign-in and reset links and people's addresses, so nothing is kept un
   folder copied to a server would go on collecting mail there;
 - the process is a server or one of the `lynpy` commands (`keep_in()`), not a test run.
 
-Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than 100 ms.
+Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than half a second.
 """
 
 from __future__ import annotations
@@ -266,12 +266,12 @@ class ActivityStore:
     def _remember(self, runs: dict[str, dict[str, Any]], tasks: set[str]) -> None:
         fd = os.open(os.path.join(self.dir, "schedule.lock"), os.O_RDWR | os.O_CREAT, FILE_MODE)
         try:
-            for _ in range(20):
-                if try_lock(fd):
-                    break
+            # By the clock: half a second is enough on a busy computer too, and the task isn't held up for longer
+            till = time.monotonic() + 0.5
+            while not try_lock(fd):
+                if time.monotonic() >= till:
+                    return
                 time.sleep(0.005)
-            else:
-                return  # the task isn't held up for this
             _going, dead, files = self._marks()
             known = _newest(_newest(self._last_runs(), dead), runs)
             _write(os.path.join(self.dir, "schedule.json"), {k: v for k, v in known.items() if k in tasks})

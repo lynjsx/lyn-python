@@ -783,9 +783,21 @@ class RunsKeptTest(ActivityCase):
         self.assertTrue(_fs.try_lock(fd))
         started = time.monotonic()
         store.run_ended(run, "ran", 1, None, [self.KEY])
-        self.assertLess(time.monotonic() - started, 1)
+        self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(store.runs(), {})
         self.assertEqual(os.listdir(self.studio_dir("runs")), [])
+
+    def test_a_lock_that_is_held_for_a_moment_is_waited_for(self) -> None:
+        store = self.store()
+        run = store.run_started(self.KEY)
+        fd = os.open(self.write(self.studio_dir("schedule.lock"), ""), os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        self.assertTrue(_fs.try_lock(fd))
+        given_back = threading.Timer(0.2, _fs.unlock, [fd])  # (as on a busy computer)
+        given_back.start()
+        store.run_ended(run, "ran", 1, None, [self.KEY])
+        given_back.join()
+        self.assertEqual(store.runs()[self.KEY]["last"]["status"], "ran")
 
     def test_where_nothing_can_be_written(self) -> None:
         self.write(".lyn-cache/studio", "a file, not a folder")
