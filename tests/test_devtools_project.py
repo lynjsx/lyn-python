@@ -49,8 +49,8 @@ class LynJsonTest(DevtoolsCase):
 
     def test_each_wrong_value_is_named_and_the_rest_counts(self) -> None:
         wrong = {
-            "name": 5, "sources": "ui", "pages": 7, "components": ["x"], "public": {}, "bootstrap": True, "database": 3.5, "migrations": ["m"], "cache": 1, "port": "80a",
-            "studio_hosts": "a.example", "max_json_bytes": -1, "hsts": 5, "trusted_proxies": [1], "rpc_origins": {"a": 1}, "middleware": 5, "studio": "yes", "debug": [1], "rpc_path": 9,
+            "name": 5, "pages": 7, "components": ["x"], "public": {}, "database": 3.5, "migrations": ["m"], "cache": 1, "port": "80a",
+            "studio_hosts": "a.example", "max_json_bytes": -1, "hsts": 5, "trusted_proxies": [1], "rpc_origins": {"a": 1}, "studio": "yes", "debug": [1], "rpc_path": 9,
         }  # fmt: skip
         attributes = {key: attribute for key, (attribute, _) in config_module._KEYS.items()}
         for key, value in wrong.items():
@@ -66,6 +66,64 @@ class LynJsonTest(DevtoolsCase):
         cfg, said = self.load({**wrong, "navigation": "mpa"})
         self.assertEqual((len(cfg.problems), cfg.navigation), (len(wrong), "mpa"))
 
+    def test_an_app_never_runs_without_its_code_or_its_rules(self) -> None:
+        """The default of these keys would be: no bootstrap, no middleware. Then nobody asks who a visitor is."""
+        rules = {"app/bootstrap.py": "def refuse(req, nxt):\n    from lyn.http.response import Response\n    return Response.text('no', status=403)\n\n\napp.use(refuse)\n"}
+        app = self.app({"bootstrap": "app/bootstrap.py"}, files=rules)
+        self.assertEqual(call(app, "GET", "/").status, 403)
+        for key, values, said in (
+            ("bootstrap", (True, False, 0, ["app/bootstrap.py"], {"file": "app/bootstrap.py"}, "a\0b"), "text"),
+            ("middleware", ("auth", 5, {"a": 1}, [["auth"]], [None], False), "a list of names"),
+            ("sources", ("ui", 5, "", [""], [None], ["ui", 5], False), "a list of folders"),
+        ):
+            for value in values:
+                with self.subTest(key, value=value):
+                    self.write("lyn.json", json.dumps({key: value}))
+                    with self.assertRaisesRegex(ConfigError, f'lyn.json: "{key}" must be {said}'):
+                        Config.load_file(self.root)
+        for name in ("app/boot.py", "app", ""):
+            with self.subTest(name):
+                self.write("lyn.json", json.dumps({"bootstrap": name or "app/none.py"}))
+                with self.assertRaisesRegex(ConfigError, "The bootstrap file .* doesn't exist"):
+                    App.from_config(self.root)
+        self.write("lyn.json", '{"bootstrap": null, "middleware": null, "sources": null}')
+        self.assertEqual(call(App.from_config(self.root), "GET", "/nope").status, 404)
+
+    def test_a_bootstrap_file_that_goes_away(self) -> None:
+        app = self.app({"bootstrap": "app/bootstrap.py"}, files={"app/bootstrap.py": "X = 1\n"})
+        path = os.path.join(self.root, "app/bootstrap.py")
+        self.assertEqual(call(app, "GET", "/nope").status, 404)
+        os.rename(path, path + "x")
+        for _ in range(2):
+            res = call(app, "GET", "/nope")
+            self.assertEqual((res.status, "The bootstrap file" in res.body_string), (500, True))
+        os.rename(path + "x", path)
+        self.assertEqual(call(app, "GET", "/nope").status, 404)
+
+    def test_the_checks_fail_until_the_file_is_right(self) -> None:
+        self.write("ui/pages/index.lynpy", "def Index():\n    return <p>hi</p>\n")
+        for content, said in (('{"port": "80a"}', '"port" must be a port number'), ('{"nmae": "x"}', 'Lyn has no key "nmae". Did you mean "name"?'), ('{"bootstrap": "none.py"}', "none.py doesn't exist"), ('{"middleware": "auth"}', '"middleware" must be')):
+            self.write("lyn.json", content)
+            for command in ("check", "cache", "build"):
+                with self.subTest(content, command=command):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        self.assertEqual(Cli.run([command, self.root]), 1)
+                    self.assertEqual(err.getvalue().count(said), 1, err.getvalue())
+                    self.assertFalse(os.path.exists(os.path.join(self.root, ".lyn-cache", "compiled")))
+        self.write("ui/pages/bad.lynpy", "def Bad(:\n")
+        self.write("lyn.json", '{\n"port": 0}')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(Cli.run(["check", "--format=json", self.root]), 1)
+        errors = json.loads(out.getvalue())["errors"]
+        self.assertEqual([os.path.basename(e["file"]) for e in errors], ["lyn.json", "bad.lynpy"])
+        self.assertTrue(errors[0]["message"].startswith('"port" must be a port number (1 to 65535), not 0.'))
+        os.unlink(os.path.join(self.root, "ui/pages/bad.lynpy"))
+        self.write("lyn.json", '{"port": 9001}')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual([Cli.run([c, self.root]) for c in ("check", "cache", "build")], [0, 0, 0])
+
     def test_a_mistake_is_told_once(self) -> None:
         self.assertEqual(len(self.load({"port": "x"})[1]), 1)
         cfg, said = self.load({"port": "x"})
@@ -79,14 +137,13 @@ class LynJsonTest(DevtoolsCase):
         for value, on in ((True, True), (False, False), (1, True), (0, False), ("no", None), (2, None)):
             self.assertIs(self.load({"studio": value})[0].studio, on)
         self.assertEqual(self.load({"sources": {"ui": "App"}})[0].sources, ["ui"])  # an early format
-        for value in ([""], [None], ["ui", 5]):
-            self.assertEqual(self.load({"sources": value})[0].sources, ["ui"])
         cfg, said = self.load({"hsts": None, "studio_hosts": None, "database": "", "pages": False})
         self.assertEqual((said, cfg.hsts, cfg.pages_path), ([], None, None))
 
     def test_security_headers_and_navigation(self) -> None:
-        cfg, said = self.load({"security_headers": {"X-Frame-Options": "DENY", "referrer-policy": None, "x-a": 5}, "navigation": "ajax"})
+        cfg, said = self.load({"security_headers": {"X-Frame-Options": "DENY", "referrer-policy": None, "x-xss-protection": 0, "X-B": 5, "x-a": True}, "navigation": "ajax"})
         self.assertEqual((cfg.security_headers["x-frame-options"], cfg.security_headers["referrer-policy"], "x-a" in cfg.security_headers), ("DENY", None, False))
+        self.assertEqual((cfg.security_headers["x-xss-protection"], cfg.security_headers["x-b"]), ("0", "5"))  # (a number is what the header says)
         self.assertEqual([m.split('"')[1] for m in said], ["security_headers.x-a", "navigation"])
         self.assertEqual(len(self.load({"security_headers": ["x"]})[1]), 1)
 
@@ -103,8 +160,11 @@ class LynJsonTest(DevtoolsCase):
                 self.assertRegex(err.getvalue(), r"^Error: .*lyn\.json")
 
     def test_unknown_keys_a_byte_order_mark_and_no_file(self) -> None:
-        cfg, said = self.load({"nmae": "x", "$schema": "y", "sourceDir": 5, "port": 9001})
+        cfg, said = self.load({"$schema": "y", "src": 5, "description": "z", "version": "1", "ports": 1, "x": 2, "port": 9001})
         self.assertEqual((said, cfg.port), ([], 9001))
+        for key, meant in (("nmae", "name"), ("bootstarp", "bootstrap"), ("middlewares", "middleware"), ("security-headers", "security_headers"), ("Studio_hosts", "studio_hosts")):
+            cfg, said = self.load({key: "x"})
+            self.assertEqual(said, [f'{os.path.join(self.root, "lyn.json")}: Lyn has no key "{key}". Did you mean "{meant}"?'])
         cfg, said = self.load(b"\xef\xbb\xbf" + b'{\r\n  "name": "Caf\xc3\xa9 \xf0\x9f\x98\x80 </script>",\r\n  "port": 9002\r\n}\r\n')
         self.assertEqual((said, cfg.name, cfg.port), ([], "Café \U0001f600 </script>", 9002))
         os.unlink(os.path.join(self.root, "lyn.json"))

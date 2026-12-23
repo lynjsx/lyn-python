@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable
 
 from . import _cron
+from ._registered import source
 from .activity_store import ActivityStore
 
 log = logging.getLogger("lyn")
@@ -43,6 +44,8 @@ class ScheduledTask:
     lock_minutes: int = 1440
     # What is wrong with the time or the timezone it was registered with
     mistake: str | None = None
+    # The file that registered it
+    source: str = ""
 
     def local(self, dt: datetime) -> datetime:
         return dt if self.timezone is None else dt.astimezone(self.timezone)
@@ -112,7 +115,7 @@ class Schedule:
         task = ScheduledTask(str(name), str(expression), lambda: None, zone, bool(without_overlapping), int(lock_minutes), mistake)
 
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
-            cls._tasks.append(replace(task, fn=func))
+            cls._tasks.append(replace(task, fn=func, source=source()))
             return func
 
         return decorator if fn is None else decorator(fn)

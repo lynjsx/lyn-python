@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import os
@@ -26,7 +27,7 @@ _reported: set[str] = set()
 
 
 class ConfigError(LynError, ValueError):
-    """lyn.json can't be read at all."""
+    """lyn.json can't be read, or says something the app must not run without."""
 
 
 class _WrongType(Exception):
@@ -119,6 +120,10 @@ _KEYS: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "middleware": ("middleware", _read_names),
 }
 
+# What decides which code runs and who may reach it: a wrong value of these is an error, never the default. Without its
+# bootstrap file or its middleware, an app would answer without its sign-in and access rules.
+_NEEDED = ("sources", "bootstrap", "middleware")
+
 
 class Config:
     def __init__(self, root: str | None = None) -> None:
@@ -178,7 +183,8 @@ class Config:
         self.rpc_guard: Callable[..., bool] | None = None
 
     @classmethod
-    def load_file(cls, path: str) -> Config:
+    def load_file(cls, path: str, *, report: bool = True) -> Config:
+        """Reads lyn.json. `report=False`: what is wrong in it is only kept in `problems`, not logged too."""
         abs_path = os.path.abspath(path)
         if os.path.isdir(abs_path):
             root_dir = abs_path
@@ -190,11 +196,16 @@ class Config:
         cfg = cls(root=root_dir)
         if os.path.isfile(cfg_file):
             cfg._read(cfg_file)
+            for message in cfg.problems if report else ():
+                if message not in _reported:  # (a command may read the file more than once)
+                    _reported.add(message)
+                    log.warning("%s", message)
         return cfg
 
     def _read(self, path: str) -> None:
         """Takes over what lyn.json sets. A key with a value of the wrong type keeps its default and is named, once,
-        in the log; the other keys still count. (Keys this version doesn't know are left alone.)"""
+        in the log; the other keys still count. Those of _NEEDED raise. Keys this version doesn't know are left alone,
+        unless one looks like a key that isn't set: then it is named too."""
         with open(path, "r", encoding="utf-8-sig") as fh:
             text = fh.read()
         try:
@@ -208,15 +219,20 @@ class Config:
         for key, (attribute, read) in _KEYS.items():
             if key not in data:
                 continue
-            if data[key] in (None, "", False) and read not in (_read_pages, _read_flag, _read_hsts):
+            value = data[key]
+            if value is None or (key not in _NEEDED and (value is False or value == "") and read not in (_read_pages, _read_flag, _read_hsts)):
                 continue  # not set
             try:
-                setattr(self, attribute, read(data[key]))
+                setattr(self, attribute, read(value))
             except _WrongType as exc:
-                self._report(path, key, data[key], str(exc))
+                if key in _NEEDED:
+                    raise ConfigError(f'{path}: "{key}" must be {exc}, not {self._shown(value)}') from None
+                self._report(path, key, value, str(exc))
         headers = data.get("security_headers")
         if isinstance(headers, dict):
             for name, val in headers.items():
+                if isinstance(val, int) and not isinstance(val, bool):
+                    val = str(val)  # {"x-xss-protection": 0}
                 if val is None or val is False or isinstance(val, str):
                     self.security_headers[str(name).lower()] = val or None
                 else:
@@ -225,15 +241,25 @@ class Config:
             self._report(path, "security_headers", headers, 'an object, like {"x-frame-options": "DENY"}')
         if self.navigation not in ("spa", "mpa"):
             self._report(path, "navigation", self.navigation, '"spa" or "mpa"', kept='"mpa"')
+        known = [*_KEYS, "security_headers"]
+        for key in data:
+            meant = [] if key in known else difflib.get_close_matches(key.lower().replace("-", "_"), known, n=1, cutoff=0.75)
+            if meant and meant[0] not in data:
+                self.problems.append(f'{path}: Lyn has no key "{key}". Did you mean "{meant[0]}"?')
+
+    @staticmethod
+    def _shown(value: Any) -> str:
+        shown = json.dumps(value, ensure_ascii=False)
+        return shown if len(shown) <= 60 else shown[:60] + "..."
 
     def _report(self, path: str, key: str, value: Any, expected: str, kept: str = "the default") -> None:
-        shown = json.dumps(value, ensure_ascii=False)
-        shown = shown if len(shown) <= 60 else shown[:60] + "..."
-        message = f'{path}: "{key}" must be {expected}, not {shown}. {kept[0].upper() + kept[1:]} is used.'
-        self.problems.append(message)
-        if message not in _reported:  # (a command may read the file more than once)
-            _reported.add(message)
-            log.warning("%s", message)
+        self.problems.append(f'{path}: "{key}" must be {expected}, not {self._shown(value)}. {kept[0].upper() + kept[1:]} is used.')
+
+    def take_over(self, before: Config, now: Config) -> None:
+        """Takes up what changed in lyn.json from one read to the next; what code set on this Config otherwise stays."""
+        for attribute in [*(attribute for attribute, _ in _KEYS.values()), "security_headers", "problems"]:
+            if getattr(now, attribute) != getattr(before, attribute):
+                setattr(self, attribute, getattr(now, attribute))
 
     @property
     def source_paths(self) -> list[str]:

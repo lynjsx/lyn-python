@@ -20,6 +20,7 @@ from .auth import Auth
 from .cache import Cache
 from .db import Db
 from .env import MASK, Env
+from .errors import CompileError
 from .http.request import Request, json_depth_ok, parse_json
 from .http.response import Response, without_controls
 from .migrations import Migrator
@@ -750,9 +751,18 @@ class StudioApi:
         self._profiler.clear()
         return {"ok": True}
 
+    def _found(self) -> list[CompileError]:
+        errors = self._project.check()
+        try:
+            self._project.refresh()
+        except CompileError as exc:  # also one whose code fails while the file loads, which check() doesn't do
+            if str(exc) not in {str(e) for e in errors}:
+                errors.append(exc)
+        return errors
+
     def diagnostics(self, req: Request) -> dict[str, Any]:
         problems = [
-            {"message": message(e.raw_message), "file": self._rel(e.file), "line": e.line, "column": e.col} for e in self._project.check()
+            {"message": message(e.raw_message), "file": self._rel(e.file), "line": e.line, "column": e.col} for e in self._found()
         ]
         files = [self._rel(f) for f in self._project._discover_files()]
         errors = dict.fromkeys(files, 0)
@@ -828,15 +838,13 @@ class StudioApi:
 
     def _refresh(self) -> None:
         """Takes up what was written. A file that didn't compile before is Diagnostics' to show, not this action's."""
-        from .errors import CompileError
-
         try:
             self._project.refresh()
         except CompileError:
             pass
 
     def _ui_errors(self, fn: Any) -> Any:
-        from .errors import CompileError, LynError
+        from .errors import LynError
 
         try:
             return fn()

@@ -505,8 +505,8 @@ class Cli:
     def _cmd_build(self) -> int:
         """Checks every file, fills the cache, and writes the entry files of a WSGI and an ASGI server."""
         target, _, _opts = self._target()
-        project = Project(Config.load_file(target))
-        errors = project.check()
+        project = Project(Config.load_file(target, report=False))
+        errors = [*project.config.problems, *project.check()]
         for err in errors:
             print(str(err), file=sys.stderr)
         if errors:
@@ -529,12 +529,15 @@ class Cli:
     def _cmd_check(self) -> int:
         target, _, opts = self._target()
         fmt = str(opts.get("format", "text"))
+        errors: list[CompileError] = []
         try:
-            cfg = Config.load_file(target)
+            cfg = Config.load_file(target, report=False)
+            config_file = target if os.path.isfile(target) else os.path.join(cfg.root, "lyn.json")
+            errors = [CompileError(p.removeprefix(f"{config_file}: "), file=config_file, line=1) for p in cfg.problems]
             project = Project(cfg)
-            errors = project.check()
+            errors += project.check()
         except CompileError as exc:
-            errors = [exc]
+            errors.append(exc)
             project = None
 
         if not errors and project is not None:
@@ -631,7 +634,11 @@ class Cli:
 
     def _cmd_cache(self) -> int:
         target, _, _opts = self._target()
-        project = Project.from_config(target)
+        project = Project(Config.load_file(target, report=False))
+        if project.config.problems:
+            for problem in project.config.problems:
+                print(problem, file=sys.stderr)
+            return 1
         count = project.write_cache()
         print(f"Compiled {count} files into {project.config.cache_path}")
         return 0
