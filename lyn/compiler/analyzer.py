@@ -16,7 +16,7 @@ from typing import Any
 
 from ..errors import CompileError
 from .flow import Base, Flow, Leaf, Reader, branches_as_ifs, in_scope, plain_assignments, stored_names
-from .jsx_ast import AttrNode, ComponentNode, ElementNode, ExprNode, FragmentNode
+from .jsx_ast import AttrNode, ComponentNode, ElementNode, ExprNode, FragmentNode, parse_expression
 from .jsx_parser import JsxParser
 from .py_to_js import EXCEPTIONS
 
@@ -1022,7 +1022,7 @@ class Analyzer:
             for attr in jnode.attrs:
                 if attr.kind == "expr" and fn_name in attr.value:
                     try:
-                        tree = ast.parse(attr.value, mode="eval")
+                        tree = parse_expression(attr.value)
                         if any(self._is_bare_call(n, fn_name) for n in ast.walk(tree)):
                             return True
                     except SyntaxError:
@@ -1032,7 +1032,7 @@ class Analyzer:
             return any(self._jsx_contains_call(c, fn_name) for c in jnode.children)
         if isinstance(jnode, ExprNode):
             try:
-                tree = ast.parse(jnode.code, mode="eval")
+                tree = parse_expression(jnode.code)
                 if any(self._is_bare_call(n, fn_name) for n in ast.walk(tree)):
                     return True
                 for jid in self._collect_jsx_ids(tree):
@@ -1054,7 +1054,7 @@ class Analyzer:
             return any(self._jsx_has_events(c) for c in jnode.children)
         if isinstance(jnode, ExprNode):
             try:
-                tree = ast.parse(jnode.code, mode="eval")
+                tree = parse_expression(jnode.code)
             except SyntaxError:
                 return False
             return any(self._jsx_has_events(self._jsx_nodes[jid]) for jid in self._collect_jsx_ids(tree))
@@ -1122,7 +1122,7 @@ class Analyzer:
         # 3. live() initializers (so live.js can refresh via /_lyn/rpc on push events)
         for lv in comp.live_vars:
             try:
-                tree = ast.parse(lv.init_code, mode="eval")
+                tree = parse_expression(lv.init_code)
                 self._scan_calls_for_server(tree, fn_by_name, comp)
             except SyntaxError:
                 pass
@@ -1136,7 +1136,7 @@ class Analyzer:
             for attr in jnode.attrs:
                 if EVENT_ATTR_RE.match(attr.name) and attr.kind == "expr":
                     try:
-                        tree = ast.parse(attr.value, mode="eval")
+                        tree = parse_expression(attr.value)
                         self._scan_calls_for_server(tree, fn_by_name, comp)
                         # onClick={save}: the file's function is what the click calls
                         if isinstance(tree.body, ast.Name) and tree.body.id in fn_by_name:
@@ -1151,7 +1151,7 @@ class Analyzer:
                 self._walk_jsx_for_server_calls(child, fn_by_name, comp)
         elif isinstance(jnode, ExprNode):
             try:
-                tree = ast.parse(jnode.code, mode="eval")
+                tree = parse_expression(jnode.code)
                 for jid in self._collect_jsx_ids(tree):
                     self._walk_jsx_for_server_calls(self._jsx_nodes[jid], fn_by_name, comp)
             except SyntaxError:

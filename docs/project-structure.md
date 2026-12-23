@@ -174,6 +174,7 @@ Compared with lyn-python 0.7.3. Most apps notice none of it; look for what yours
 
 - `Db.has_table()`, `Db.columns()` and the lists of roles and accounts raise when the database can't be reached. They said "no"
   or gave nothing before, which looked like an empty database.
+- While it can't be reached, visitors whose session is an account of the `users` table get a 500. They were taken for signed out before.
 - `query()` commits a write that returns rows (`INSERT ... RETURNING`).
 - A failed migration's message begins with the migration's name.
 - An entry of the file cache holds its key as text, so that Studio can list it.
@@ -188,6 +189,8 @@ Compared with lyn-python 0.7.3. Most apps notice none of it; look for what yours
 
 **Pages and answers**
 
+- An expression that goes on over several lines (`{note and` with the markup on the next line) is followed in the browser as one on a
+  single line is. Before, it stayed as the server had rendered it, and in a component that others use it was a `SyntaxError`.
 - `<select value={x}>` selects its option on the server already, and `<textarea value={True}>` holds `1`, as an input does.
 - A redirect to an address with a control character raises, and one with a space in front counts as another site's. A character
   outside ASCII is percent-encoded in `Location` (`/café` is `/caf%C3%A9`).

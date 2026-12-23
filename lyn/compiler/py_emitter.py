@@ -22,6 +22,7 @@ from .jsx_ast import (
     ExprNode,
     FragmentNode,
     TextNode,
+    parse_expression,
 )
 
 # The end of a line inside a statement, until lay_out(): it belongs to an expression in brackets or to a text, so that the
@@ -1035,7 +1036,7 @@ class PyEmitter:
         if "Page.path" in code:
             return True
         try:
-            tree = ast.parse(code, mode="eval")
+            tree = parse_expression(code)
         except SyntaxError:
             return False
 
@@ -1068,7 +1069,7 @@ class PyEmitter:
 
     def _extract_live_rpc(self, init_code: str) -> tuple[str | None, str]:
         try:
-            tree = ast.parse(init_code, mode="eval")
+            tree = parse_expression(init_code)
             body = tree.body
             if isinstance(body, ast.Call) and isinstance(body.func, ast.Name):
                 args = [ast.unparse(a) for a in body.args]

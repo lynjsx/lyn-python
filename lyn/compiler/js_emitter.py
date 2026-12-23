@@ -17,6 +17,7 @@ from typing import Any
 from ..errors import CompileError
 from .analyzer import CALL_STATE_SLOTS, CallSpec, ComponentDef, FileAnalysis, FunctionDef, is_browser_pure_expr
 from .flow import Base, Cond, Formula, Leaf, Unset, f_decided, f_or, stored_names
+from .jsx_ast import parse_expression
 from .py_emitter import IslandPlan
 from .py_to_js import Place, PyToJs, js_local
 
@@ -136,7 +137,7 @@ class JsEmitter:
 
     def _parse(self, code: str, line: int) -> ast.expr:
         try:
-            tree = ast.parse(code, mode="eval")
+            tree = parse_expression(code)
         except SyntaxError as exc:  # (the Analyzer reports these first)
             raise CompileError(
                 exc.msg or "Python syntax error", file=self._file, line=max(1, int(line or 1)) + max(0, (exc.lineno or 1) - 1)

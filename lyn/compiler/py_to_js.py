@@ -28,7 +28,7 @@ from typing import Any, Callable
 
 from ..errors import CompileError
 from .flow import Base, Cond, Flow, Formula, Halt, Leaf, Opaque, Unset, f_and, f_decided, f_lit, f_or, f_ways, may_be, jsx_id
-from .jsx_ast import VOID_TAGS, ComponentNode, ElementNode, ExprNode, FragmentNode, TextNode
+from .jsx_ast import VOID_TAGS, ComponentNode, ElementNode, ExprNode, FragmentNode, TextNode, parse_expression
 
 EVENT_ATTR_RE = re.compile(r"^on[A-Z]")
 # A key a JS object files among its integer keys, ahead of the others, in ascending order
@@ -427,7 +427,7 @@ class PyToJs:
         return CompileError(message, file=self._file, line=line, col=(col or 0) + 1)
 
     def _parse(self, code: str, line: int) -> ast.expr:
-        tree = ast.parse(code, mode="eval")
+        tree = parse_expression(code)
         ast.increment_lineno(tree, max(0, int(line or 1) - 1))
         return tree.body
 

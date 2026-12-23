@@ -155,6 +155,45 @@ class ConditionsFollowedTest(_Case):
             return <p>{size} INC</p> if n % 2 == 0 else <div>{size} INC</div>
         """)
 
+    def test_expressions_of_several_lines(self) -> None:
+        """Inside {...} a line may end anywhere, as inside brackets. The browser follows them as it does those of one line."""
+        seen = self.follows("""
+            n = state(start
+              + 0)
+            return <p title={n
+                + 1}>{"none" if n == 0
+                  else "some"} {n > 1 and
+                    <b>many {n
+                      * 2}</b>} INC</p>
+        """)
+        self.assertIn('<p title="1">none', seen[0])
+        self.assertIn('<p title="4">some <b>many 6</b>', seen[3])
+        # A handler, and markup in a component without a state
+        app = self.app("""
+def Note(text, big=False):
+    return <i>{text
+        if big
+        else text.lower()}</i>
+
+def save(n):
+    return n
+
+def Index():
+    n = state(0)
+    return <main><button id="b" onClick={lambda: (n := n + 1)
+        if n < 1
+        else save(n)}>{n}</button><Note
+        text="Hi" /></main>
+""")
+        self.assertIn("<i>hi</i>", self.get(app, "").body_string)
+        self.assertIn("save", app.project.server_registry._entries)
+
+    def test_a_mistake_in_an_expression_of_several_lines(self) -> None:
+        for code, line in (("a\n  + b)", 4), ("a\n  b", 3), ("(a\n  + b", 3)):
+            with self.subTest(code), self.assertRaises(CompileError) as raised:
+                FileCompiler.compile_source("def Box(a, b):\n    return <p>\n{" + code + "}</p>\n", file="box.lynpy")
+            self.assertEqual((raised.exception.file, raised.exception.line), ("box.lynpy", line))
+
     def test_markup_assigned_in_branches_has_live_handlers(self) -> None:
         app = self.app(component("""
             n = state(start)
