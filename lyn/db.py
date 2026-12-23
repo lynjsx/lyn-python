@@ -219,7 +219,8 @@ class Connection:
         return value
 
     def insert(self, sql: str, params: list[Any] | tuple[Any, ...] = ()) -> Any:
-        """Runs an INSERT of one row and returns the id the database gave it (0 when the table has none)."""
+        """Runs an INSERT of one row and returns the id the database gave it: 0 when the table has none, or when a trigger
+        left the row out."""
         if not (self._is_server and self.dialect == "postgres"):
             return self._execute(sql, params, id_of_added=True)
 
