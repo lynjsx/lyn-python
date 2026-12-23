@@ -198,7 +198,7 @@ class SourceExtensionTest(StudioCase):
 
     def test_an_apps_name_can_be_read_back(self) -> None:
         self.addCleanup(os.environ.pop, "APP_NAME", None)
-        for name in ("Café", 'Say "hi"', "Rocket \U0001f680", "back\\slash", "it's"):
+        for name in ("Café", 'Say "hi"', "Rocket \U0001f680", "back\\slash", "new\\name", "it's"):
             files = new_project("minimal", "2026_01_01_000000", name)
             root = self.folder()
             self.write(".env", files[".env"], root)
