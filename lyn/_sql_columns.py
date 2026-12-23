@@ -191,8 +191,6 @@ class _Reader:
         depth = 0
         for found in pattern.finditer(sql):
             kind, text = found.lastgroup or "", found.group()
-            if kind == "tag":
-                kind = "text"
             if kind == "skip":
                 continue
             if kind == "open":

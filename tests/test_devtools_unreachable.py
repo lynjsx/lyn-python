@@ -13,6 +13,7 @@ from devtools_base import PASSWORD, DevtoolsCase, Studio, call, cookies, data
 from lyn import Auth, Db
 from lyn.admin_panel import AdminPanel
 from lyn.db import Connection
+from lyn.errors import RateLimitError
 from lyn.permissions import Permissions
 
 ADMIN = {"x-lyn-admin": "1", "origin": "http://localhost:8080", "sec-fetch-site": "same-origin"}
@@ -104,6 +105,23 @@ class ConsoleTest(DevtoolsCase):
             body = {"email": "root@x.io", "password": PASSWORD}
             res = call(app, "POST", "/_lyn/admin/api/login", {**ADMIN, "host": "console.example", "origin": "http://console.example"}, body, peer="192.0.2.7")
         self.closed(res, True)
+
+    def test_other_errors_keep_their_own_answer(self) -> None:
+        """Not each error on the way to an account says that the database is away."""
+        app = self.app()
+        app.admin(ability="admin")
+        with patch.object(Auth, "user_from_request", side_effect=RateLimitError("Slow down", 7)):
+            res = call(app, "GET", "/_lyn/admin/api/schema", ADMIN)
+        self.assertEqual((res.status, data(res)["error"]), (429, "Slow down"))
+
+        def resolver(request: Any) -> Any:
+            raise KeyError("a mistake of the app")
+
+        app.project.config.auth_resolver = resolver
+        for path, headers in (("/_lyn/admin", PAGE), ("/_lyn/admin/api/schema", ADMIN)):
+            res = call(app, "GET", path, headers)
+            self.assertEqual(res.status, 500)
+            self.assertIn("a mistake of the app", res.body_string)
 
     def test_a_driver_whose_connection_ended(self) -> None:
         native = sqlite3.connect(":memory:", check_same_thread=False)

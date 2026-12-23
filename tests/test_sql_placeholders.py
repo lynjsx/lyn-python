@@ -93,6 +93,8 @@ CASES = (
     ('UPDATE t SET secret = u.s FROM unnest(?, ?) AS u (id, s) WHERE t.id = u.id AND b = ?', 'id+s+? id+s+? b'),
     ('SELECT * FROM login(?, LOWER(?)) WHERE a = ?', '? ? a'),
     ('INSERT INTO t (a, secret) VALUES (1, :v) ON CONFLICT DO UPDATE SET n = :n::int', ':v=secret :n=n'),
+    ('INSERT INTO t (a, secret, b) VALUES (?2, :v, ?1)', ':v=secret b a'),
+    ("SELECT $x$ a = ? $x$, b FROM t WHERE secret = ? AND a = $$ ? $$", 'secret'),
     (')) ] END , ? (', ''),
     ("INSERT INTO t (a, b) VALUES (%s, %s)", "a b"),
     ("SELECT * FROM t WHERE secret = %s AND note = '%s'", "secret"),

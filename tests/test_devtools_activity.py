@@ -577,6 +577,8 @@ class SchedulesTest(ActivityCase):
             os.utime(path, (time.time() - 90,) * 2)
         task_runs._remove_old(folder)
         self.assertEqual([os.path.exists(path) for path in (dead, alive, fresh, odd, lock, other)], [False, True, True, False, True, True])
+        with patch.object(os, "kill", side_effect=PermissionError):  # (another account's program has the number: it may be waiting)
+            self.assertTrue(task_runs._is_waited_for("1234-6ab.json"))
         os.utime(lock, (time.time() - 8 * 86_400,) * 2)
         task_runs._remove_old(folder)
         self.assertFalse(os.path.exists(lock))
@@ -728,6 +730,11 @@ class RunsKeptTest(ActivityCase):
             with open(path, "rb+") as fh:
                 self.assertTrue(_fs.try_lock(fh.fileno()))
             os.remove(path)
+        run = store.run_started(self.KEY)
+        with patch.object(activity_store, "unlock", side_effect=OSError("no locks on this disk")):
+            store.run_lost(run)
+        with self.assertRaises(OSError):
+            os.fstat(run.fd)
         self.assertEqual((store.reason(None), store.reason("x")), ("The task failed", "x"))
 
     def test_the_newest_start_counts(self) -> None:
