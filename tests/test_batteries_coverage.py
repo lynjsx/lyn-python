@@ -657,7 +657,6 @@ class StorageQueueServiceMiscCoverageTest(unittest.TestCase):
         self.assertEqual(drv.sent, [])
 
         fake_smtp = MagicMock()
-        fake_smtp.__enter__.return_value = fake_smtp
         with patch("smtplib.SMTP", return_value=fake_smtp):
             sd = SmtpDriver(host="127.0.0.1", port=1025)
             sd.deliver(Message(to="u@x.com", from_addr="a@x.com", subject="both", html="<b>h</b>", text="t", headers={"X-Tag": "1"}))

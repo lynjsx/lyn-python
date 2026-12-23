@@ -240,11 +240,10 @@ class Feedback1SecurityTest(unittest.TestCase):
             def __init__(self, *a: object, **k: object) -> None:
                 seen["init"] = k.get("context")
 
-            def __enter__(self) -> "FakeSMTP":
-                return self
-
-            def __exit__(self, *a: object) -> None:
+            def quit(self) -> None:
                 pass
+
+            close = quit
 
             def starttls(self, context: object = None) -> None:
                 seen["starttls"] = context

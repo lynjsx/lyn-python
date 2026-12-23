@@ -919,11 +919,10 @@ class MailTest(ActivityCase):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 pass
 
-            def __enter__(self) -> Any:
-                return self
-
-            def __exit__(self, *exc: Any) -> None:
+            def quit(self) -> None:
                 pass
+
+            close = quit
 
             def send_message(self, em: Any) -> None:
                 sent.append(em.as_string())
