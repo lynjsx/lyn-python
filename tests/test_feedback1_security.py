@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import hmac
 import json
 import os
@@ -441,6 +442,10 @@ class Feedback1SecurityTest(unittest.TestCase):
         statuses: list[int] = []
         app({"REQUEST_METHOD": "POST", "PATH_INFO": "/x", "CONTENT_LENGTH": "4096", "wsgi.input": Endless()}, lambda s, h: statuses.append(int(s.split()[0])))
         self.assertEqual(statuses, [413])
+        # The visitor went away in the middle: half a request is not the request
+        for came, status in ((b"amount=1", 400), (b"", 400), (b"amount=100", 404)):
+            app({"REQUEST_METHOD": "POST", "PATH_INFO": "/x", "CONTENT_LENGTH": "10", "wsgi.input": io.BytesIO(came)}, lambda s, h: statuses.append(int(s.split()[0])))
+            self.assertEqual(statuses[-1], status, came)
 
         async def asgi_big() -> int:
             sent: list[dict] = []

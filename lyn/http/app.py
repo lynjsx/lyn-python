@@ -34,7 +34,7 @@ from ..runtime.server_registry import check_auth, check_permissions, coerce_argu
 from ..service import SIG_HEADER, Service
 from ..storage import Storage
 from ..studio import RequestProfiler, Studio
-from .request import JsonBodyError, PayloadTooLarge, Request
+from .request import BodyCutShort, JsonBodyError, PayloadTooLarge, Request
 from .response import Response
 
 log = logging.getLogger("lyn")
@@ -285,7 +285,7 @@ class App:
         self.serving()
         try:
             req = Request.from_wsgi(environ, max_body_bytes=self.project.config.max_body_bytes)
-        except PayloadTooLarge as exc:
+        except (PayloadTooLarge, BodyCutShort) as exc:
             return self._error_json(exc).to_wsgi(start_response)
         res = self._dispatch_with_middleware(req)
         return res.to_wsgi(start_response)
