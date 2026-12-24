@@ -22,6 +22,7 @@ from .compiler.browser_components import BrowserComponents
 from .compiler.file_compiler import CompiledFile, FileCompiler
 from .compiler.py_emitter import compile_module
 from .config import Config, ConfigError
+from .env import Env
 from .errors import CompileError, LynError
 from .events import Events
 from .runtime.browser_runtime import BrowserRuntime
@@ -121,6 +122,7 @@ class Project:
             self.config = Config.load_file(config)
         else:
             self.config = Config()
+        Env.built(self.config.was_built())
 
         self.compiled_files: dict[str, CompiledFile] = {}
         self._modules: dict[str, types.ModuleType] = {}
@@ -954,7 +956,7 @@ class Project:
 
         from .permissions import Permissions
 
-        title = RawHtml.escape(page_snap.get("title") or "Lyn Python")
+        title = RawHtml.escape(page_snap.get("title") or self.config.title)
         head_tags = "\n".join(page_snap.get("head") or [])
         csrf_meta = f'<meta name="csrf-token" content="{RawHtml.escape(csrf_token)}">' if csrf_token else ""
         rpc_meta = (

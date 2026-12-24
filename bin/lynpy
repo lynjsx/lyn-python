@@ -4,7 +4,7 @@
 import os
 import sys
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # (also when it is run through a link)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 

@@ -1,6 +1,6 @@
 """Schema migrations, tracked in `_lyn_migrations`: a list of (name, SQL), or the files of database/migrations.
 
-    # database/migrations/20261218120000_create_posts.py
+    # database/migrations/2026_12_18_120000_create_posts.py
     def up(schema, db):
         schema.create("posts", lambda t: (t.id(), t.string("title"), t.timestamps()))
 
@@ -18,7 +18,7 @@ import re
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Union
 
 from ._dialects import DbError, tidy_up
@@ -33,6 +33,29 @@ _DOWN_RE = re.compile(r"^--\s*down\s*$", re.IGNORECASE | re.MULTILINE)
 # The advisory lock on PostgreSQL that one migrator holds while it works ("lyn" and a number)
 _PG_LOCK = 0x6C796E01
 _BUSY = "Another migration of this database is still running"
+
+
+# The time that the name of a new migration begins with (older versions wrote it without the _)
+_STAMP = "%Y_%m_%d_%H%M%S"
+_STAMP_RE = re.compile(r"(?:\d{4}_\d\d_\d\d_\d{6}|\d{14})(?=_)", re.ASCII)
+
+
+def new_stamp(directory: str, now: datetime | None = None) -> str:
+    """What a new file's name in `directory` begins with: the time, in UTC. Migrations run in the order of their names, so
+    it is always later than that of the newest one there: of two in the same second, the later one gets the next."""
+    stamp = (now or datetime.now(timezone.utc)).strftime(_STAMP)
+    names = os.listdir(directory) if os.path.isdir(directory) else []
+    newest = max((m.group(0) for m in map(_STAMP_RE.match, names) if m), default="")
+    return stamp if newest < stamp else next_stamp(newest)
+
+
+def next_stamp(stamp: str) -> str:
+    """The stamp of a second later."""
+    digits = stamp.replace("_", "")
+    try:
+        return (datetime.strptime(digits, "%Y%m%d%H%M%S") + timedelta(seconds=1)).strftime(_STAMP)
+    except (ValueError, OverflowError):  # (no time: 2026_99_99_000000)
+        return f"{int(digits or 0) + 1:014d}"
 
 
 @dataclass
@@ -72,6 +95,19 @@ def _name_it(exc: Exception, name: str) -> None:
 class Migrator:
     # Seconds to wait for another process that migrates the same database
     LOCK_WAIT = 60
+    # While a command such as `lynpy migrate:status` runs the app's bootstrap file, what that file would migrate waits: the
+    # command says what ran, or runs it itself. "folder": what run_dir() would run, "all": run() too
+    _held = ""
+
+    @classmethod
+    @contextmanager
+    def hold(cls, what: str) -> Iterator[None]:
+        """An app migrates in its bootstrap file when it is served, not in a command."""
+        before, Migrator._held = Migrator._held, what
+        try:
+            yield
+        finally:
+            Migrator._held = before
 
     def __init__(self, conn: Connection | None = None) -> None:
         if conn is None:
@@ -85,6 +121,8 @@ class Migrator:
         (schema, connection). Started twice at once (two clicks, or the command and Studio), each migration still runs
         once."""
         ran: list[str] = []
+        if Migrator._held == "all":
+            return ran
         with self._alone():
             self._ensure_table()
             applied = {r["name"] for r in self._conn.query("SELECT name FROM _lyn_migrations")}
@@ -158,7 +196,7 @@ class Migrator:
         return out
 
     def run_dir(self, directory: str = DIRECTORY) -> list[str]:
-        return self.run([(m.name, m.up) for m in self.files(directory)])
+        return [] if Migrator._held else self.run([(m.name, m.up) for m in self.files(directory)])
 
     def rollback(self, directory: str = DIRECTORY, *, steps: int = 1) -> list[str]:
         """Undoes the last batch (or the last `steps` ones) with the files' down parts; returns the names undone."""

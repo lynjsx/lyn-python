@@ -190,7 +190,7 @@ class SourceExtensionTest(StudioCase):
             self.assertEqual("lpy", json.loads(self.read(os.path.join(root, "lyn.json")))["extension"])
             self.assertEqual(0, self.lynpy("check", root)[0], preset)
             # A second run adds no file beside the first ones
-            self.assertEqual(0, self.lynpy("new", root, f"--{preset}")[0])
+            self.assertEqual(1, self.lynpy("new", root, f"--{preset}")[0])
             self.assertEqual([], glob.glob(os.path.join(root, "ui", "**", "*.lynpy"), recursive=True), preset)
             self.reset()
         usual = new_project("minimal", "2026_01_01_000000")

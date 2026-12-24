@@ -6,9 +6,11 @@
 ## Install & Verification Loop
 
 ```bash
+python3 -m venv .venv && . .venv/bin/activate   # Ubuntu, Debian: sudo apt install python3 python3-venv git
 pip install "git+https://github.com/lynjsx/lyn-python@v0.8.0"   # not on PyPI; or, in a clone: pip install -e .
-lynpy new my-app && cd my-app                   # scaffold project (--preset=minimal|api|saas)
-lynpy make:crud Task --fields='title:string,done:bool'  # page + table behind @auth (also make:page|component|model|migration)
+lynpy new my-app && cd my-app                   # default starter: /register, /login, /dashboard (or --minimal|--api|--saas)
+lynpy migrate                                   # its users table
+lynpy make:crud Task --fields='title:string,done:bool'  # page + table behind @auth, the users table for role admin, --public for everybody (also make:page|component|model|migration)
 lynpy migrate                                   # database/migrations/*.py|*.sql (migrate:rollback, migrate:status)
 lynpy check --format=json                       # static JSX + Python ast diagnostics (exit 0/1; also --format=github)
 lynpy list --json                               # inspect discovered pages, endpoints, components, RPCs

@@ -1,4 +1,4 @@
-"""What `lynpy new`, `make:crud` and the other `make:` commands write.
+"""What `make:crud` and the other `make:` commands write (`lynpy new`: starters.py).
 
 `make:crud Task` writes a page that lists, searches, sorts, pages, creates, edits and deletes the rows of a table, behind
 sign-in. Every name that goes into the code is checked to be a plain identifier, and labels are written as string
@@ -10,15 +10,14 @@ from __future__ import annotations
 import json
 import os
 import re
-import secrets
 import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from ._sources import EXTENSIONS, stem, target
-from ._sources import extension as source_extension
+from ._sources import target
 from .errors import LynError
 from .model import plural, singular, snake
+from .starters import PRESETS, app_name, entry_file, new_project  # noqa: F401 (this was their module)
 
 if TYPE_CHECKING:
     from .db import Connection
@@ -31,7 +30,6 @@ AUTOMATIC = ("id", "created_at", "updated_at", "deleted_at")
 SENSITIVE_RE = re.compile(
     r"password|passwd|secret|token|api_?key|salt|otp|^roles?$|^is_(?:admin|staff|superuser)$|^admin$|permissions?$"
 )
-PRESETS = ("minimal", "api", "saas")
 
 
 class ScaffoldError(LynError):
@@ -506,277 +504,6 @@ __CELLS__
     )
 '''
 
-# --- lynpy new ---------------------------------------------------------------
-
-_STYLE_CSS = """body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
-header { background: #1e293b; border-bottom: 1px solid #334155; padding: 14px 24px; display: flex; gap: 16px; align-items: center; }
-header a { color: #93c5fd; text-decoration: none; font-weight: 600; }
-main { max-width: 820px; margin: 32px auto; padding: 0 20px; }
-.card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 24px; }
-button { background: #2563eb; color: white; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 600; cursor: pointer; }
-input { background: #0f172a; border: 1px solid #475569; color: #f8fafc; padding: 8px 12px; border-radius: 6px; }
-"""
-
-_LAYOUT = '''def Layout(children=None):
-    Page.head('<link rel="stylesheet" href="/style.css">')
-    return (
-        <div>
-            <header>
-                <strong>lyn-python</strong>
-                <a href="/">Home</a>
-                <a href="/about">About</a>__LINKS__
-            </header>
-            <main>{children}</main>
-        </div>
-    )
-'''
-
-_INDEX = '''import platform
-from datetime import datetime
-
-def greet_server(name: str) -> str:
-    clean = str(name).strip() or "Pythonista"
-    return f"Hello {clean} from Python {platform.python_version()} at {datetime.now().strftime('%H:%M:%S')}!"
-
-def Index():
-    Page.title("Welcome to lyn-python")
-    name = state("Python Dev")
-    reply = state("")
-
-    def say_hi():
-        reply = greet_server(name)
-
-    return (
-        <section class="card">
-            <h1>Welcome to lyn-python</h1>
-            <Counter />
-            <hr />
-            <div style="display:flex;gap:8px;margin-top:12px">
-                <input value={name} onInput={lambda e: (name := e.target.value)} />
-                <button onClick={say_hi}>Call Python Server</button>
-            </div>
-            {<p>{reply}</p> if reply != "" else None}
-        </section>
-    )
-'''
-
-_ABOUT = '''def About():
-    Page.title("About — lyn-python")
-    return (
-        <section class="card">
-            <h1>Zero-JS Static Page</h1>
-            <p>This page has no state or handlers, so it ships 0 bytes of component JavaScript.</p>
-        </section>
-    )
-'''
-
-_API = '''from datetime import datetime, timezone
-
-@route("/api/health")
-def health():
-    return {"ok": True, "time": datetime.now(timezone.utc).isoformat()}
-
-@route("/api/echo/{id}")
-def echo(id: int, q: str = ""):
-    return {"id": id, "q": q}
-'''
-
-_BOOTSTRAP = '''"""Runs once per process (lynpy serve, lynpy migrate, lynpy queue:work), before any page or function."""
-
-import os
-
-from lyn import Auth, Db, Env, Live, Queue
-
-root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-Env.load(os.path.join(root, ".env"))
-# The database: DB_DATABASE in .env (lyn.json's "database" is used when this file connects none)
-Db.connect(os.path.join(root, Env.get("DB_DATABASE", "database/app.sqlite")), wal=True, foreign_keys=True)
-Queue.use_database()
-Live.use_database()
-# The column Auth.attempt() checks, and where an @auth page sends a visitor
-Auth.configure(password_column="password_hash", login_redirect="/auth/login")
-'''
-
-# --minimal and --api: no database code (lyn.json's "database" still gives the app one)
-_BOOTSTRAP_PLAIN = '''"""Runs once per process (lynpy serve, lynpy migrate, lynpy queue:work), before any page or function.
-Connect a database, register services and middleware here: app.use(...)."""
-
-import os
-
-from lyn import Env
-
-root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-Env.load(os.path.join(root, ".env"))
-'''
-
-_COUNTER = '''def Counter(start: int = 0):
-    count = state(start)
-
-    def inc():
-        count += 1
-
-    return (
-        <div class="counter">
-            <p>Clicked <strong>{count}</strong> times.</p>
-            <button onClick={inc}>Increment</button>
-        </div>
-    )
-'''
-
-_USERS = '''def up(schema, db):
-    def users(t):
-        t.id()
-        t.string("email").unique()
-        t.string("password_hash")
-        t.string("role", 40).default("member")
-        t.timestamps()
-
-    schema.create("users", users)
-
-
-def down(schema, db):
-    schema.drop("users")
-'''
-
-_API_AUTH = '''from lyn import Response
-
-@route("/signup", method="POST")
-@rate_limit(max=5, per=60)
-def signup(email: str, password: str):
-    clean = validate({"email": email, "password": password}, {"email": "required|email|max:254", "password": "required|min:8|max:200"})
-    address = clean["email"].strip().lower()
-    if Db.table("users").where("email", address).exists():
-        return Response.redirect("/auth/signup?error=taken")
-    Db.table("users").insert({"email": address, "password_hash": Auth.hash_password(clean["password"])})
-    Auth.attempt(email=address, password=clean["password"])
-    return Response.redirect("/dashboard")
-
-@route("/login", method="POST")
-@rate_limit(max=5, per=60)
-def login(email: str, password: str):
-    if not Auth.attempt(email=email.strip().lower(), password=password):
-        return Response.redirect("/auth/login?error=1")
-    return Response.redirect("/dashboard")
-
-@route("/logout", method="POST")
-def logout():
-    Auth.logout()
-    return Response.redirect("/")
-'''
-
-_LOGIN = '''def Login(request=None):
-    Page.title("Sign in")
-    return (
-        <form method="post" action="/login" class="card">
-            <h1>Sign in</h1>
-            {<p>Wrong email or password.</p> if request.query.get("error") else None}
-            <input name="email" type="email" placeholder="Email" />
-            <input name="password" type="password" placeholder="Password" />
-            <button type="submit">Sign in</button>
-            <p><a href="/auth/signup">Create an account</a></p>
-        </form>
-    )
-'''
-
-_SIGNUP = '''def Signup(request=None):
-    Page.title("Create an account")
-    return (
-        <form method="post" action="/signup" class="card">
-            <h1>Create an account</h1>
-            {<p>There is an account with this email already.</p> if request.query.get("error") else None}
-            <input name="email" type="email" placeholder="Email" />
-            <input name="password" type="password" minlength="8" placeholder="Password (8+ characters)" />
-            <button type="submit">Sign up</button>
-        </form>
-    )
-'''
-
-_DASHBOARD = '''@auth
-def Dashboard():
-    Page.title("Dashboard")
-    return (
-        <section class="card">
-            <h1>Hello {Auth.user()["email"]}</h1>
-            <form method="post" action="/logout"><button type="submit">Sign out</button></form>
-        </section>
-    )
-'''
-
-
-def app_name(folder: str) -> str:
-    """The app's name from its folder: my-shop is "My Shop"."""
-    words = [w for w in re.split(r"[\W_]+", os.path.basename(os.path.normpath(folder))) if w]
-    return " ".join(w[:1].upper() + w[1:] for w in words) or "My App"
-
-
-def _env_text(value: str) -> str:
-    """A value of a .env file that is read back as it was: one line in double quotes, single ones around a backslash."""
-    value = " ".join(value.split())
-    return f"'{value}'" if "\\" in value else '"' + value.replace('"', '\\"') + '"'
-
-
-def new_project(preset: str, stamp: str, name: str = "My App", extension: str = EXTENSIONS[0]) -> dict[str, str]:
-    """The files of a new project, by path: the layout every Lyn port writes (docs/project-structure.md). `stamp`
-    starts the name of its first migration; `extension`: of its source files."""
-    files = _new_files(preset, stamp, name, extension)
-    return {f"{stem(path)}.{extension}" if source_extension(path) else path: content for path, content in files.items()}
-
-
-def _new_files(preset: str, stamp: str, name: str, extension: str) -> dict[str, str]:
-    config = {
-        "name": name,
-        "sources": ["ui"],
-        "pages": "ui/pages",
-        "components": "ui/components",
-        "extension": extension,
-        "public": "public",
-        "cache": ".lyn-cache",
-        "navigation": "spa",
-        "bootstrap": "app/bootstrap.py",
-        "database": "database/app.sqlite",
-        "migrations": "database/migrations",
-        "port": 8080,
-    }
-    links = '\n                <a href="/dashboard">Dashboard</a>' if preset == "saas" else ""
-    files = {
-        "lyn.json": json.dumps(config, indent=4, ensure_ascii=False).replace('[\n        "ui"\n    ]', '["ui"]') + "\n",
-        # Sessions and signed links use APP_KEY: without one, each start would sign everyone out
-        ".env": (
-            f"APP_ENV=local\nAPP_NAME={_env_text(name)}\nAPP_KEY={secrets.token_hex(32)}\n"
-            "# The SQLite file (lyn.json \"database\"); app/bootstrap.py may connect another database\n"
-            "DB_DATABASE=database/app.sqlite\n"
-        ),
-        ".gitignore": ".env\n.lyn-cache/\ndatabase/*.sqlite\ndatabase/*.sqlite-*\n__pycache__/\n",
-        "app/bootstrap.py": _BOOTSTRAP if preset == "saas" else _BOOTSTRAP_PLAIN,
-        "public/style.css": _STYLE_CSS,
-        "database/migrations/.gitkeep": "",
-    }
-    if preset == "api":
-        files |= {"ui/api/endpoints.lynpy": _API, "ui/pages/.gitkeep": "", "ui/components/.gitkeep": ""}
-        return files
-    files |= {
-        "ui/pages/layout.lynpy": _LAYOUT.replace("__LINKS__", links),
-        "ui/pages/index.lynpy": _INDEX,
-        "ui/pages/about.lynpy": _ABOUT,
-        "ui/components/Counter.lynpy": _COUNTER,
-    }
-    if preset == "saas":
-        files |= {
-            f"database/migrations/{stamp}_create_users.py": _USERS,
-            "ui/api/auth.lynpy": _API_AUTH,
-            "ui/pages/auth/login.lynpy": _LOGIN,
-            "ui/pages/auth/signup.lynpy": _SIGNUP,
-            "ui/pages/dashboard.lynpy": _DASHBOARD,
-        }
-    return files
-
-
-def entry_file(kind: str) -> str:
-    """wsgi.py or asgi.py: what the production server loads."""
-    name, value = ("application", "wsgi_app") if kind == "wsgi" else ("app", "AsgiApp")
-    return f"import os\n\nfrom lyn import {value}\n\n{name} = {value}(os.path.dirname(os.path.abspath(__file__)))\n"
-
-
 # Words that are a plural already, or have none
 _NO_PLURAL = frozenset("people children men women data media series species news information equipment staff feedback".split())
 
@@ -832,27 +559,29 @@ def generate_crud(
     *,
     fields: str | None = None,
     virtual: bool = False,
-    guard: str = "@auth",
+    guard: str | None = None,
+    accounts_open: bool = True,
     overwrite: bool = False,
-    stamp: str | None = None,
 ) -> dict[str, object]:
     """Writes the CRUD page of `model` into the project's pages folder (`lynpy make:crud`, Studio's CRUD generator).
 
     Reads the table's columns, or makes the table (a migration, run at once) from `fields`. Returns the page's
-    `path`, `component`, `table` and `route`, the `migration` file made (or None) and the columns `left_out`. An app
-    that compiled before still does: if the new page doesn't fit in it, nothing is written."""
+    `path`, `component`, `table` and `route`, the `migration` file made (or None), the columns `left_out` and the `guard`.
+    An app that compiled before still does: if the new page doesn't fit in it, nothing is written.
+
+    `guard`: `@auth` for whoever is signed in, `@auth("ability")`, "" for everybody. None: whoever is signed in, and for
+    the table of accounts, admins. `accounts_open=False`: that table stays the admins' with "" too."""
     with _crud_lock:
-        return _generate_crud(project, model, fields, virtual, guard, overwrite, stamp)
+        return _generate_crud(project, model, fields, virtual, guard, accounts_open, overwrite)
 
 
 def _generate_crud(
-    project: object, model: str, fields: str | None, virtual: bool, guard: str, overwrite: bool, stamp: str | None
+    project: object, model: str, fields: str | None, virtual: bool, guard: str | None, accounts_open: bool, overwrite: bool
 ) -> dict[str, object]:
-    from datetime import datetime, timezone
-
+    from .auth import Auth
     from .compiler.file_compiler import FileCompiler
     from .db import Db
-    from .migrations import Migrator
+    from .migrations import Migrator, new_stamp
 
     cfg = project.config  # type: ignore[attr-defined]
     wanted = parse_fields(fields) if fields else None
@@ -860,6 +589,9 @@ def _generate_crud(
         raise ScaffoldError('This app has no pages folder ("pages" in lyn.json)')
     conn = Db.connection()
     crud, there = _crud_of(conn, model)
+    if crud.table.lower() in ("users", Auth.table_name().lower()) and (guard is None or not guard and not accounts_open):
+        guard = '@auth("admin")'
+    guard = "@auth" if guard is None else guard
     path = target(cfg.pages_path, crud.file, cfg.extension)
     if os.path.lexists(path) and not overwrite:
         raise ScaffoldError(f"{path} exists already: pass --force to replace it")
@@ -898,10 +630,10 @@ def _generate_crud(
 
     directory, made = cfg.migrations_path, None
     if new_table:
-        waiting = [m.name for m in Migrator.files(directory) if m.name.endswith(f"_create_{crud.table}")]
+        waiting = [m.name for m in Migrator.files(directory) if m.name.endswith((f"_create_{crud.table}", f"_create_{crud.table}_table"))]
         if waiting:
             raise ScaffoldError(f"The migration {waiting[0]} makes the table {crud.table}: run it first (lynpy migrate)")
-        name = f"{stamp or datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_create_{crud.table}"
+        name = f"{new_stamp(directory)}_create_{crud.table}"
         made = os.path.join(directory, name + ".py")
     problem = project.new_problem()  # type: ignore[attr-defined]
     before = None

@@ -595,8 +595,9 @@ class RuledOutOnTheServerTest(_Case):
                 Page.redirect("/" + secret)
             return <p>INC</p>
         """)
+        app.project.config.name = "The App"
         guest = self.drive(app, "n=0&admin=0", ["b"])[1]
-        self.assertEqual((guest["title"], guest["left"]), ("Lyn Python", []))
+        self.assertEqual((guest["title"], guest["left"]), ("The App", []))
         self.assertNotIn('name="k"', guest["head"])
         admin = self.drive(app, "n=0&admin=1", ["b"])[1]
         self.assertEqual((admin["title"], admin["left"]), (SECRET + " 1", ["https://app.test/" + SECRET]))

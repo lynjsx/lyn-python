@@ -21,6 +21,9 @@ class Env:
     # The notes about unknown names that this process has given already
     _said: set[str] = set()
 
+    # Whether the app that runs here was built for a server (see built)
+    _built = False
+
     # The values read from .env files by load(), for Studio's .env view (the process environment is not in here)
     _loaded: dict[str, str] = {}
 
@@ -129,14 +132,23 @@ class Env:
         return None
 
     @classmethod
+    def built(cls, yes: bool) -> None:
+        """An app that `lynpy build` compiled is for a server: without a word about where it runs, that is production.
+        (Project says so; `lynpy serve` is where one develops, also after a build.)"""
+        Env._built = bool(yes)
+
+    @classmethod
     def is_production(cls) -> bool:
         """True when `LYN_ENV`, else `APP_ENV`, names a production deployment.
 
         A name that isn't one of `development`, `dev`, `local`, `test` and `testing` counts as production too (`staging`,
-        or a misspelled `prodution`), and the log says so once. Without either variable it is development.
+        or a misspelled `prodution`), and the log says so once. Without either variable it is development, but for an app
+        that was built (`lynpy build`).
         """
         stage = cls._stage()
-        if stage is None or stage[1].lower() in DEVELOPMENT:
+        if stage is None:
+            return Env._built
+        if stage[1].lower() in DEVELOPMENT:
             return False
         note = cls.unknown_stage()
         if note is not None and note not in cls._said:

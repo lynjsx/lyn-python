@@ -38,6 +38,7 @@ from .request import BodyCutShort, JsonBodyError, PayloadTooLarge, Request
 from .response import Response
 
 log = logging.getLogger("lyn")
+_LYN = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep
 
 MIME_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -291,11 +292,18 @@ class App:
         res = self._dispatch_with_middleware(req)
         return res.to_wsgi(start_response)
 
+    @staticmethod
+    def warn_without_key() -> None:
+        """Said once, at the start: in production Auth refuses to sign anything without a key."""
+        if Env.is_production() and not Auth.has_secret():
+            log.warning("APP_KEY isn't set (nor LYN_APP_SECRET): in production nobody can sign in without one. Make it with: python3 -c 'import secrets; print(secrets.token_hex(32))'")
+
     def serving(self) -> None:
         """This process answers for a server (WSGI, ASGI, Django). Where Studio is on, which is in development, its list has
         the mails the process sends from now on."""
         if not self._serving:
             self._serving = True
+            self.warn_without_key()
             if self.project.config.studio_enabled():
                 ActivityStore.keep_in(self.project.config.cache_path)
 
@@ -507,9 +515,21 @@ class App:
             return True
         return "text/html" in accept or req.header("x-lyn-navigate") == "1"
 
+    @staticmethod
+    def _log_failure(exc: BaseException) -> None:
+        """What the terminal or the server's log says: a mistake in a source file is one line with its place, and any other
+        error has its traceback from the app's own code on, without the way Lyn took there."""
+        if isinstance(exc, CompileError):
+            log.error("%s", exc)
+            return
+        trace = exc.__traceback__
+        while trace is not None and trace.tb_frame.f_code.co_filename.startswith(_LYN):
+            trace = trace.tb_next
+        log.error("Lyn request failed", exc_info=(type(exc), exc, trace or exc.__traceback__))
+
     def _error_html(self, req: Request, exc: BaseException) -> Response:
         """The HTML 500 page, which `hmr.js` shows over the page that is open. (error_details: who may read what)"""
-        log.error("Lyn request failed", exc_info=exc)
+        self._log_failure(exc)
         req.unexpected_error = exc
         body = error_details.page(exc, self.project.config, req)
         return Response.html(body, status=500, headers={"cache-control": "no-store"})
@@ -540,7 +560,7 @@ class App:
             if isinstance(exc, RateLimitError):
                 headers["retry-after"] = str(exc.retry_after)
             return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=exc.status, headers=headers)
-        log.error("Lyn request failed", exc_info=exc)
+        self._log_failure(exc)
         if req is not None:
             req.unexpected_error = exc
         return Response.json({"ok": False, **error_details.fields(exc, self.project.config, req)}, status=500, headers=no_store)
