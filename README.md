@@ -2,6 +2,8 @@
 
 > **Zero-dependency full-stack JSX-in-Python framework (`v0.8.0`)** — part of the [LynJSX](https://lynjsx.com) family alongside **Lyn PHP** (`.lyn`), **Lyn Ruby** (`.lynr`), **Lyn Go** (`.lyng`), and **Lyn Perl** (`.lynp`).
 
+**[Lyn Python on lynjsx.com](https://lynjsx.com/python)** · [Guides](https://lynjsx.com/python/docs) · [Live demos](https://lynjsx.com/python/demo)
+
 Write server-rendered HTML, reactive browser islands, HTML5 Drag-and-Drop, realtime `live()` subscriptions, durable job queues with live progress, native SQLite3 / DB-API queries, S3/R2 uploads, and component HTML emails **directly in modern Python 3.10+** — compiled natively with Python's built-in `ast` module, with **0 external PyPI dependencies** and **0 bytes of JS** on static pages.
 
 ```python
