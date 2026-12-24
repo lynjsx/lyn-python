@@ -1,6 +1,6 @@
 # Lyn Python (`.lynpy`)
 
-> **Zero-dependency full-stack JSX-in-Python framework (`v0.8.0`)** — part of the [LynJSX](https://lynjsx.com) family alongside **Lyn PHP** (`.lyn`), **Lyn Ruby** (`.lynr`), **Lyn Go** (`.lyng`), and **Lyn Perl** (`.lynp`).
+> **Zero-dependency full-stack JSX-in-Python framework (`v0.9.0`)** — part of the [LynJSX](https://lynjsx.com) family alongside **Lyn PHP** (`.lyn`), **Lyn Ruby** (`.lynr`), **Lyn Go** (`.lyng`), and **Lyn Perl** (`.lynp`).
 
 **[Lyn Python on lynjsx.com](https://lynjsx.com/python)** · [Guides](https://lynjsx.com/python/docs) · [Live demos](https://lynjsx.com/python/demo)
 
@@ -21,11 +21,11 @@ outside one):
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-pip install "git+https://github.com/lynjsx/lyn-python@v0.8.0"
+pip install "git+https://github.com/lynjsx/lyn-python@v0.9.0"
 ```
 
 In a new terminal, run `. .venv/bin/activate` again first. For a `lynpy` that is always there, install it with
-[pipx](https://pipx.pypa.io) instead: `pipx install "git+https://github.com/lynjsx/lyn-python@v0.8.0"`.
+[pipx](https://pipx.pypa.io) instead: `pipx install "git+https://github.com/lynjsx/lyn-python@v0.9.0"`.
 
 ```bash
 lynpy new my-app

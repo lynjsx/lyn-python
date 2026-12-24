@@ -22,7 +22,7 @@ Lyn is released on GitHub, not on PyPI. Ubuntu, Debian and Homebrew refuse `pip 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-pip install "git+https://github.com/lynjsx/lyn-python@v0.8.0"
+pip install "git+https://github.com/lynjsx/lyn-python@v0.9.0"
 ```
 
 The environment is on in this terminal. In a new one, run `. .venv/bin/activate` again, in the same folder. Or install the command
@@ -30,7 +30,7 @@ for all your folders with [pipx](https://pipx.pypa.io) (`sudo apt install pipx`,
 your `PATH`):
 
 ```bash
-pipx install "git+https://github.com/lynjsx/lyn-python@v0.8.0"
+pipx install "git+https://github.com/lynjsx/lyn-python@v0.9.0"
 ```
 
 To update, run the same command with the number of the [latest release](https://github.com/lynjsx/lyn-python/releases) (pipx: with

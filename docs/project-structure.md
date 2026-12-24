@@ -181,7 +181,7 @@ Compared with lyn-python 0.7.3, for an app that is older still. Most apps notice
 - `name`, `components`, `extension`, `database`, `migrations` and `port` are read. If your lyn.json had one of them for
   another purpose, rename that. Where `LYN_APP_SECRET`
   isn't set, `APP_KEY` signs sessions and links now, so that they last over a restart.
-- `lynpy clear` (after 0.8.0) deletes nothing, and exits with 1, when the `cache` folder holds something of the app. With
+- `lynpy clear` (since 0.9.0) deletes nothing, and exits with 1, when the `cache` folder holds something of the app. With
   `"cache": "."` it deleted the app. In a folder that isn't named `.lyn-cache`, files that aren't Lyn's stay.
 - `lynpy check nosuch`, for a folder that isn't there, exits with 1.
 - The bootstrap file's folder is on the import path, after Python's own modules.
