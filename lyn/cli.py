@@ -140,7 +140,8 @@ class Cli:
             if cmd != "help" and any(arg in ("-h", "--help") for arg in self._argv):
                 self._print_help(cmd)
                 return 0
-            return getattr(self, "_cmd_" + cmd.replace(":", "_"))()
+            with Migrator.hold("folder" if cmd == "clear" else ""):
+                return getattr(self, "_cmd_" + cmd.replace(":", "_"))()
         except (UsageError, UiError, ScaffoldError, ServiceError, DbError, ConfigError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
@@ -757,7 +758,7 @@ class Cli:
 
     def _cmd_clear(self) -> int:
         target, _, _opts = self._target()
-        project = self._project(target)
+        project = Project.from_config(target)
         project.clear_cache()
         print(f"Cleared {project.config.cache_path}")
         return 0
