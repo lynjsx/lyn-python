@@ -6,9 +6,10 @@ import difflib
 import json
 import logging
 import os
+import re
 from typing import Any, Callable
 
-from ._sources import EXTENSIONS
+from ._sources import EXTENSIONS, discover
 from .env import Env
 from .errors import LynError
 
@@ -134,6 +135,9 @@ _NEEDED = ("sources", "bootstrap", "middleware")
 
 
 class Config:
+    # True while `lynpy serve` runs the app: it is developed there, also after a build
+    serving_for_development = False
+
     def __init__(self, root: str | None = None) -> None:
         self.root: str = os.path.abspath(root or os.getcwd())
         # What load_file() couldn't use of lyn.json, a sentence for each key
@@ -212,6 +216,38 @@ class Config:
                     log.warning("%s", message)
         return cfg
 
+    @classmethod
+    def find_root(cls, folder: str) -> str | None:
+        """The app's folder: `folder`, or the nearest one above it with a lyn.json. An app from before lyn.json, or one that
+        another framework serves, is where its files are. None when there is no app."""
+        here = os.path.abspath(folder)
+        if os.path.isfile(os.path.join(here, "lyn.json")) or os.path.isfile(os.path.join(here, "bootstrap.py")):
+            return folder
+        if os.path.isdir(os.path.join(here, "ui")) and discover([os.path.join(here, "ui")]):
+            return folder
+        while os.path.dirname(here) != here:
+            here = os.path.dirname(here)
+            if os.path.isfile(os.path.join(here, "lyn.json")):
+                return here
+        return None
+
+    def was_built(self) -> bool:
+        """Whether `lynpy build` compiled this app, and its .env doesn't say where it is (the bootstrap file reads that one
+        only later)."""
+        if Config.serving_for_development or self.hot_reload:
+            return False
+        try:
+            compiled = os.listdir(os.path.join(self.cache_path, "compiled"))
+        except OSError:
+            return False
+        if not any(re.search(r"\.[0-9a-f]{12}\.py\Z", name) for name in compiled):
+            return False
+        try:
+            with open(os.path.join(self.root, ".env"), encoding="utf-8-sig", errors="replace") as fh:
+                return not any(re.match(r"\s*(?:export\s+)?(?:LYN_ENV|APP_ENV)\s*=\s*[^\s#]", line) for line in fh)
+        except OSError:
+            return True
+
     def _read(self, path: str) -> None:
         """Takes over what lyn.json sets. A key with a value of the wrong type keeps its default and is named, once,
         in the log; the other keys still count. Those of _NEEDED raise. Keys this version doesn't know are left alone,
@@ -270,6 +306,11 @@ class Config:
         for attribute in [*(attribute for attribute, _ in _KEYS.values()), "security_headers", "problems"]:
             if getattr(now, attribute) != getattr(before, attribute):
                 setattr(self, attribute, getattr(now, attribute))
+
+    @property
+    def title(self) -> str:
+        """The <title> of a page that sets none: lyn.json's "name", or .env's APP_NAME, or the folder's name."""
+        return (self.name or "").strip() or str(Env.get("APP_NAME", "")).strip() or os.path.basename(self.root) or "Lyn Python"
 
     @property
     def source_paths(self) -> list[str]:

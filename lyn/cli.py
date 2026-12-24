@@ -3,24 +3,23 @@
 from __future__ import annotations
 
 import errno
-import glob
 import json
 import os
 import platform
 import re
 import shlex
+import shutil
 import signal
 import sys
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from . import task_runs
 from ._sources import EXTENSIONS, stem
-from ._sources import extension as source_extension
 from ._sources import target as source_target
 from .activity_store import ActivityStore
+from .auth import Auth
 from .compiler.file_compiler import FileCompiler
 from .config import Config, ConfigError
 from .db import Db, DbError
@@ -29,16 +28,15 @@ from .errors import CompileError, LynError
 from .http.app import App
 from .http.dev_server import DevServer
 from .lsp.server import LspServer
-from .migrations import Migrator
+from .migrations import Migrator, new_stamp
 from .model import plural, snake
 from .project import Project
 from .queue import Queue
-from .scaffold import (
-    PRESETS, ScaffoldError, app_name, entry_file, generate_crud, migration, new_project, sql_migration,
-)
+from .scaffold import ScaffoldError, generate_crud, migration, sql_migration
 from .schedule import Schedule
 from .service import Service, ServiceError
 from .split import Split, follow_parent, stop_on_signals
+from .starters import PRESETS, app_name, entry_file, new_project
 from .ui import UiError, UiKit
 from .version import VERSION
 
@@ -75,7 +73,7 @@ class Cli:
         "make:page": {},
         "make:component": {},
         "make:model": {},
-        "make:crud": {"fields": True, "ability": True, "public": False, "force": False, "virtual": False},
+        "make:crud": {"fields": True, "ability": True, "public": False, "force": False, "virtual": False, "auth": False},
         "queue:work": {"once": False},
         "queue:status": {"json": False},
         "queue:failed": {"json": False},
@@ -84,26 +82,64 @@ class Cli:
         "schedule:work": {},
         "schedule:list": {},
         "ui:list": {"json": False},
-        "ui:add": {"force": False},
+        "ui:add": {"all": False, "force": False},
         "ui:export": {"out": True, "name": True, "version": True, "author": True, "description": True, "license": True,
                       "tags": True},
         "ui:install": {"force": False},
+        "version": {},
+        "help": {},
     }
+
+    # What the help says of each command: how it is written, and what it does
+    HELP: tuple[tuple[str, str], ...] = (
+        ("new <folder> [--preset=default|minimal|api|saas] [--ext=lynpy|lpy]", "Make an app in a new or empty folder. The starters: sign-up and a dashboard\n(default), one page (minimal), JSON endpoints (api), projects and settings (saas)"),
+        ("serve [folder] [--port=8080] [--host=127.0.0.1] [--no-hot]", "Run the app for developing: hot reload, Lyn Studio and Lyn Admin"),
+        ("serve [folder] --split [--replicas=N]", "The same, with a process for each @service of the app"),
+        ("serve [folder] --split=NAME", "Be the node of one service"),
+        ("check [folder] [--format=text|json|github]", "Look for mistakes in every source file and in lyn.json"),
+        ("build [folder]", "Check, fill the cache, and write wsgi.py and asgi.py for a server"),
+        ("clear [folder]", "Empty the cache"),
+        ("cache [folder]", "Fill the cache only"),
+        ("list [folder] [--json]", "List pages, endpoints, server functions and components"),
+        ("compile <file.lynpy>", "Show the Python and the JavaScript of one file"),
+        ("migrate [folder]", "Run the migrations that didn't run yet"),
+        ("migrate:rollback [folder] [--steps=N]", "Undo the last batch (or the last N)"),
+        ("migrate:status [folder]", "List the migrations and when they ran"),
+        ("make:page <name> [folder]", "Write a page: admin/reports is ui/pages/admin/reports.lynpy"),
+        ("make:component <Name> [folder]", "Write a component"),
+        ("make:model <Name> [folder]", "Write a model"),
+        ("make:migration <name> [folder] [--sql]", "Write a migration in database/migrations"),
+        ("make:crud <Name> [folder] [--fields=name:string,price:float]\n    [--public | --ability=NAME] [--virtual] [--force]", "Write a page that edits a table, and the table when there is none. It asks\nfor a sign-in unless --public is given"),
+        ("ui:list [--json]", "List the components of the UI kit"),
+        ("ui:add <Name> | --all [folder] [--force]", "Copy one (or all) into ui/components"),
+        ("ui:export <file.lynpy> [--out=...]", "Package a component as a .lyn-ui.json bundle to share"),
+        ("ui:install <bundle.lyn-ui.json> [folder]", "Install such a bundle"),
+        ("schedule:list [folder]", "List the scheduled tasks and when they run next"),
+        ("schedule:run [folder]", "Run the tasks that are due (from cron, every minute)"),
+        ("schedule:work [folder]", "Keep running, and run them every minute"),
+        ("queue:work [folder] [--once]", "Run the jobs of the queue"),
+        ("queue:failed [folder] [--json]", "List the jobs that failed"),
+        ("queue:retry <job_id> | --all [folder]", "Queue failed jobs again"),
+        ("queue:status [folder] [--json]", "Count the jobs"),
+        ("split:plan [folder] [--json]", "List the app's services and their functions"),
+        ("lsp", "The language server that editors start"),
+        ("version", "The version of Lyn and of Python"),
+        ("help [command]", "This list, or one command of it"),
+    )
 
     def execute(self) -> int:
         cmd = self._argv.pop(0) if self._argv else "help"
         if cmd == "lsp":
             return self._cmd_lsp()
-        if cmd in ("version", "-v", "--version"):
-            print(f"lyn-python {VERSION} (Python {platform.python_version()})")
-            return 0
+        cmd = {"-h": "help", "--help": "help", "-v": "version", "-V": "version", "--version": "version"}.get(cmd, cmd)
         if cmd not in self.COMMANDS:
-            if cmd not in ("help", "-h", "--help"):
-                print(f"Unknown command {cmd}", file=sys.stderr)
-            self._print_help()
-            return 0 if cmd in ("help", "-h", "--help") else 1
+            print(f"Unknown command {cmd}: see lynpy help", file=sys.stderr)
+            return 1
         self._cmd = cmd
         try:
+            if cmd != "help" and any(arg in ("-h", "--help") for arg in self._argv):
+                self._print_help(cmd)
+                return 0
             return getattr(self, "_cmd_" + cmd.replace(":", "_"))()
         except (UsageError, UiError, ScaffoldError, ServiceError, DbError, ConfigError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -119,6 +155,8 @@ class Cli:
         rest = list(args)
         while rest:
             arg = rest.pop(0)
+            if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+                raise UsageError(f"lynpy {self._cmd} has no option {arg} (see lynpy help {self._cmd})")
             if not arg.startswith("--"):
                 pos.append(arg)
                 continue
@@ -144,18 +182,29 @@ class Cli:
         return int(value)
 
     def _target(self, usage: str = "") -> tuple[str, list[str], dict[str, Any]]:
-        """The app's folder: the argument after the ones `usage` names, else the current folder."""
+        """The app's folder: the argument after the ones `usage` names, else the current folder; or the nearest one above
+        it with a lyn.json."""
         pos, opts = self._parse_opts(self._argv)
         wanted = usage.count("<")
         if len(pos) < wanted or len(pos) > wanted + 1:
             raise UsageError(f"Usage: lynpy {self._cmd} {usage}{' ' if usage else ''}[target]")
         if len(pos) > wanted and not os.path.exists(pos[wanted]):
             raise UsageError(f"There is no folder {pos[wanted]}")
-        return (pos[wanted] if len(pos) > wanted else os.getcwd()), pos[:wanted], opts
+        given = pos[wanted] if len(pos) > wanted else os.getcwd()
+        root = Config.find_root(given) if os.path.isdir(given) else given
+        if root is None:
+            raise UsageError(f"There is no lyn.json in {os.path.abspath(given)} or above: {_command()} new my-app makes an app")
+        return root, pos[:wanted], opts
+
+    @staticmethod
+    def _project(target: str, held: str = "folder") -> Project:
+        """The app, for a command. What its bootstrap file would migrate waits: it does that when the app is served."""
+        with Migrator.hold(held):
+            return Project.from_config(target)
 
     @staticmethod
     def _write_new(path: str, content: str, mode: int = 0o666) -> bool:
-        """Writes a new file. One that is there already keeps its content: `lynpy new .` in an app is a slip."""
+        """Writes a new file. One that is there already keeps its content."""
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if os.path.lexists(path):
             print(f"Kept existing {path}")
@@ -168,33 +217,37 @@ class Cli:
         pos, opts = self._parse_opts(self._argv)
         asked = [p for p in PRESETS if opts.get(p)] + ([opts["preset"]] if "preset" in opts else [])
         if len(pos) != 1 or len(set(asked)) > 1:
-            raise UsageError(f"Usage: lynpy new <directory> [--preset={'|'.join(PRESETS)}] [--ext={'|'.join(EXTENSIONS)}]")
-        preset = asked[0] if asked else "minimal"
+            raise UsageError(f"Usage: lynpy new <folder> [--preset={'|'.join(PRESETS)}] [--ext={'|'.join(EXTENSIONS)}]")
+        preset = asked[0] if asked else PRESETS[0]
         if preset not in PRESETS:
             raise UsageError(f"Unknown preset '{preset}': {', '.join(PRESETS)}")
         ext = opts.get("ext", EXTENSIONS[0])
         if ext not in EXTENSIONS:
             raise UsageError(f"Unknown extension '{ext}': Lyn's source files end in {' or '.join('.' + e for e in EXTENSIONS)}")
         target = os.path.abspath(pos[0])
-        for name, content in new_project(preset, self._stamp(), app_name(target), ext).items():
-            path = os.path.join(target, *name.split("/"))
-            if source_extension(path):
-                path = source_target(os.path.dirname(path), stem(os.path.basename(path)), ext)
-            if name.endswith("_create_users.py") and glob.glob(os.path.join(glob.escape(os.path.dirname(path)), "*_create_users.py")):
-                continue
+        try:
+            held = sorted(set(os.listdir(target)) - {".git", ".DS_Store"}) if os.path.lexists(target) else []
+        except OSError as exc:
+            raise UsageError(f"Can't write {target}: {exc.strerror}") from exc
+        if held:
+            raise UsageError(f"{pos[0]} holds files already ({held[0]}): lynpy new needs a new or empty folder")
+        name = app_name(target)
+        files = new_project(preset, new_stamp(target), name, ext)
+        for file, content in files.items():
+            path = os.path.join(target, *file.split("/"))
             try:
-                self._write_new(path, content, 0o600 if name == ".env" else 0o666)
+                self._write_new(path, content, 0o600 if file == ".env" else 0o666)
             except OSError as exc:  # a file where a folder has to be, a folder nobody may write in
                 raise UsageError(f"Can't write {path}: {exc.strerror}") from exc
-        print(f"Created lyn-python app in {target} (the layout: docs/project-structure.md)")
-        if preset == "saas":
-            print(f"Make its tables: lynpy migrate {shlex.quote(pos[0])}")
-        print(f"Run: lynpy serve {shlex.quote(pos[0])}")
+        lynpy = _command()
+        print(f"Created the app {name} in {target} (its layout: docs/project-structure.md)\n\nNext steps:")
+        if target != os.getcwd():
+            print(f"  cd {shlex.quote('./' + pos[0] if pos[0].startswith('-') else pos[0])}")
+        if any("/migrations/" in file and file.endswith(".py") for file in files):
+            print(f"  {lynpy} migrate")
+        print(f"  {lynpy} serve\n  Open http://127.0.0.1:8080{'/api/health' if preset == 'api' else ''}")
+        print("  Lyn Studio, for developing: http://127.0.0.1:8080/_lyn/studio")
         return 0
-
-    @staticmethod
-    def _stamp() -> str:
-        return datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
 
     def _cmd_serve(self) -> int:
         # --split alone starts every service; --split=NAME makes this process one
@@ -219,9 +272,11 @@ class Cli:
             follow_parent()
 
         try:
+            Config.serving_for_development = True
             app = App.from_config(target, hot=hot)
         except CompileError as exc:
             # A file that doesn't compile or load: its file:line, as `lynpy check` prints it, not a traceback
+            Config.serving_for_development = False
             print(str(exc), file=sys.stderr)
             print("Fix it and run lynpy serve again (lynpy check lists every problem).", file=sys.stderr)
             return 1
@@ -232,6 +287,7 @@ class Cli:
             activity.prune_mails()
         if split_role:
             print(f"Lyn split service role: {split_role}")
+        app.warn_without_key()
         stop_on_signals()
         split = None
         try:
@@ -246,6 +302,7 @@ class Cli:
         except KeyboardInterrupt:
             pass
         finally:
+            Config.serving_for_development = False
             if split is not None:
                 split.stop()
         return 0
@@ -271,7 +328,7 @@ class Cli:
 
     def _cmd_split_plan(self) -> int:
         target, _, opts = self._target()
-        registry = Project.from_config(target).server_registry
+        registry = self._project(target).server_registry
         services = registry.service_functions()
         if opts.get("json"):
             print(json.dumps({"services": services}, indent=2))
@@ -288,9 +345,17 @@ class Cli:
 
     def _migrator(self) -> tuple[Migrator, str, dict[str, Any]]:
         target, _, opts = self._target()
-        project = Project.from_config(target)
+        try:
+            directory = self._project(target, "all").config.migrations_path
+        except ConfigError:
+            raise
+        except Exception:
+            # (the app may read a table that these migrations make: with a database the command can go on)
+            if not Db.has_connection():
+                raise
+            directory = Config.load_file(target).migrations_path
         self._need_database()
-        return Migrator(), project.config.migrations_path, opts
+        return Migrator(), directory, opts
 
     @staticmethod
     def _need_database() -> None:
@@ -314,7 +379,10 @@ class Cli:
 
     def _cmd_migrate_status(self) -> int:
         migrator, directory, _ = self._migrator()
-        for row in migrator.status(directory):
+        rows = migrator.status(directory)
+        if not rows:
+            print(f"No migrations in {directory}.")
+        for row in rows:
             when = f"batch {row['batch']}, {row['applied_at']}" if row["applied_at"] else ""
             print(f"{'ran' if when else 'pending':<8} {row['name']:<45} {when}".rstrip())
         return 0
@@ -327,7 +395,8 @@ class Cli:
         made = re.fullmatch(r"create_([a-z_][a-z0-9_]*)", name)
         table = made.group(1) if made else None
         body = sql_migration(table) if opts.get("sql") else migration(table)
-        path = os.path.join(Config.load_file(target).migrations_path, f"{self._stamp()}_{name}.{'sql' if opts.get('sql') else 'py'}")
+        directory = Config.load_file(target).migrations_path
+        path = os.path.join(directory, f"{new_stamp(directory)}_{name}.{'sql' if opts.get('sql') else 'py'}")
         if self._write_new(path, body):
             print(f"Created {path}")
         return 0
@@ -376,41 +445,77 @@ class Cli:
     def _cmd_make_crud(self) -> int:
         """Reads the table (or makes it, from --fields), and writes ui/pages/<table>.lynpy behind sign-in."""
         target, (model,), opts = self._target("<Model>")
-        if opts.get("ability") and opts.get("public"):
-            raise UsageError("--ability and --public exclude each other")
-        project = Project.from_config(target)
+        if (opts.get("ability") or opts.get("auth")) and opts.get("public"):
+            raise UsageError("--public and --auth (or --ability) exclude each other")
+        project = self._project(target, "all")
         self._need_database()
         ability = opts.get("ability")
-        guard = "" if opts.get("public") else f"@auth({json.dumps(ability)})" if ability else "@auth"
         try:
             res = generate_crud(
                 project,
                 model,
                 fields=opts.get("fields"),
                 virtual=bool(opts.get("virtual")),
-                guard=guard,
+                guard="" if opts.get("public") else f"@auth({json.dumps(ability)})" if ability else None,
                 overwrite=bool(opts.get("force")),
-                stamp=self._stamp(),
             )
         except ScaffoldError as exc:
             raise UsageError(str(exc)) from exc
         if res["migration"]:
             print(f"Created {res['migration']}, and the table {res['table']}")
-        print(f"Created {res['path']}: open {res['route']}")
+        print(f"Created {res['path']}")
         if res["left_out"]:
             print(f"Left out (name them in --fields if the page may show and change them): {', '.join(res['left_out'])}")  # type: ignore[arg-type]
-        print(
-            "Anyone can open it and change the rows." if not guard
-            else f"It asks for sign-in ({guard}). No sign-in in the app yet? lynpy new --preset=saas shows one."
-        )
+        here = f"http://127.0.0.1:{project.config.port}"
+        print("\nNext steps:")
+        if any(row["applied_at"] is None for row in Migrator().status(project.config.migrations_path)):
+            print(f"  {_command()} migrate")
+        print(f"  {_command()} serve\n  Open {here}{res['route']}\n")
+        print(self._who_may_open(project, str(res["guard"]), str(res["table"]), here))
         return 0
+
+    @staticmethod
+    def _who_may_open(project: Project, guard: str, table: str, here: str) -> str:
+        """Who may open the page that was made, and how one gets in."""
+        if not guard:
+            return "Everybody may open the page and change its rows (--public)."
+        ability = json.loads(guard[len("@auth("):-1]) if guard.endswith(")") else ""
+        who = (
+            "Whoever is signed in may open the page and change its rows" if not ability
+            else "Only an account with the role admin may open the page" if ability == "admin"
+            else f"Only an account with the permission {ability}, or with the role admin, may open the page"
+        )
+        pages = {r.pattern for r in project.page_routes}
+        login = Auth.login_redirect()
+        if login not in pages:
+            return (
+                f"{who}, and this app has no sign-in: there is no page at {login}. Add one (docs/auth-and-middleware.md, or see "
+                "what lynpy new makes), or run this again with --public --force."
+            )
+        up = next((p for p in ("/register", "/signup", "/auth/register", "/auth/signup") if p in pages), None)
+        way = f"sign up at {here}{up}" if up else f"sign in at {here}{login}"
+        if not ability:
+            return f"{who}: {way}."
+        users = Auth.table_name()
+        columns = {c["name"] for c in Db.connection().columns(users)} if Db.has_table(users) else {"role", "email"}
+        if not {"role", "email"} <= columns:
+            return f"{who}: {way}, and give your account the permission {ability} at {here}/_lyn/admin#rbac."
+        sql = f"UPDATE {users} SET role = 'admin' WHERE email = 'you@example.com'"
+        file = Db.connection().path if Db.connection().dialect == "sqlite" else None
+        if not file or file == ":memory:":
+            how = f"{sql};   (in the app's database)"
+        else:
+            here_is = os.path.realpath(shutil.which("python3") or "") == os.path.realpath(sys.executable)
+            tool = f"{'python3' if here_is else _quoted(sys.executable)} -m sqlite3" if sys.version_info >= (3, 12) else "sqlite3"
+            how = f'{tool} {_quoted(_shorter(file))} "{sql}"'
+        return f"{who}: {way}, then give your account the role:\n  {how}"
 
     # --- queue and schedule ------------------------------------------------------
 
     @staticmethod
     def _worker(target: str) -> None:
         """The app, in a process that sends its mails and runs its tasks: in development, Studio's list has them."""
-        project = Project.from_config(target)
+        project = Cli._project(target)
         ActivityStore.keep_in(project.config.cache_path)
 
     def _cmd_queue_work(self) -> int:
@@ -445,14 +550,14 @@ class Cli:
 
     def _cmd_queue_status(self) -> int:
         target, _, opts = self._target()
-        Project.from_config(target)
+        self._project(target)
         stats = Queue.stats()
         print(json.dumps(stats, default=str) if opts.get("json") else "  ".join(f"{k}: {v}" for k, v in stats.items() if k != "recent"))
         return 0
 
     def _cmd_queue_failed(self) -> int:
         target, _, opts = self._target()
-        Project.from_config(target)
+        self._project(target)
         jobs = Queue.failed_jobs()
         if opts.get("json"):
             print(json.dumps(jobs, default=str))
@@ -466,7 +571,7 @@ class Cli:
     def _cmd_queue_retry(self) -> int:
         every = "--all" in self._argv
         target, ids, _ = self._target("" if every else "<job_id>")
-        Project.from_config(target)
+        self._project(target)
         count = Queue.retry_failed(*ids)
         if not every and not count:
             raise UsageError(f"Not a failed job: {ids[0]}")
@@ -494,7 +599,7 @@ class Cli:
 
     def _cmd_schedule_list(self) -> int:
         target, _, _opts = self._target()
-        Project.from_config(target)
+        self._project(target)
         tasks = Schedule.tasks()
         if not tasks:
             print("No scheduled tasks.")
@@ -594,7 +699,7 @@ class Cli:
 
     def _cmd_list(self) -> int:
         target, _, opts = self._target()
-        project = Project.from_config(target)
+        project = self._project(target)
 
         if opts.get("json"):
             print(
@@ -652,7 +757,7 @@ class Cli:
 
     def _cmd_clear(self) -> int:
         target, _, _opts = self._target()
-        project = Project.from_config(target)
+        project = self._project(target)
         project.clear_cache()
         print(f"Cleared {project.config.cache_path}")
         return 0
@@ -671,18 +776,24 @@ class Cli:
         for item in catalog.values():
             print(f"  {item['name']:<14} v{item['version']:<6} {item['description']}")
             print(f"  {'':<22}Tags: {', '.join(item['tags'])}\n")
-        print("Install into your project: lynpy ui:add <Component> [target] [--force]")
+        print("Install into your project: lynpy ui:add <Component> [folder] [--force], or all of them: lynpy ui:add --all")
         print("Export your own to share:  lynpy ui:export <file.lynpy> [--out=dist/ui/Name.lyn-ui.json]")
         print("Install a shared bundle:   lynpy ui:install <bundle.lyn-ui.json> [target] [--force]")
         return 0
 
     def _cmd_ui_add(self) -> int:
-        target, (component,), opts = self._target("<Component>")
-        cfg = Config.load_file(target)
-        path = UiKit.add(component, UiKit.components_dir(target), overwrite=bool(opts.get("force")), extension=cfg.extension)
-        name = stem(os.path.basename(path))
-        print(f"Added UI component: {path}")
-        print(f"Use it in any page: <{name} ... />")
+        every = "--all" in self._argv
+        target, named, opts = self._target("" if every else "<Component>")
+        folder, extension, force = UiKit.components_dir(target), Config.load_file(target).extension, bool(opts.get("force"))
+        if every and not force:
+            # All or none: a component of the app with the same name isn't written over
+            there = [name for name in UiKit.catalog() if any(os.path.lexists(os.path.join(folder, f"{name}.{e}")) for e in EXTENSIONS)]
+            if there:
+                raise UsageError(f"{', '.join(there)} exist(s) already in {folder}: pass --force to replace")
+        for component in list(UiKit.catalog()) if every else named:
+            path = UiKit.add(component, folder, overwrite=force, extension=extension)
+            print(f"Added UI component: {path}")
+            print(f"Use it in any page: <{stem(os.path.basename(path))} ... />")
         return 0
 
     def _cmd_ui_export(self) -> int:
@@ -717,41 +828,48 @@ class Cli:
         print(f"Installed UI component: {path}")
         return 0
 
-    @staticmethod
-    def _print_help() -> None:
-        print(
-            f"lyn-python {VERSION} — JSX-in-Python (.lynpy) reactive full-stack framework\n\n"
-            "Usage:\n"
-            "  lynpy new <dir> [--preset=minimal|api|saas] [--ext=lynpy|lpy]\n"
-            "                                                  Scaffold a new lyn-python project\n"
-            "  lynpy serve [target] [--port 8080] [--no-hot]   Start dev server with hot reload & Lyn Studio\n"
-            "  lynpy serve [target] --split [--replicas=N]     The same, with a process for each @service of the app\n"
-            "  lynpy serve [target] --split=NAME               Be the node of one service\n"
-            "  lynpy split:plan [target] [--json]              List the app's services and their functions\n"
-            "  lynpy check [target] [--format=text|json|github] Static-check all .lynpy files\n"
-            "  lynpy build [target]                            Check, fill the cache, write wsgi.py and asgi.py\n"
-            "  lynpy list [target] [--json]                    List pages, endpoints, components, and server RPCs\n"
-            "  lynpy compile <file.lynpy>                      Inspect compiled Python & JS for a .lynpy file\n"
-            "  lynpy cache [target] / clear [target]           Precompile or clear .lyn-cache\n"
-            "  lynpy make:page|component|model <Name> [target] Write a new page, component or model\n"
-            "  lynpy make:crud <Model> [target] [--fields=...] [--ability=NAME | --public] [--virtual] [--force]\n"
-            "                                                  Write a page that edits a table, behind sign-in\n"
-            "  lynpy make:migration <name> [target] [--sql]    Write a migration in database/migrations\n"
-            "  lynpy migrate [target]                          Apply the migrations that aren't yet\n"
-            "  lynpy migrate:rollback [target] [--steps=N]     Undo the last batch (or the last N)\n"
-            "  lynpy migrate:status [target]                   List the migrations and when they ran\n"
-            "  lynpy queue:work [target] [--once]              Run durable background job queue worker\n"
-            "  lynpy queue:status|queue:failed [target] [--json] Count the jobs, or list the failed ones\n"
-            "  lynpy queue:retry <job_id>|--all [target]       Queue failed jobs again\n"
-            "  lynpy schedule:run [target]                     Execute due cron scheduled tasks\n"
-            "  lynpy schedule:work [target]                    Keep running, and execute them every minute\n"
-            "  lynpy schedule:list [target]                    List the tasks and when they run next\n"
-            "  lynpy lsp                                       Start stdio Language Server Protocol (LSP 3.17) server\n"
-            "  lynpy ui:list [--json]                          List built-in UI components (DataTable, CrudPanel, ...)\n"
-            "  lynpy ui:add <Component> [target] [--force]     Copy a built-in UI component into ui/components/\n"
-            "  lynpy ui:export <file.lynpy> [--out=...]        Package a component as a shareable .lyn-ui.json bundle\n"
-            "  lynpy ui:install <bundle.lyn-ui.json> [target]  Install a shared .lyn-ui.json bundle\n"
-        )
+    def _cmd_version(self) -> int:
+        self._parse_opts(self._argv)
+        print(f"lyn-python {VERSION} (Python {platform.python_version()})")
+        return 0
+
+    def _cmd_help(self) -> int:
+        pos, _opts = self._parse_opts(self._argv)
+        for name in pos:
+            if name not in (*self.COMMANDS, "lsp"):
+                raise UsageError(f"Unknown command {name}: see lynpy help")
+        self._print_help(*pos)
+        return 0
+
+    @classmethod
+    def _print_help(cls, *commands: str) -> None:
+        if not commands:
+            print(f"lyn-python {VERSION}: JSX in Python (.lynpy), server first\n\nUsage: lynpy <command>. The app is the current folder, or the one given\n")
+        for usage, what in cls.HELP:
+            if not commands or usage.split()[0] in commands:
+                print(f"  lynpy {usage}")
+                print("".join(f"      {line}\n" for line in what.split("\n")), end="")
+
+
+def _quoted(text: str) -> str:
+    return shlex.quote(text)
+
+
+def _shorter(path: str) -> str:
+    """A path as one would type it in the app's folder."""
+    rel = os.path.relpath(path)
+    return path if rel.startswith("..") else rel
+
+
+def _command() -> str:
+    """How a printed command names this program: `lynpy` when that is what the shell finds by it, else its path."""
+    me = os.path.realpath(sys.argv[0] or "")
+    if os.path.basename(me) == "__main__.py":
+        return f"{_quoted(sys.executable)} -m lyn"
+    if not os.path.basename(me).startswith("lynpy") or not os.path.isfile(me):
+        return "lynpy"
+    found = shutil.which("lynpy")
+    return "lynpy" if found and os.path.realpath(found) == me else _quoted(os.path.abspath(sys.argv[0]))
 
 
 def main() -> None:

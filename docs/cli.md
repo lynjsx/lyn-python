@@ -6,7 +6,7 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 
 | Command | Purpose |
 | --- | --- |
-| `lynpy new <dir> [--preset=minimal\|api\|saas] [--ext=lynpy\|lpy]` | Make a new project in the standard layout ([Project structure](project-structure.md)). Files already there are kept. `--ext=lpy` names its source files `.lpy` ([File extensions](project-structure.md#file-extensions)) |
+| `lynpy new <dir> [--preset=default\|minimal\|api\|saas] [--ext=lynpy\|lpy]` | Make an app in the standard layout ([Project structure](project-structure.md)), in a new or empty folder. `--saas` is short for `--preset=saas`. `--ext=lpy` names its source files `.lpy` ([File extensions](project-structure.md#file-extensions)) |
 | `lynpy serve [dir] [--port 8080] [--host 127.0.0.1] [--no-hot]` (the port defaults to lyn.json's `port`) | Start the multi-threaded dev server with state-preserving HMR and Lyn Studio |
 | `lynpy serve [dir] --split [--replicas=N] [--split-port=N]` | The same, with a process for each `@service` of the app ([Microservices](microservices.md)) |
 | `lynpy serve [dir] --split=NAME` | Be the node of one service |
@@ -19,8 +19,8 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 | `lynpy clear [dir]` | Remove `.lyn-cache/` |
 | `lynpy make:page <name> [dir]` | Write a page: `admin/report_list` is `ui/pages/admin/report_list.lynpy` |
 | `lynpy make:component <Name> [dir]`, `make:model <Name> [dir]` | Write `ui/components/<Name>.lynpy`, or `app/models/<name>.py` |
-| `lynpy make:migration <name> [dir] [--sql]` | Write `database/migrations/<time>_<name>.py` (or `.sql`) |
-| `lynpy make:crud <Model> [dir] [--fields=...] [--ability=NAME \| --public] [--virtual] [--force]` | Write a page that edits a table, behind sign-in (`--virtual`: one scrolling list of up to 10,000 rows instead of pages) ([Database](database.md#a-page-for-a-table)) |
+| `lynpy make:migration <name> [dir] [--sql]` | Write `database/migrations/<time>_<name>.py` (or `.sql`). The time is in UTC, and later than that of the newest one there |
+| `lynpy make:crud <Model> [dir] [--fields=...] [--ability=NAME \| --public] [--virtual] [--force]` | Write a page that edits a table, and the table when there is none. It asks for a sign-in unless `--public` is given, and the page for the accounts for the role admin (`--auth`: the default, said aloud; `--virtual`: one scrolling list of up to 10,000 rows instead of pages) ([Database](database.md#a-page-for-a-table)) |
 | `lynpy migrate [dir]`, `migrate:rollback [dir] [--steps=N]`, `migrate:status [dir]` | Apply the migrations, undo the last batches, list them |
 | `lynpy queue:work [dir] [--once]` | Run the durable background job queue worker |
 | `lynpy queue:status [dir]`, `queue:failed [dir]` `[--json]` | Count the jobs, or list the failed ones |
@@ -29,19 +29,28 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 | `lynpy schedule:work [dir]`, `schedule:list [dir]` | Keep running and execute them every minute, or list them |
 | `lynpy lsp` | Start the stdio Language Server Protocol (LSP 3.17) server |
 | `lynpy ui:list [--json]` | List the built-in UI components: `DataTable`, `Pagination`, `VirtualList`, `CrudPanel` |
-| `lynpy ui:add <Component> [dir] [--force]` | Copy a built-in component into `ui/components/` ([Built-in UI Components](ui-components.md)) |
+| `lynpy ui:add <Component> [dir] [--force]`, `ui:add --all [dir]` | Copy a built-in component, or all of them, into `ui/components/` ([Built-in UI Components](ui-components.md)) |
 | `lynpy ui:export <file.lynpy> [--out=...] [--name=...] [--version=...] [--author=...] [--description=...] [--tags=a,b]` | Package a component as a shareable `.lyn-ui.json` bundle (default `dist/ui/<Name>.lyn-ui.json`) |
 | `lynpy ui:install <bundle.lyn-ui.json> [dir] [--force]` | Install a shared bundle into `ui/components/` after checking that it compiles, and that the app has the other components it needs |
 | `lynpy version` | Print `lyn-python` and Python versions |
+| `lynpy help [command]` | List the commands, or say more of one (`lynpy migrate --help` too) |
 
-An option that a command doesn't have is an error. A value follows `=` or a space: `--port=80`, `--port 80`.
+An unknown command, or an option that a command doesn't have, is an error, and nothing is written. A value follows `=` or a space:
+`--port=80`, `--port 80`.
+
+`[dir]` is the app's folder; without it, the current one or the nearest above it with a `lyn.json`. In a folder without an app the
+commands say so and stop.
+
+Commands run the app's bootstrap file (its database, jobs and tasks), but not the migrations it may start with
+`Db.Migrator().run_dir()`: those run when the app is served, or with `lynpy migrate`.
 
 ## Presets
 
 ```bash
-lynpy new my-app                    # two pages, a layout and a Counter component
-lynpy new my-api --preset=api       # and JSON endpoints
-lynpy new my-saas --preset=saas     # and a database, migrations, sign-up, sign-in and a page behind it
+lynpy new my-app              # pages, a database, sign-up, sign-in and a dashboard
+lynpy new my-site --minimal   # two pages, a layout and a Counter component
+lynpy new my-api --api        # JSON endpoints and a table, no pages
+lynpy new my-saas --saas      # the default, and projects that belong to who made them, and settings
 ```
 
 ```bash
@@ -50,6 +59,8 @@ lynpy migrate
 lynpy make:crud Task --fields='title:string,due:date:nullable,done:bool'
 lynpy serve
 ```
+
+`make:crud` ends with the page's address, who may open it, and how to get in.
 
 Every preset writes a random `APP_KEY` to `.env`, which `.gitignore` leaves out of Git: give each server its own
 (`LYN_APP_SECRET`, when set, is used instead). The name in `lyn.json` and `.env` comes from the folder: `my-saas` is

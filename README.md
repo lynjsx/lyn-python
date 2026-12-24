@@ -4,25 +4,71 @@
 
 Write server-rendered HTML, reactive browser islands, HTML5 Drag-and-Drop, realtime `live()` subscriptions, durable job queues with live progress, native SQLite3 / DB-API queries, S3/R2 uploads, and component HTML emails **directly in modern Python 3.10+** — compiled natively with Python's built-in `ast` module, with **0 external PyPI dependencies** and **0 bytes of JS** on static pages.
 
+## Quickstart
+
+You need **Python 3.10 or newer** with `venv` and `pip`, and `git` (Node.js isn't needed):
+
+```bash
+sudo apt install python3 python3-venv git     # Ubuntu, Debian
+brew install python git                       # macOS
+```
+
+Lyn is released on GitHub, not on PyPI. Install it into a virtual environment (Ubuntu, Debian and Homebrew refuse `pip install`
+outside one):
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install "git+https://github.com/lynjsx/lyn-python@v0.8.0"
+```
+
+In a new terminal, run `. .venv/bin/activate` again first. For a `lynpy` that is always there, install it with
+[pipx](https://pipx.pypa.io) instead: `pipx install "git+https://github.com/lynjsx/lyn-python@v0.8.0"`.
+
+```bash
+lynpy new my-app
+cd my-app
+lynpy migrate
+lynpy serve
+```
+
+Open http://127.0.0.1:8080 and sign up at `/register`; Lyn Studio is at http://127.0.0.1:8080/_lyn/studio, Lyn Admin at
+`/_lyn/admin`. Saved files show in the open page at once, with its state kept. `lynpy new` also has `--minimal`, `--api` (JSON
+endpoints) and `--saas` (projects and settings). `lynpy make:crud Product --fields=name:string,price:float` makes a table and a
+page to edit it.
+
+## A Page
+
+This page keeps notes, and every open browser sees a new one. In an app that `lynpy new` made, the command makes the table
+`notes` (and a page at `/notes` to edit it), and the code goes into `ui/pages/index.lynpy`:
+
+```bash
+lynpy make:crud Note --fields=body:string
+```
+
 ```python
 # ui/pages/index.lynpy
-def save_note(text: str):
-    clean = validate({"text": text}, {"text": "required|min:2|max:140"})
-    return Note.create({"body": clean["text"]})
+def latest_notes():
+    return Db.table("notes").order_by("id", "desc").limit(50).get()
 
-def Notes():
-    notes = live("notes", Note.all())
+def keep_note(text: str):
+    clean = validate({"text": text}, {"text": "required|min:2|max:140"})
+    Db.table("notes").insert({"body": clean["text"]})
+    return latest_notes()
+
+def Index():
+    notes = live("notes", latest_notes())
     draft = state("")
     Page.title(f"Notes ({len(notes)})")
 
-    def add_note():
-        notes = save_note(draft)
+    def add():
+        notes = keep_note(draft)
         draft = ""
 
     return (
         <section>
             <input value={draft} onInput={lambda e: (draft := e.target.value)} />
-            <button onClick={add_note}>Add</button>
+            <button onClick={add}>Add</button>
             <ul>{[
                 <li key={n["id"]}>{n["body"]}</li>
                 for n in notes
@@ -36,22 +82,6 @@ That's the whole model:
 - **Finished HTML on first paint.** Components render on the server in Python, so search engines and slow networks see full markup immediately.
 - **Zero JS on static pages.** Static `.lynpy` components ship 0 bytes of JavaScript. Interactive islands tree-shake only the `__pe.py` helpers and runtime modules they actually use.
 - **Direct Server Functions (RPC) with Zero `async`/`await`.** Calling a lowercase Python function from an event handler automatically emits an async RPC (`POST /_lyn/rpc`) with typed argument checking (`int`/`float`/`str`/`bool`/`list`/`dict`, `None` only when `Optional`; HTTP 400 otherwise), CSRF checks, `@auth` guards, `@rate_limit`, and `@service` offload.
-
-## Quickstart
-
-Requires **Python 3.10+** (zero PyPI dependencies, Node.js is not required at runtime).
-
-```bash
-# Lyn is released on GitHub, not on PyPI
-pip install "git+https://github.com/lynjsx/lyn-python@v0.8.0"
-
-# Scaffold a new project
-lynpy new my-app
-cd my-app
-
-# Start the dev server with state-preserving HMR (SSE push + CSS hot-swap + error overlay), Lyn Studio (/_lyn/studio) & Lyn Admin (/_lyn/admin)
-lynpy serve
-```
 
 ## Full-Stack Batteries (0 PyPI Runtime Dependencies)
 

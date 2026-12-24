@@ -81,21 +81,21 @@ class CliTest(unittest.TestCase):
         self.assertIn("create_users", self.lynpy("migrate", self.root))
         self.assertEqual(os.stat(os.path.join(self.root, ".env")).st_mode & 0o777, 0o600)
         http = self.client()
-        self.assertEqual(http.get("/dashboard").assert_status(302).header("location"), "/auth/login")
-        form = {"email": " Ada@Example.com ".strip(), "password": "correct horse"}
-        self.assertEqual(http.post("/signup", form).assert_status(302).header("location"), "/dashboard")
+        self.assertEqual(http.get("/dashboard").assert_status(302).header("location"), "/login")
+        form = {"name": "Ada", "email": " Ada@Example.com ".strip(), "password": "correct horse"}
+        self.assertEqual(http.post("/register", form).assert_status(302).header("location"), "/dashboard")
         http.get("/dashboard").assert_ok().assert_see("ada@example.com")
-        self.assertIn("error=taken", http.post("/signup", form).header("location"))
+        self.assertIn("error=taken", http.post("/register", form).header("location"))
         http.post("/logout", {}).assert_status(302)
-        self.assertEqual(http.get("/dashboard").assert_status(302).header("location"), "/auth/login")
+        self.assertEqual(http.get("/dashboard").assert_status(302).header("location"), "/login")
         self.assertIn("error=1", http.post("/login", {**form, "password": "wrong"}).header("location"))
         self.assertEqual(http.post("/login", form).header("location"), "/dashboard")
-        # Again in the same folder: nothing of it is written over, and there is one migration still
+        # Again in the same folder: nothing of it is written over
         secret = self.read(".env")
-        self.assertIn("Kept existing", self.lynpy("new", self.root, "--saas"))
+        self.assertIn("holds files already", self.lynpy("new", self.root, "--saas", code=1))
         self.assertEqual(self.read(".env"), secret)
         migrations = os.listdir(os.path.join(self.root, "database", "migrations"))
-        self.assertEqual(len([f for f in migrations if f.endswith(".py")]), 1)
+        self.assertEqual(len([f for f in migrations if f.endswith(".py")]), 2)
 
     # --- make: and migrate ------------------------------------------------------------
 
@@ -109,13 +109,13 @@ class CliTest(unittest.TestCase):
         self.lynpy("make:migration", "Add color!", self.root)
         self.write("ui/pages/posts.lynpy", "from app.models.blog_post import BlogPost\n\ndef Posts():\n"
                                            "    return <Badge><p>{BlogPost.query().count()} posts</p></Badge>\n")
-        self.assertEqual(self.lynpy("migrate:status", self.root).count("pending"), 4)
-        self.assertEqual(self.lynpy("migrate", self.root).count("Migrated"), 4)
+        self.assertEqual(self.lynpy("migrate:status", self.root).count("pending"), 5)
+        self.assertEqual(self.lynpy("migrate", self.root).count("Migrated"), 5)
         self.assertIn("Nothing to migrate", self.lynpy("migrate", self.root))
         http = self.client()
         http.get("/admin/report-list").assert_ok().assert_see("ReportList")
         http.get("/posts").assert_ok().assert_see("0 posts").assert_see('class="badge"')
-        self.assertEqual(self.lynpy("migrate:rollback", self.root, "--steps=1").count("Rolled back"), 4)
+        self.assertEqual(self.lynpy("migrate:rollback", self.root, "--steps=1").count("Rolled back"), 5)
         self.assertIn("pending", self.lynpy("migrate:status", self.root))
         for wrong in ("../evil", "a b/c", "1x", "x/../../y"):
             with self.subTest(wrong):
@@ -144,7 +144,7 @@ class CliTest(unittest.TestCase):
         self.lynpy("migrate", self.root)
         self.assertIn("say what it holds", self.lynpy("make:crud", "Task", self.root, code=1))
         said = self.lynpy("make:crud", "Task", self.root, f"--fields={self.FIELDS}")
-        self.assertIn("It asks for sign-in (@auth)", said)
+        self.assertIn("Whoever is signed in may open the page", said)
         self.assertIn("exists already", self.lynpy("make:crud", "Task", self.root, code=1))
         http = self.client()
         good = {"title": "Milk", "price": "1.5", "stock": "", "notes": "", "done": False, "state": "open", "due": ""}
@@ -200,7 +200,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(page.count('@auth("users")'), 4)
         http = self.client()
         http.acting_as({"id": 1, "role": "member"}).rpc("list_users", []).assert_status(403)
-        Db.table("users").insert({"email": "ann@x.example", "password_hash": "hash-of-ann", "role": "boss"})
+        Db.table("users").insert({"name": "Ann", "email": "ann@x.example", "password_hash": "hash-of-ann", "role": "boss"})
         listed = http.acting_as({"id": 1, "role": "admin"}).rpc("list_users", []).assert_ok()
         self.assertIn("ann@x.example", listed.body)
         shown = http.acting_as({"id": 1, "role": "admin"}).get("/users").body
@@ -210,7 +210,7 @@ class CliTest(unittest.TestCase):
             self.assertNotIn(kept, shown)
         # What the page doesn't show, it doesn't save either
         ann = Db.table("users").where("email", "ann@x.example").first()["id"]
-        values = {"email": "ann@x.example", "role": "admin", "password_hash": "x"}
+        values = {"name": "Ann", "email": "ann@x.example", "role": "admin", "password_hash": "x"}
         http.acting_as({"id": 1, "role": "admin"}).rpc("save_user", [ann, values]).assert_ok()
         row = Db.table("users").where("id", ann).first()
         self.assertEqual((row["role"], row["password_hash"]), ("boss", "hash-of-ann"))

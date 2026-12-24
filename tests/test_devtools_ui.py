@@ -366,13 +366,14 @@ class CrudTest(UiCase):
 
     def migrations(self, rel: str = "database/migrations") -> list[str]:
         folder = os.path.join(self.root, rel)
-        return [f.split("_", 1)[1] for f in sorted(os.listdir(folder)) if not f.startswith("__")] if os.path.isdir(folder) else []
+        return [f.split("_", 4)[4] for f in sorted(os.listdir(folder)) if not f.startswith("__")] if os.path.isdir(folder) else []
 
     def test_a_new_table(self) -> None:
         Db.connect(":memory:")
         st = self.studio()
         out = self.crud(st, "BlogPost", fields="title:string, price:float:nullable, open:boolean, status:enum(new|old)")
-        self.assertEqual(out, {"ok": True, "path": "ui/pages/blog_posts.lynpy", "component": "BlogPosts", "table": "blog_posts", "route": "/blog-posts", "mode": "Paginated DataTable"})
+        self.assertEqual(out, {"ok": True, "path": "ui/pages/blog_posts.lynpy", "component": "BlogPosts", "table": "blog_posts", "route": "/blog-posts", "mode": out["mode"]})
+        self.assertRegex(out["mode"], r"^Paginated DataTable, open to everybody; database/migrations/\S+_create_blog_posts\.py made its table$")
         self.assertEqual(self.migrations(), ["create_blog_posts.py"])
         Db.table("blog_posts").insert({"title": "<b>é</b> \U0001f600", "status": "new", "open": True})
         self.assertIn("&lt;b&gt;é&lt;/b&gt; \U0001f600", self.works(st, "/blog-posts"))
@@ -427,7 +428,7 @@ class CrudTest(UiCase):
     def test_the_folders_and_database_of_lyn_json(self) -> None:
         st = self.studio({"sources": ["web"], "pages": "web/screens", "migrations": "db/changes", "database": "store/app.sqlite"}, files={"web/screens/index.lynpy": "def Index():\n    return <p>hi</p>\n"})
         out = self.crud(st, "Task", fields="title:string", auth=True, virtual=True)
-        self.assertEqual((out["path"], out["mode"]), ("web/screens/tasks.lynpy", "VirtualList"))
+        self.assertEqual((out["path"], out["mode"].split(";")[0]), ("web/screens/tasks.lynpy", "VirtualList, for signed-in people"))
         self.assertEqual((self.migrations("db/changes"), self.migrations()), (["create_tasks.py"], []))
         self.assertTrue(os.path.isfile(os.path.join(self.root, "store", "app.sqlite")))
         self.assertIn("@auth\n", self.read_page("tasks", "web/screens"))

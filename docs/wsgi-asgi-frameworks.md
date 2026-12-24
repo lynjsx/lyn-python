@@ -7,6 +7,9 @@ lynpy build                                                  # checks the app, w
 LYN_ENV=production gunicorn wsgi:application -w 4 -b 0.0.0.0:8000
 ```
 
+A built app is in production also without `LYN_ENV`, unless its `.env` says `APP_ENV=local`, as in a new app: set it to `production`
+on the server, with an `APP_KEY` of its own.
+
 With more than one process, share what they keep: `Queue.use_database()`, `Live.use_database()` (or `use_redis()`) and a
 `Cache` store in `app/bootstrap.py`.
 

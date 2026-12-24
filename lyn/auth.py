@@ -582,6 +582,11 @@ class Auth:
         cls._secret = str(value)
 
     @classmethod
+    def has_secret(cls) -> bool:
+        """Whether the app has a key of its own to sign with (see secret)."""
+        return bool(cls._secret or os.environ.get("LYN_APP_SECRET") or os.environ.get("APP_KEY"))
+
+    @classmethod
     def secret(cls) -> str:
         """The app secret: `Auth.set_secret()`, else `LYN_APP_SECRET`, else `APP_KEY` (what `lynpy new` puts in .env).
 
