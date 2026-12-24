@@ -462,6 +462,13 @@ class MigrationsTest(FirstInstallCase):
                 App.from_config(root)  # served: now they run
                 self.assertTrue(Db.has_table("posts" if how == "the folder" else "notes"))
 
+    def test_no_command_leaves_a_connection_open(self) -> None:
+        """Python 3.13 says so of each one, in the middle of what the command prints."""
+        root = self.new("shop", "--api")
+        lynpy = f"{shlex.quote(sys.executable)} -W always {shlex.quote(LYNPY)}"
+        for command in ("migrate", "migrate:status", "migrate:rollback", "migrate", "make:crud Tag --fields=name:string", "check", "list", "build", "schedule:list", "queue:failed"):
+            self.assertNotIn("ResourceWarning", self.shell(f"cd {shlex.quote(root)} && {lynpy} {command}"), command)
+
     def test_a_bootstrap_file_that_needs_the_tables(self) -> None:
         root = self.new("shop", "--minimal")
         self.lynpy("make:migration", "create_posts", root)

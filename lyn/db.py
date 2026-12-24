@@ -160,6 +160,12 @@ class Connection:
             if parent:
                 os.makedirs(parent, exist_ok=True)
 
+    def __del__(self) -> None:
+        """One that nothing uses any more, as when a bootstrap file that runs again connects anew, closes its file."""
+        conn = getattr(self, "_conn", None)
+        if conn is not None:
+            conn.close()
+
     @property
     def _is_server(self) -> bool:
         """PostgreSQL or MySQL, through a driver this class knows how to run transactions on."""
