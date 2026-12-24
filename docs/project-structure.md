@@ -77,7 +77,7 @@ change. Paths are relative to the folder lyn.json is in (absolute paths work too
 | `components` | The components folder: where `lynpy ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
 | `extension` | What the generators name source files: `"lynpy"` or `"lpy"`. Files of both are always read | `"lynpy"` |
 | `public` | Static files, served as they are (never dotfiles) | `public/` |
-| `cache` | Compiled files and the cache's data | `.lyn-cache` |
+| `cache` | Compiled files and the cache's data. Give it a folder of its own: `lynpy clear` deletes nothing in one that holds something of the app | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
 | `bootstrap` | The code every entry point runs first: `.env`, the database, auth, context | none |
 | `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |
@@ -162,6 +162,8 @@ Compared with lyn-python 0.7.3. Most apps notice none of it; look for what yours
 - `name`, `components`, `extension`, `database`, `migrations` and `port` are read. If your lyn.json had one of them for
   another purpose, rename that. Where `LYN_APP_SECRET`
   isn't set, `APP_KEY` signs sessions and links now, so that they last over a restart.
+- `lynpy clear` (after 0.8.0) deletes nothing, and exits with 1, when the `cache` folder holds something of the app. With
+  `"cache": "."` it deleted the app. In a folder that isn't named `.lyn-cache`, files that aren't Lyn's stay.
 - `lynpy check nosuch`, for a folder that isn't there, exits with 1.
 - The bootstrap file's folder is on the import path, after Python's own modules.
 - `lynpy serve` takes up edited `.py` modules of the app, so what such a module kept in memory is gone after you save it.

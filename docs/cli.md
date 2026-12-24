@@ -16,7 +16,7 @@ The `lynpy` executable handles scaffolding, live development, static checking, r
 | `lynpy list [dir] [--json]` | Print discovered pages, endpoints, components, and server RPC functions |
 | `lynpy compile <file>` | Print compiled Python SSR code, emitted JS, used runtime modules, and tree-shaken `py` helpers |
 | `lynpy cache [dir]` | Precompile `.lynpy` files into `.lyn-cache/compiled/` |
-| `lynpy clear [dir]` | Remove `.lyn-cache/` |
+| `lynpy clear [dir]` | Remove `.lyn-cache/`. When lyn.json's `cache` names another folder, only Lyn's own files in it go; one that holds something of the app (`.`, `ui`, `public`) is refused |
 | `lynpy make:page <name> [dir]` | Write a page: `admin/report_list` is `ui/pages/admin/report_list.lynpy` |
 | `lynpy make:component <Name> [dir]`, `make:model <Name> [dir]` | Write `ui/components/<Name>.lynpy`, or `app/models/<name>.py` |
 | `lynpy make:migration <name> [dir] [--sql]` | Write `database/migrations/<time>_<name>.py` (or `.sql`) |

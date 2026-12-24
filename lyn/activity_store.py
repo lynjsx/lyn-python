@@ -369,9 +369,9 @@ def _stamp(at: float, end: str | None = None) -> str:
 
 
 def _files(folder: str, end: str = ".json") -> list[str]:
-    """The files of a folder, oldest first."""
+    """The store's files in a folder, oldest first. ("cache" can be a folder where the app has a studio/ too.)"""
     try:
-        return [os.path.join(folder, name) for name in sorted(os.listdir(folder)) if name.endswith(end)]
+        return [os.path.join(folder, name) for name in sorted(os.listdir(folder)) if name.endswith(end) and (end == ".tmp" or re.match(r"\d{16}-", name))]
     except OSError:
         return []
 

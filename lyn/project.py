@@ -9,13 +9,13 @@ import json
 import linecache
 import os
 import re
-import shutil
 import sys
 import threading
 import types
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable
 
+from . import _cache_folder
 from ._sources import EXTENSIONS, SKIPPED, discover, extension, stem
 from .compiler.analyzer import Analyzer, AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
 from .compiler.browser_components import BrowserComponents
@@ -351,13 +351,14 @@ class Project:
                     with open(os.path.join(compiled_dir, f"{name}.{kind}"), "w", encoding="utf-8") as fh:
                         fh.write(code)
         for old in os.listdir(compiled_dir):  # of a file that was edited, renamed or deleted since
-            if old not in written and re.search(r"\.[0-9a-f]{12}\.(?:py|js)\Z", old):
+            if old not in written and _cache_folder.COMPILED.fullmatch(old):
                 os.unlink(os.path.join(compiled_dir, old))
         return len(self.compiled_files)
 
     def clear_cache(self) -> None:
-        if os.path.isdir(self.config.cache_path):
-            shutil.rmtree(self.config.cache_path)
+        """What `lynpy clear` does. Raises ConfigError, and deletes nothing, when the cache folder holds something of the
+        app; LynError when something in it can't be deleted."""
+        _cache_folder.clear(self.config)
 
     def render_component(self, name: str, props: dict[str, Any] | None = None) -> RawHtml:
         if self.config.hmr_enabled():

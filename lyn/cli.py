@@ -653,8 +653,13 @@ class Cli:
     def _cmd_clear(self) -> int:
         target, _, _opts = self._target()
         project = Project.from_config(target)
-        project.clear_cache()
-        print(f"Cleared {project.config.cache_path}")
+        try:
+            project.clear_cache()
+        except LynError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        path = project.config.cache_path
+        print(f"Cleared {path}" + (" (files that aren't Lyn's stay)" if os.path.isdir(path) and not os.path.islink(path) else ""))
         return 0
 
     def _cmd_lsp(self) -> int:
