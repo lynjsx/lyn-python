@@ -1662,8 +1662,8 @@ class PyToJs:
         parts: list[str] = []
         for k, v in zip(node.keys, node.values):
             if k is None:
-                self._use_py("items")
-                parts.append(f"...__pe.py.items({self.emit_expr(v)})")
+                self._use_py("unpack_dict")
+                parts.append(f"...__pe.py.unpack_dict({self.emit_expr(v)})")
             else:
                 parts.append(f"[{self.emit_expr(k)}, {self.emit_expr(v)}]")
         return f"__pe.py.dict_lit([{', '.join(parts)}])"
@@ -2015,8 +2015,8 @@ class PyToJs:
             pairs = []
             for kw in node.keywords:
                 if kw.arg is None:
-                    self._use_py("items")
-                    pairs.append(f"...__pe.py.items({self.emit_expr(kw.value)})")
+                    self._use_py("unpack_dict")
+                    pairs.append(f"...__pe.py.unpack_dict({self.emit_expr(kw.value)})")
                 else:
                     pairs.append(f"[{json.dumps(kw.arg)}, {self.emit_expr(kw.value)}]")
             if node.args:

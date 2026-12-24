@@ -347,11 +347,12 @@ def Index():
             "import os\ndef load_salaries():\n    return [{'name': 'ann', 'salary': os.environ['LYN_TEST_SALARY']}]\n" + salaries.replace("<p ", '<p id="x" ').replace("<button ", '<button id="x" ')
             + "\ndef Index(request=None):\n    return <main><Salaries is_admin={request.query.get('a') == '1'} /></main>\n"
         )
-        os.environ["LYN_TEST_SALARY"] = "4217"
+        # (a comma: a random token of the page can hold digits, but no comma)
+        os.environ["LYN_TEST_SALARY"] = "4,217"
         self.addCleanup(os.environ.pop, "LYN_TEST_SALARY", None)
-        self.assertNotIn("4217", self.get(app, "a=0").body_string)
+        self.assertNotIn("4,217", self.get(app, "a=0").body_string)
         self.assertIn("Ask your manager", self.drive(app, "a=0", ["x"])[1]["html"])
-        self.assertIn("ann: 4217", self.drive(app, "a=1", ["x"])[1]["html"])
+        self.assertIn("ann: 4,217", self.drive(app, "a=1", ["x"])[1]["html"])
 
     def test_every_return_is_an_island(self) -> None:
         both = """

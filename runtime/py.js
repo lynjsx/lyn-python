@@ -124,6 +124,13 @@
     if (typeof v === 'function') return 'function';
     return typeof v;
   }
+  // A method called on a value that Python doesn't have it for: one of the browser's own objects may (el.remove(),
+  // form.get(name)), else it is Python's AttributeError, with a way out
+  function noMethod(obj, name, args) {
+    if (obj !== null && typeof obj === 'object' && !Array.isArray(obj) && !isDict(obj) && typeof obj[name] === 'function') return obj[name](...args);
+    const toDict = isDict(obj) && ['append', 'extend', 'insert', 'remove'].includes(name) ? ' (a dict gets a key with d[key] = value and loses one with d.pop(key))' : '';
+    throw pyError('AttributeError', "'" + typeName(obj) + "' object has no attribute '" + name + "'" + toDict);
+  }
   function pyError(type, message) {
     const err = new Error(message);
     err.name = type;
@@ -1111,14 +1118,14 @@
     },
     // list.sort(key=..., reverse=...): in place
     sort(arr, keyFn, reverse) {
-      if (!Array.isArray(arr)) throw pyError('AttributeError', "'" + typeName(arr) + "' object has no attribute 'sort'");
+      if (!Array.isArray(arr)) return noMethod(arr, 'sort', []);
       const out = py.sorted(arr, keyFn, reverse);
       for (let i = 0; i < out.length; i++) arr[i] = out[i];
       return null;
     },
     // list.reverse(): in place
     reverse(arr) {
-      if (!Array.isArray(arr)) throw pyError('AttributeError', "'" + typeName(arr) + "' object has no attribute 'reverse'");
+      if (!Array.isArray(arr)) return noMethod(arr, 'reverse', []);
       arr.reverse();
       return null;
     },
@@ -1391,29 +1398,37 @@
       return sf !== '' && t.endsWith(sf) ? t.slice(0, -sf.length) : t;
     },
     get(d, key, fallback) {
-      if (isDict(d) && hasOwn(d, pykey(key))) return d[pykey(key)];
+      if (!isDict(d)) return noMethod(d, 'get', [key]);
+      if (hasOwn(d, pykey(key))) return d[pykey(key)];
       return fallback === undefined ? null : fallback;
     },
     keys(d) {
-      return isDict(d) ? dkeys(d) : [];
+      return isDict(d) ? dkeys(d) : noMethod(d, 'keys', []);
     },
     values(d) {
-      return isDict(d) ? dkeys(d).map((k) => d[k]) : [];
+      return isDict(d) ? dkeys(d).map((k) => d[k]) : noMethod(d, 'values', []);
     },
     items(d) {
-      return isDict(d) ? dkeys(d).map((k) => [k, d[k]]) : [];
+      return isDict(d) ? dkeys(d).map((k) => [k, d[k]]) : noMethod(d, 'items', []);
+    },
+    // {**d}
+    unpack_dict(d) {
+      if (!isDict(d)) throw pyError('TypeError', "'" + typeName(d) + "' object is not a mapping");
+      return py.items(d);
     },
     update(d, other) {
-      if (!isDict(d)) return null;
+      if (!isDict(d)) return noMethod(d, 'update', [other]);
       if (isDict(other)) {
         for (const k of dkeys(other)) dset(d, k, other[k]);
       } else if (Array.isArray(other)) {
         for (const pair of other) if (Array.isArray(pair) && pair.length >= 2) dset(d, pykey(pair[0]), pair[1]);
+      } else if (other !== undefined) {
+        throw pyError('TypeError', "'" + typeName(other) + "' object is not iterable");
       }
       return null;
     },
     setdefault(d, key, fallback) {
-      if (!isDict(d)) return null;
+      if (!isDict(d)) return noMethod(d, 'setdefault', [key, fallback]);
       const k = pykey(key);
       if (!hasOwn(d, k)) dset(d, k, fallback === undefined ? null : fallback);
       return d[k];
@@ -1438,42 +1453,43 @@
         if (fallback === undefined) throw mkErr('KeyError', [key]);
         return fallback;
       }
-      return null;
+      return noMethod(obj, 'pop', []);
     },
     append(arr, item) {
-      if (Array.isArray(arr)) arr.push(item);
+      if (!Array.isArray(arr)) return noMethod(arr, 'append', [item]);
+      arr.push(item);
       return null;
     },
     extend(arr, items) {
-      if (Array.isArray(arr)) arr.push(...toIter(items));
+      if (!Array.isArray(arr)) return noMethod(arr, 'extend', [items]);
+      if (items === null || items === undefined || isNum(items)) throw pyError('TypeError', "'" + typeName(items) + "' object is not iterable");
+      for (const x of toIter(items).slice()) arr.push(x);
       return null;
     },
     insert(arr, idx, item) {
-      if (Array.isArray(arr)) {
-        const i = idx < 0 ? Math.max(0, arr.length + idx) : Math.min(arr.length, idx);
-        arr.splice(i, 0, item);
-      }
+      if (!Array.isArray(arr)) return noMethod(arr, 'insert', [idx, item]);
+      const i = idx < 0 ? Math.max(0, arr.length + idx) : Math.min(arr.length, idx);
+      arr.splice(i, 0, item);
       return null;
     },
     remove(arr, item) {
-      if (Array.isArray(arr)) {
-        const idx = arr.findIndex((x) => py.eq(x, item));
-        if (idx < 0) throw pyError('ValueError', 'list.remove(x): x not in list');
-        arr.splice(idx, 1);
-      }
+      if (!Array.isArray(arr)) return noMethod(arr, 'remove', item === undefined ? [] : [item]);
+      const idx = arr.findIndex((x) => py.eq(x, item));
+      if (idx < 0) throw pyError('ValueError', 'list.remove(x): x not in list');
+      arr.splice(idx, 1);
       return null;
     },
     clear(obj) {
       if (Array.isArray(obj)) obj.length = 0;
       else if (isDict(obj)) {
         for (const k of Object.keys(obj)) ddel(obj, k);
-      }
+      } else return noMethod(obj, 'clear', []);
       return null;
     },
     copy(obj) {
       if (Array.isArray(obj)) return obj.slice();
       if (isDict(obj)) return dcopy(obj);
-      return obj;
+      return noMethod(obj, 'copy', []);
     },
     // index(): ValueError when it isn't there; a string's position in code points
     index(obj, needle, start, end) {
