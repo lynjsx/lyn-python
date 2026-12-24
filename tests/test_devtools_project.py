@@ -207,7 +207,7 @@ class NewTest(DevtoolsCase):
             Db.reset()
             root = os.path.join(self.root, f"my {preset} é's app")
             said = self.lynpy("new", root, f"--preset={preset}")
-            self.assertEqual(shlex.split(said.split("Run: ")[1]), ["lynpy", "serve", root])  # to copy into a shell
+            self.assertEqual(shlex.split(said.split("Next steps:\n")[1].splitlines()[0]), ["cd", root])  # to copy into a shell
             self.assertIn("No problems", self.lynpy("check", root))
             self.lynpy("migrate", root)
             app = App.from_config(root, hot=True)
@@ -220,13 +220,12 @@ class NewTest(DevtoolsCase):
         self.write("README.md", "mine")
         self.write("lyn.json", '{"name": "Mine"}')
         self.write("ui/pages/index.lynpy", "def Index():\n    return <p>mine</p>\n")
-        said = self.lynpy("new", self.root)
-        self.assertEqual(said.count("Kept existing"), 2)
+        self.assertIn("holds files already (README.md)", self.lynpy("new", self.root, code=1))
+        self.assertEqual(len(self.files()), 3)
         for rel, text in (("README.md", "mine"), ("lyn.json", '{"name": "Mine"}'), ("ui/pages/index.lynpy", "def Index():\n    return <p>mine</p>\n")):
             with open(os.path.join(self.root, rel), encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), text)
         self.assertIn("No problems", self.lynpy("check", self.root))
-        self.assertEqual(self.lynpy("new", self.root).count("Kept existing"), len(self.files()) - 1)  # (all but README.md)
 
     def files(self) -> list[str]:
         return [f for folder, dirs, names in os.walk(self.root) for f in names if ".lyn-cache" not in folder and "__pycache__" not in folder]
@@ -273,7 +272,7 @@ class NewTest(DevtoolsCase):
         if os.name == "nt" or os.getuid() == 0:
             self.skipTest("needs a user who isn't root")
         root = os.path.join(self.root, "app")
-        self.lynpy("new", root)
+        self.lynpy("new", root, "--minimal")
         folders = [folder for folder, _, _ in os.walk(root)]
         self.addCleanup(lambda: [os.chmod(f, 0o700) for f in folders])
         for folder in folders:

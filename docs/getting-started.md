@@ -2,42 +2,105 @@
 
 `lyn-python` requires **Python 3.10+** and has **zero external runtime dependencies**. All browser runtime files (`runtime/dist/*.js` and `runtime/dist/py.json`) ship prebuilt inside the package — Node.js is never needed in development or production.
 
+## What your machine needs
+
+Python 3.10 or newer with `venv` and `pip`, and `git`:
+
+```bash
+sudo apt install python3 python3-venv git     # Ubuntu, Debian
+brew install python git                       # macOS
+```
+
+Older systems (Ubuntu 20.04, Debian 11): get a newer Python from [uv](https://docs.astral.sh/uv/) (`uv python install 3.13`) or
+[pyenv](https://github.com/pyenv/pyenv).
+
 ## Installation
 
-Lyn is released on GitHub, not on PyPI:
+Lyn is released on GitHub, not on PyPI. Ubuntu, Debian and Homebrew refuse `pip install` outside a virtual environment
+(`externally-managed-environment`), so make one:
 
 ```bash
-pip install "git+https://github.com/lynjsx/lyn-python@v0.8.0"
+python3 -m venv .venv
+. .venv/bin/activate
+pip install "git+https://github.com/lynjsx/lyn-python@v0.9.0"
 ```
 
-To update, run the same command with the number of the [latest release](https://github.com/lynjsx/lyn-python/releases), and restart your servers.
-
-Or from a local checkout:
+The environment is on in this terminal. In a new one, run `. .venv/bin/activate` again, in the same folder. Or install the command
+for all your folders with [pipx](https://pipx.pypa.io) (`sudo apt install pipx`, `brew install pipx`; `pipx ensurepath` puts it on
+your `PATH`):
 
 ```bash
-pip install -e .
+pipx install "git+https://github.com/lynjsx/lyn-python@v0.9.0"
 ```
 
-## Scaffold a New Project
+To update, run the same command with the number of the [latest release](https://github.com/lynjsx/lyn-python/releases) (pipx: with
+`--force`), and restart your servers.
+
+Or from a local checkout, in a virtual environment: `pip install -e .`
+
+## Create and run your first app
 
 ```bash
 lynpy new my-app
 cd my-app
+lynpy migrate
 lynpy serve
 ```
 
-```bash
-lynpy new my-saas --preset=saas     # with a database, sign-up and sign-in (or --preset=api)
-lynpy migrate my-saas
-lynpy serve my-saas
-```
+`lynpy new` prints these steps too. The app has sign-up (`/register`), sign-in (`/login`), sign-out and a `/dashboard`. Other
+starters: `--minimal` (one page), `--api` (JSON endpoints and no pages) and `--saas` (also `/projects`, where people see and
+change their own only, and `/settings`).
 
 Open:
 - App: `http://127.0.0.1:8080/` (with state-preserving HMR over SSE push, CSS hot-swap, and compile-error overlay — pass `--no-hot` to disable)
 - Lyn Studio: `http://127.0.0.1:8080/_lyn/studio`
 - Lyn Admin: `http://127.0.0.1:8080/_lyn/admin`
 
+## Your first page
+
+This page keeps notes, and every open browser sees a new one. The command makes the table `notes`, and a page at `/notes` to edit
+it (for who is signed in). Write the code over `ui/pages/index.lynpy`:
+
+```bash
+lynpy make:crud Note --fields=body:string
+```
+
+```python
+# ui/pages/index.lynpy
+def latest_notes():
+    return Db.table("notes").order_by("id", "desc").limit(50).get()
+
+def keep_note(text: str):
+    clean = validate({"text": text}, {"text": "required|min:2|max:140"})
+    Db.table("notes").insert({"body": clean["text"]})
+    return latest_notes()
+
+def Index():
+    notes = live("notes", latest_notes())
+    draft = state("")
+    Page.title(f"Notes ({len(notes)})")
+
+    def add():
+        notes = keep_note(draft)
+        draft = ""
+
+    return (
+        <section>
+            <input value={draft} onInput={lambda e: (draft := e.target.value)} />
+            <button onClick={add}>Add</button>
+            <ul>{[
+                <li key={n["id"]}>{n["body"]}</li>
+                for n in notes
+            ]}</ul>
+        </section>
+    )
+```
+
+`keep_note()` runs on the server, and `add()` in the browser: calling the one from the other is the request. The open pages of
+other visitors show the new note, because writing to the table `notes` is an event of the channel `notes` ([Realtime](live.md)).
+
 > **Production safety:** Hot Module Replacement (`/_lyn/hmr`, `<meta name="lyn-hmr">`, `hmr.js`), Lyn Studio, and debug error messages are automatically disabled whenever `LYN_ENV`, else `APP_ENV`, is `production` or any name other than `development`, `dev`, `local`, `test` and `testing` (or when `hot_reload=False`). Static pages in production continue to ship **0 bytes of JavaScript**.
+> An app that `lynpy build` built runs in production when neither variable is set, not in `.env` either; `lynpy serve` is for developing, also after a build.
 
 ## Project Layout
 
@@ -52,16 +115,19 @@ my-app/
 │   └── bootstrap.py      # runs first: .env, the database, auth, Live channels, Queue handlers
 ├── database/
 │   ├── app.sqlite        # the default SQLite database (made on first use, gitignored)
-│   └── migrations/       # lynpy make:migration, lynpy migrate
+│   └── migrations/       # lynpy make:migration, lynpy migrate; the users table is the first one
 ├── public/
 │   └── style.css
 └── ui/
+    ├── api/
+    │   └── auth.lynpy    # sign-up, sign-in, sign-out
     ├── components/
     │   └── Counter.lynpy
     └── pages/
         ├── layout.lynpy
-        ├── index.lynpy
-        └── about.lynpy
+        ├── index.lynpy, about.lynpy
+        ├── register.lynpy, login.lynpy
+        └── dashboard.lynpy
 ```
 
 `app/` is on the import path, so pages import your modules there by name (`from shop_store import ShopStore`).
@@ -86,7 +152,7 @@ my-app/
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `name` | none | The app's name: the Admin Console's title (`<name> Admin`) |
+| `name` | none | The app's name: the title of a page that sets none, and the Admin Console's (`<name> Admin`) |
 | `sources` | `["ui"]` | Directories scanned recursively for `*.lynpy` and `*.lpy` files |
 | `pages` | `"ui/pages"` | Directory mapped to file-based GET routes (`false` disables) |
 | `components` | `components/` in the first source folder | Where `lynpy ui:add`, `lynpy make:component`, Studio's UI kit and the generators put components |

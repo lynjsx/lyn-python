@@ -939,7 +939,7 @@ class HardeningRound2Test(unittest.TestCase):
         self.assertGreater(resource.RLIMIT_NOFILE, 0)
 
     def test_h43_new_keeps_existing_files(self) -> None:
-        from contextlib import redirect_stdout
+        from contextlib import redirect_stderr, redirect_stdout
 
         from lyn.cli import Cli
 
@@ -947,10 +947,11 @@ class HardeningRound2Test(unittest.TestCase):
         with open(os.path.join(d, "lyn.json"), "w", encoding="utf-8") as fh:
             fh.write("{\"mine\": 1}")
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(Cli.run(["new", d]), 0)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(Cli.run(["new", d]), 1)
         with open(os.path.join(d, "lyn.json"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "{\"mine\": 1}")
-        self.assertTrue(os.path.isfile(os.path.join(d, "ui", "pages", "index.lynpy")))
+        self.assertEqual(os.listdir(d), ["lyn.json"])
 
     def test_h47_writes_of_others_stay_out_of_a_transaction(self) -> None:
         Db.connect(os.path.join(self.tmp(), "a.db"))

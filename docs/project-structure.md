@@ -71,13 +71,13 @@ change. Paths are relative to the folder lyn.json is in (absolute paths work too
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `name` | The app's name: the Admin Console's title (`<name> Admin`) | none (`Lyn Admin`) |
+| `name` | The app's name: the title of a page that sets none (without it `.env`'s `APP_NAME`, else the folder's name), and the Admin Console's (`<name> Admin`) | none (`Lyn Admin`) |
 | `sources` | The source folders. lyn-python has no namespaces, so a list (`["ui"]`) is all it needs; an object's keys are read as the folders | `["ui"]` |
 | `pages` | The pages folder; `false` for none (`@route` endpoints still work) | `ui/pages` |
 | `components` | The components folder: where `lynpy ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
 | `extension` | What the generators name source files: `"lynpy"` or `"lpy"`. Files of both are always read | `"lynpy"` |
 | `public` | Static files, served as they are (never dotfiles) | `public/` |
-| `cache` | Compiled files and the cache's data | `.lyn-cache` |
+| `cache` | Compiled files and the cache's data. Give it a folder of its own: `lynpy clear` deletes nothing in one that holds something of the app | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
 | `bootstrap` | The code every entry point runs first: `.env`, the database, auth, context | none |
 | `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |
@@ -89,7 +89,7 @@ key (`Lyn has no key "nmae". Did you mean "name"?`). `lynpy check`, `cache` and 
 wrong `sources`, `bootstrap` or `middleware` stops the app, a bootstrap file that isn't there included: without them it
 would run without its sign-in and access rules.
 
-lyn-python: `.env`'s `DB_DATABASE` (read by the bootstrap `lynpy new --preset=saas` writes) can point at
+lyn-python: `.env`'s `DB_DATABASE` (read by the bootstrap of the default and the saas starter) can point at
 another SQLite file, and the bootstrap may connect PostgreSQL or MySQL instead (`Db.connect(native=...)`, see database.md);
 `database` is the SQLite fallback.
 
@@ -118,16 +118,17 @@ Projects made before this layout keep their folders and their lyn.json:
 
 ## What `lynpy new` writes
 
-Every preset (`--preset=minimal`, the default; `--preset=api`; `--preset=saas`) writes the same base: `lyn.json`
+Every preset (`--preset=default`, which is what `lynpy new my-app` makes; `minimal`; `api`; `saas`) writes the same base: `lyn.json`
 with every key above, `.env` with a random `APP_KEY`, `.gitignore`, `app/bootstrap.py`, `public/style.css`,
 `ui/pages/`, `ui/components/`, `database/migrations/` (empty folders get a `.gitkeep`). The presets differ in
 what is in them:
 
 | Preset | ui/pages | ui/components | Other |
 | --- | --- | --- | --- |
-| `minimal` (default) | layout, index, about | Counter | no database code (`database` still works) |
-| `api` | (empty) | (empty) | `ui/api/endpoints.lynpy` |
-| `saas` | minimal + auth/login, auth/signup, dashboard | Counter | users migration, `ui/api/auth.lynpy`, `.env`, the database, the queue and auth in the bootstrap |
+| `default` | minimal + register, login, dashboard | Counter | users migration, `ui/api/auth.lynpy`, the database, the queue and auth in the bootstrap |
+| `minimal` | layout, index, about | Counter | no database code (`database` still works) |
+| `api` | (empty) | (empty) | `ui/api/endpoints.lynpy`, items migration |
+| `saas` | default + projects, settings | Counter | default + projects migration. `/auth/login` and `/auth/signup`, where 0.8 had these pages, lead to `/login` and `/register` |
 
 The app's name comes from its folder: `lynpy new my-shop` names it "My Shop" in `lyn.json` and `.env`.
 
@@ -149,7 +150,25 @@ The examples in `examples/` were upgraded this way.
 
 ### What changes for an existing app
 
-Compared with lyn-python 0.7.3. Most apps notice none of it; look for what yours uses.
+Compared with lyn-python 0.8.0:
+
+- **`lynpy new` makes the default starter**, with sign-up and a database: run `lynpy migrate` in it before `lynpy serve`. What it
+  made before is `--minimal`. A folder that holds files is refused; the files used to be kept, and the others written around them.
+- **`lynpy make:crud User`** (the table of accounts) makes a page for the role `admin`; it was for whoever is signed in. Pages that are
+  there stay as they are.
+- **Commands don't run the migrations of the bootstrap file.** `Db.Migrator().run_dir()` in it runs when the app is served, as
+  before, and not for `lynpy migrate:status`, `queue:work` and the others. Run `lynpy migrate` when you deploy.
+- **A built app is in production.** After `lynpy build` (or `cache`), an app with neither `LYN_ENV` nor `APP_ENV`, not in `.env`
+  either, was in development under Gunicorn or Uvicorn. `lynpy serve` stays for developing. In production, an app without
+  `APP_KEY` says so in the log at its start.
+- **Commands need an app**: in a folder without a `lyn.json` (or `bootstrap.py`, or `ui/` with source files), also above it, they
+  stop. `lynpy check` there used to say that all was well.
+- New migrations are named `2026_12_24_120000_create_notes`, and always sort after the ones that are there, those named
+  `20261224120000_...` included.
+- A page without a title has the app's name. It was "Lyn Python".
+- A mistake in a source file is one line in the server's log, and the traceback of another error begins at the app's own code.
+
+Compared with lyn-python 0.7.3, for an app that is older still. Most apps notice none of it; look for what yours uses.
 
 **lyn.json and starting**
 
@@ -162,6 +181,8 @@ Compared with lyn-python 0.7.3. Most apps notice none of it; look for what yours
 - `name`, `components`, `extension`, `database`, `migrations` and `port` are read. If your lyn.json had one of them for
   another purpose, rename that. Where `LYN_APP_SECRET`
   isn't set, `APP_KEY` signs sessions and links now, so that they last over a restart.
+- `lynpy clear` (since 0.9.0) deletes nothing, and exits with 1, when the `cache` folder holds something of the app. With
+  `"cache": "."` it deleted the app. In a folder that isn't named `.lyn-cache`, files that aren't Lyn's stay.
 - `lynpy check nosuch`, for a folder that isn't there, exits with 1.
 - The bootstrap file's folder is on the import path, after Python's own modules.
 - `lynpy serve` takes up edited `.py` modules of the app, so what such a module kept in memory is gone after you save it.

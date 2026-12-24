@@ -241,7 +241,7 @@ lynpy migrate:rollback --steps=1
 ```
 
 ```python
-# database/migrations/20261218120000_create_posts.py
+# database/migrations/2026_12_18_120000_create_posts.py
 def up(schema, db):
     def posts(t):
         t.id()
@@ -259,6 +259,9 @@ def up(schema, db):
 def down(schema, db):
     schema.drop("posts")
 ```
+
+Migrations run in the order of their names. `lynpy make:migration` and `make:crud` begin a name with the time in UTC, and with a
+later one than that of the newest file there, so they run in the order they were made.
 
 A migration can be a `.sql` file too, where what follows a line `-- down` undoes it. Each one runs in a transaction with
 its record in `_lyn_migrations` (MySQL commits every `CREATE` and `ALTER` by itself).
@@ -285,5 +288,6 @@ lynpy make:crud Task --fields='title:string,done:bool,state:enum(open|closed)'  
 ```
 
 The page lists, searches, sorts, pages, creates, edits and deletes rows, and each of its functions has `@auth`
-(`--ability=NAME` asks for an ability, `--public` for nothing). Columns that look like a password, token or role are left
+(`--ability=NAME` asks for an ability, `--public` for nothing). The page for the table of accounts is for the role `admin`. The
+command says who may open the page and how to get in. Columns that look like a password, token or role are left
 out unless `--fields` names them; those that a new row has to have are named in a comment of the page's save function.

@@ -242,7 +242,7 @@ class ProjectLayoutTest(unittest.TestCase):
                 self.assertTrue(any(p.startswith("ui/components/") for p in files))
                 self.assertRegex(files[".env"], r"(?m)^APP_KEY=[0-9a-f]{64}$")
                 self.assertIn(".env", files[".gitignore"].split())
-                self.assertIn("database/*.sqlite", files[".gitignore"].split())
+                self.assertIn("database/*.sqlite*", files[".gitignore"].split())
         self.assertNotEqual(new_project("minimal", "1", "A")[".env"], new_project("minimal", "1", "A")[".env"])
 
     def test_name_comes_from_the_folder(self) -> None:

@@ -7,6 +7,7 @@ import json
 import re
 import select
 import socket
+import sys
 import threading
 import time
 from http.client import HTTPException
@@ -386,6 +387,7 @@ class DevServer:
                 print(f"Lyn Studio UI: {here}{cfg.studio_path}")
             if getattr(self.app, "_admin", None) is not None:
                 print(f"Lyn Admin UI:  {here}{self.app._admin.prefix}")
+            sys.stdout.flush()  # (a file, or a container's log)
 
         if background:
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

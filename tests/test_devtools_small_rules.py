@@ -44,15 +44,12 @@ class ConnectionTest(StudioCase):
 
     @unittest.skipIf(os.name == "nt", "file modes")
     def test_the_mode_of_a_new_apps_env_file(self) -> None:
-        for before, mode in ((None, 0o600), ("A=1\n", 0o644)):
-            root = self.folder()
-            if before is not None:
-                os.chmod(self.write(".env", before, root), mode)
-            with patch("sys.stdout"):
-                self.assertEqual(Cli.run(["new", root]), 0)
-            path = os.path.join(root, ".env")
-            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), mode)
-            self.assertEqual(before is None, "APP_KEY=" in self.read(path))
+        root = self.folder()
+        with patch("sys.stdout"):
+            self.assertEqual(Cli.run(["new", root]), 0)
+        path = os.path.join(root, ".env")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertIn("APP_KEY=", self.read(path))
 
 
 class AccountTest(StudioCase):

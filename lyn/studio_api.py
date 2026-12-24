@@ -970,7 +970,8 @@ class StudioApi:
                 model,
                 fields=fields or None,
                 virtual=virtual,
-                guard="@auth" if auth else "",
+                guard=None if auth else "",
+                accounts_open=False,
                 overwrite=force,
             )
         )
@@ -981,7 +982,9 @@ class StudioApi:
             "component": res["component"],
             "table": res["table"],
             "route": res["route"],
-            "mode": "VirtualList" if virtual else "Paginated DataTable",
+            "mode": ("VirtualList" if virtual else "Paginated DataTable")
+            + (", for admins" if res["guard"] == '@auth("admin")' else ", for signed-in people" if res["guard"] else ", open to everybody")
+            + (f"; {self._rel(res['migration'])} made its table" if res["migration"] else ""),
         }
 
     def ui_export(self, req: Request) -> dict[str, Any]:
