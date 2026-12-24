@@ -42,6 +42,8 @@ class FirstInstallCase(DevtoolsCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        for name in ("APP_NAME", "APP_ENV", "LYN_ENV", "APP_KEY"):
+            os.environ.pop(name, None)  # what another test's .env left behind
         self.addCleanup(Env.built, False)
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.root)

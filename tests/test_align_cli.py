@@ -125,7 +125,7 @@ class CliTest(unittest.TestCase):
     def _without_database(self, command: str) -> str:
         Db.reset()
         bare = os.path.join(os.path.dirname(self.root), "bare")
-        self.lynpy("new", bare)
+        self.lynpy("new", bare, "--minimal")
         # A project without lyn.json's "database" (and a bootstrap that connects none)
         cfg_file = os.path.join(bare, "lyn.json")
         with open(cfg_file, encoding="utf-8") as fh:
