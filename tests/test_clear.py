@@ -16,6 +16,7 @@ from lyn import Project
 from lyn.activity_store import ActivityStore
 from lyn.cli import Cli
 from lyn.config import ConfigError
+from lyn.env import Env
 from lyn.errors import LynError
 from lyn.mail import Message
 
@@ -27,6 +28,7 @@ class ClearTest(DevtoolsCase):
 
     def setUp(self) -> None:
         super().setUp()
+        self.addCleanup(Env.built, False)
         self.box = self.folder()
         if not self.box.startswith(os.path.realpath(tempfile.gettempdir()) + os.sep):
             raise AssertionError(f"{self.box!r} isn't in the temporary folder")
@@ -64,6 +66,7 @@ class ClearTest(DevtoolsCase):
         """Lyn's files, as `lynpy cache`, Studio and the store of online components leave them."""
         self.assertEqual(0, self.cli("cache")[0])
         path = Project.from_config(self.root).config.cache_path
+        Env.built(False)  # Studio is used with `lynpy serve`, which is development, after a build too
         store = ActivityStore(path)
         store.renew()
         store.add_mail(Message("a@example.com", "b@example.com", "Hi", text="x"), "log", "logged", time.time())
