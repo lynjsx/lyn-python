@@ -235,28 +235,25 @@ class StudioUiKitTest(unittest.TestCase):
         page = self.tester.get("/_lyn/studio").assert_ok()
         page.assert_see('data-tab="ui"').assert_see("function renderUi").assert_see("Online Explorer")
 
-    def test_catalog_add_and_source(self) -> None:
+    def test_catalog_and_add(self) -> None:
         cat = self.tester.get("/_lyn/studio/api/ui/catalog").assert_ok().json
         self.assertEqual(sorted(c["name"] for c in cat["catalog"]), ["CrudPanel", "DataTable", "Pagination", "VirtualList"])
-        self.assertTrue(all(c["hasDemo"] and not c["installed"] for c in cat["catalog"]))
-        self.assertEqual(cat["componentsDir"], "ui/components")
-        self.assertEqual(cat["defaultRepo"], REPO)
+        self.assertTrue(all(not c["installed"] for c in cat["catalog"]))
+        self.assertEqual((cat["componentsDir"], cat["componentsNamespace"]), ("ui/components", ""))
+        self.assertIn("ui/pages/about.lynpy", cat["files"])
 
         self.tester.post_json("/_lyn/studio/api/ui/add", {"name": "DataTable"}).assert_ok().assert_json_path("path", "ui/components/DataTable.lynpy")
         self.tester.post_json("/_lyn/studio/api/ui/add", {"name": "DataTable"}).assert_status(400)
+        self.tester.post_json("/_lyn/studio/api/ui/add", {}).assert_status(400)
         cat = self.tester.get("/_lyn/studio/api/ui/catalog").json
         self.assertTrue(next(c for c in cat["catalog"] if c["name"] == "DataTable")["installed"])
         self.assertIn("DataTable", self.app.project.components, "the project picks up the new component")
-
-        src = self.tester.get("/_lyn/studio/api/ui/source?name=crudpanel").assert_ok().json
-        self.assertIn("def CrudPanel(", src["source"])
-        self.assertIn("def Demo(", src["demo"])
 
     def test_export_only_project_files_and_install_only_json(self) -> None:
         res = self.tester.post_json("/_lyn/studio/api/ui/export", {"file": "ui/pages/about.lynpy", "version": "2.0.0"}).assert_ok()
         bundle = res.json["bundle"]
         self.assertEqual((bundle["name"], bundle["version"], bundle["language"]), ("About", "2.0.0", "python"))
-        self.tester.post_json("/_lyn/studio/api/ui/export", {"file": "../../etc/passwd"}).assert_status(404)
+        self.tester.post_json("/_lyn/studio/api/ui/export", {"file": "../../etc/passwd"}).assert_status(400)
         self.tester.post_json("/_lyn/studio/api/ui/export", {"file": "lyn.json"}).assert_status(404)
 
         bundle["name"] = "AboutCopy"
@@ -282,55 +279,37 @@ class StudioUiKitTest(unittest.TestCase):
             "/_lyn/studio/api/ui/remote/install",
             {"repo": REPO, "branch": "main", "commit": SHA, "file": "components/Navigation/Pagination/component/Pagination.lynpy"},
         ).assert_ok().json
-        self.assertEqual(res["path"], "ui/components/Pagination.lynpy")
-        self.assertEqual(res["lockFile"], "lyn-ui.lock.json")
-        cat = self.tester.get("/_lyn/studio/api/ui/catalog").json
-        self.assertEqual((cat["lock"]["entries"], cat["lock"]["problems"]), (1, {}))
+        self.assertEqual((res["path"], res["commit"], res["namespace"]), ("ui/components/Pagination.lynpy", SHA, ""))
+        self.assertRegex(res["sha256"], r"^[0-9a-f]{64}$")
+        self.assertTrue(os.path.isfile(os.path.join(self.app_dir, "lyn-ui.lock.json")))
         data = self.tester.get(f"/_lyn/studio/api/ui/remote?repo={REPO}&branch=main").json
         self.assertTrue(next(i for i in data["items"] if i["name"] == "Pagination")["installed"])
 
-    def test_demo_needs_a_studio_post_and_is_served_sandboxed(self) -> None:
-        res = self.tester.post_json("/_lyn/studio/api/ui/demo", {"kind": "builtin", "name": "DataTable"}).assert_ok().json
-        url = res["url"]
-        self.assertRegex(url, r"^/_lyn/studio/demo/[0-9a-f]{32}$")
+    DEMO = (
+        "/_lyn/studio/api/ui/remote/demo?repo=" + REPO + "&branch=main"
+        "&file=components/Navigation/Pagination/component/Pagination.lynpy"
+        "&demo=components/Navigation/Pagination/demo/Demo.lynpy"
+    )
 
-        plain = AppTester(self.app)  # an iframe sends no custom header
-        page = plain.get(url).assert_ok()
-        page.assert_see('data-pe-comp="DataTable"').assert_see("Espresso Machine").assert_dont_see('<script src=')
+    def test_remote_demo_is_a_same_origin_frame_served_sandboxed(self) -> None:
+        plain = AppTester(self.app)  # an iframe sends no custom header, but a browser says where it comes from
+        page = plain.get(self.DEMO, headers={"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "iframe"}).assert_ok()
+        page.assert_see('aria-label="Pagination"').assert_dont_see("<script src=")
         csp = page.header("content-security-policy") or ""
         self.assertIn("sandbox allow-scripts", csp)
         self.assertNotIn("allow-same-origin", csp)
         self.assertEqual(page.header("x-frame-options"), "SAMEORIGIN")
-
-        plain.get("/_lyn/studio/demo/" + "0" * 32).assert_status(404)
-        plain.get("/_lyn/studio/demo/../api/ui/catalog").assert_status(404)
-        # Without Studio's header, nothing renders a demo
-        plain.post_json("/_lyn/studio/api/ui/demo", {"kind": "builtin", "name": "DataTable"}).assert_status(403)
-
-        remote = self.tester.post_json(
-            "/_lyn/studio/api/ui/demo",
-            {
-                "kind": "remote",
-                "repo": REPO,
-                "branch": "main",
-                "file": "components/Navigation/Pagination/component/Pagination.lynpy",
-                "demo": "components/Navigation/Pagination/demo/Demo.lynpy",
-            },
-        ).assert_ok().json
-        plain.get(remote["url"]).assert_ok().assert_see('aria-label="Pagination"')
+        # Another site's page, or no Sec-Fetch-Site at all: refused
+        plain.get(self.DEMO).assert_status(403)
+        plain.get(self.DEMO, headers={"Sec-Fetch-Site": "same-site"}).assert_status(403)
+        plain.get(self.DEMO, headers={"Sec-Fetch-Site": "cross-site"}).assert_status(404)
+        plain.get("/_lyn/studio/api/ui/remote/demo?file=x", headers={"Sec-Fetch-Site": "same-origin"}).assert_status(400)
 
     def test_demo_errors_are_reported(self) -> None:
         self.gh.files["components/Navigation/Pagination/demo/Demo.lynpy"] = "def NotDemo():\n    return <p>x</p>\n"
-        res = self.tester.post_json(
-            "/_lyn/studio/api/ui/demo",
-            {
-                "kind": "remote",
-                "repo": REPO,
-                "file": "components/Navigation/Pagination/component/Pagination.lynpy",
-                "demo": "components/Navigation/Pagination/demo/Demo.lynpy",
-            },
-        ).assert_status(400)
-        self.assertIn("Demo()", res.json["error"])
+        res = AppTester(self.app).get(self.DEMO, headers={"Sec-Fetch-Site": "same-origin"}).assert_status(500)
+        self.assertIn("Demo()", res.body)
+        self.assertIn("sandbox allow-scripts", res.header("content-security-policy") or "")
 
     def test_studio_ui_endpoints_stay_local(self) -> None:
         from lyn.http.request import Request

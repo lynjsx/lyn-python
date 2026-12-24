@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .._sources import EXTENSIONS
 from .analyzer import Analyzer, ComponentDef, FunctionDef
 from .browser_components import BrowserComponents
 from .js_emitter import JsEmitter
@@ -73,7 +74,6 @@ class FileCompiler:
 
     def _derive_module_name(self, file: str, fp: str) -> str:
         base = os.path.basename(file)
-        if base.endswith(".lynpy"):
-            base = base[:-6]
+        base = base.removesuffix("." + EXTENSIONS[0])  # (card.lpy is card_lpy: never the name of card.lynpy)
         clean = re.sub(r"[^A-Za-z0-9]", "_", base).strip("_") or "page"
         return f"lyn_compiled_{clean}_{fp}"

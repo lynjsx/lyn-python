@@ -19,11 +19,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .live_transports import DatabaseTransport, RedisTransport
+from .live_transports import DatabaseTransport, RedisTransport, clock, listed_text
 
 log = logging.getLogger("lyn")
 
 _live_reads: ContextVar[list[str] | None] = ContextVar("lyn_live_reads", default=None)
+# The number that the live values of the page being rendered begin at; None: not taken yet
+_page_start: ContextVar[int | None] = ContextVar("lyn_live_page_start", default=None)
 
 
 @dataclass
@@ -42,7 +44,11 @@ class LiveHub:
     _lock = threading.Lock()
     _guards: dict[str, Callable[..., Any]] = {}
     _events: list[LiveEvent] = []
+    # The newest event's number. Events in memory are numbered by the clock (milliseconds), so that they go on when the
+    # server has started again: an open page asks for what is newer than the last it has seen
     _cursor: int = 0
+    # What came up to this number isn't known here: before this process began, or older than the kept events
+    _known_from: int = 0
     _sse_queues: list[queue.Queue[LiveEvent]] = []
     # Where events go when the app is several processes (see live_transports.py); None: this process's memory
     _transport: Any = None
@@ -56,7 +62,7 @@ class LiveHub:
         with cls._lock:
             cls._guards = {}
             cls._events = []
-            cls._cursor = 0
+            cls._cursor = cls._known_from = 0
             cls._sse_queues = []
             cls._transport = None
             cls._pump = None
@@ -107,6 +113,23 @@ class LiveHub:
         return None
 
     @classmethod
+    def notify_written(cls, channel_name: str, conn: Any, payload: Any = None) -> None:
+        """notify() for a write that is done and committed on `conn`: a transaction that is open where the events are kept
+        doesn't take it back."""
+        transport = cls._transport
+        if isinstance(transport, DatabaseTransport):
+            transport.publish(str(channel_name), payload, int(time.time()), written_on=conn)
+            cls._wake.set()
+        else:
+            cls.notify(channel_name, payload)
+
+    @classmethod
+    def _begin(cls) -> None:
+        """(With the lock held.) The number that this process begins at."""
+        if not cls._cursor:
+            cls._cursor = cls._known_from = clock()
+
+    @classmethod
     def notify(cls, channel_name: str, payload: Any = None) -> LiveEvent:
         transport = cls._transport
         if transport is not None:
@@ -115,11 +138,12 @@ class LiveHub:
             cls._wake.set()
             return LiveEvent(id=new_id, channel=str(channel_name), payload=payload, ts=ts)
         with cls._lock:
-            cls._cursor += 1
+            cls._begin()
+            cls._cursor = max(cls._cursor + 1, clock())
             ev = LiveEvent(id=cls._cursor, channel=str(channel_name), payload=payload, ts=int(time.time()))
             cls._events.append(ev)
             while len(cls._events) > cls.MAX_EVENTS:
-                cls._events.pop(0)
+                cls._known_from = cls._events.pop(0).id
         cls._deliver(ev)
         return ev
 
@@ -147,6 +171,9 @@ class LiveHub:
                     cls._pump = None
                     return
             try:
+                from ..db import Db
+
+                Db.run_ended_callbacks()
                 for ev in transport.since(after, None):
                     after = ev["id"]
                     cls._deliver(LiveEvent(**ev))
@@ -160,7 +187,27 @@ class LiveHub:
         if cls._transport is not None:
             return int(cls._transport.cursor())
         with cls._lock:
+            cls._begin()
             return cls._cursor
+
+    @classmethod
+    def begin_page(cls) -> None:
+        """The page that is rendered from here on takes its own number, when it has live values."""
+        _page_start.set(None)
+
+    @classmethod
+    def page_cursor(cls) -> int:
+        """The number that this page's live values begin at, taken once, before the first of them is read: a change that
+        comes while the page is made is newer. A store that is down doesn't take the page with it: 0, all there is."""
+        found = _page_start.get()
+        if found is None:
+            try:
+                found = cls.cursor()
+            except Exception as exc:
+                log.warning("live events can't be read (%s): the page is shown, and asks for them later", type(exc).__name__)
+                found = 0
+            _page_start.set(found)
+        return found
 
     @classmethod
     def channel_patterns(cls) -> list[str]:
@@ -175,7 +222,20 @@ class LiveHub:
             return [e.to_dict() for e in reversed(cls._events[-limit:])]
 
     @classmethod
+    def listing(cls, events: int, among: int) -> tuple[list[dict[str, Any]], list[str]]:
+        """For Studio's Live Hub: the newest `events` events, on every channel, with the start of each payload's JSON
+        text; and the channels of the newest `among`."""
+        if cls._transport is not None:
+            return cls._transport.listing(events, among)
+        with cls._lock:
+            newest = cls._events[: -among - 1 : -1]
+        return [{**e.to_dict(), "payload": listed_text(e.payload)} for e in newest[:events]], [e.channel for e in newest]
+
+    @classmethod
     def events_since(cls, since_id: int | str, channels: list[str], user: Any = None) -> dict[str, Any]:
+        from ..db import Db
+
+        Db.run_ended_callbacks()  # what was written in a transaction that the app began and ended on its driver
         allowed = [c for c in channels if cls.authorized(c, user=user)]
         allowed_set = set(allowed)
         since_int = int(since_id or 0)
@@ -189,8 +249,14 @@ class LiveHub:
             etag = hashlib.sha1(f"{cur}:{','.join(sorted(allowed))}".encode("utf-8")).hexdigest()[:16]
             return {"cursor": cur, "etag": etag, "events": events}
         with cls._lock:
+            cls._begin()
             cur = cls._cursor
-            matched = [e for e in cls._events if e.id > since_int and e.channel in allowed_set]
+            if 0 < since_int < cls._known_from:
+                # A page from before this process began, or that was away for long: what it missed isn't known, so each of
+                # its channels has changed
+                matched = [LiveEvent(id=cur, channel=c, payload=None, ts=int(time.time())) for c in sorted(allowed_set)]
+            else:
+                matched = [e for e in cls._events if e.id > since_int and e.channel in allowed_set]
             raw_key = f"{cur}:{','.join(sorted(allowed))}"
             etag = hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:16]
             return {
@@ -256,7 +322,7 @@ class LiveHub:
             "channels": ch_list,
             "rpc": rpc,
             "args": list(args or []),
-            "cursor": cls.cursor(),
+            "cursor": cls.page_cursor(),
         }
 
     @staticmethod

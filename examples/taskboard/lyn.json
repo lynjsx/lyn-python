@@ -1,8 +1,15 @@
 {
-  "sources": ["ui"],
-  "pages": "ui/pages",
-  "cache": ".lyn-cache",
-  "navigation": "spa",
-  "bootstrap": "bootstrap.py",
-  "public": "public"
+    "name": "TaskBoard",
+    "sources": [
+        "ui"
+    ],
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "spa",
+    "bootstrap": "app/bootstrap.py",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8080
 }

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from .. import error_details
 from .._net import rate_limit_address
 from ..errors import AuthError, RateLimitError, RpcError
 from ..middleware import Middleware, middleware_of, user_after
@@ -86,11 +87,6 @@ def check_permissions(fn_def: Any, user: Any, fn: Any = None) -> None:
             raise AuthError(f"Missing permission '{perm.key}'", 403)
 
 
-def public_error(exc: BaseException, *, debug: bool) -> str:
-    """The message a client may see for an unexpected exception: the real one only in debug mode."""
-    return str(exc) if debug else "Internal Server Error"
-
-
 def finite_float(val: Any) -> float:
     """`float(val)`, but NaN and infinity raise ValueError: NaN passes every `<` and `>` check."""
     num = float(val)
@@ -161,10 +157,6 @@ class ServerRegistry:
         self.auth_resolver: Callable[[Any], Any] | None = None
         self.config: Any = None
 
-    @property
-    def debug(self) -> bool:
-        return bool(self.config is not None and self.config.debug_enabled())
-
     def register(self, name: str, mod: Any, fn_def: Any) -> None:
         self._entries[str(name)] = RpcEntry(name=str(name), mod=mod, fn_def=fn_def)
 
@@ -214,7 +206,7 @@ class ServerRegistry:
                     results.append({"ok": False, "status": exc.status, "error": str(exc), "data": exc.data})
                 except Exception as exc:
                     log.exception("Lyn RPC %r failed", item.get("fn") if isinstance(item, dict) else None)
-                    results.append({"ok": False, "status": 500, "error": public_error(exc, debug=self.debug)})
+                    results.append({"ok": False, "status": 500, **error_details.fields(exc, self.config, request)})
             return {"ok": True, "results": results}
 
         fn_name = str(payload.get("fn", ""))

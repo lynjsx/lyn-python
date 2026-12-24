@@ -18,7 +18,6 @@ from contextlib import nullcontext
 from typing import Any, Callable
 
 from ._fs import FileLock, make_private_dir, write_private
-from .env import Env
 from .errors import RpcError
 from .runtime.live_hub import LiveHub
 
@@ -287,10 +286,10 @@ class QueueManager:
             if rec is None:
                 return None
             error, message = rec["error"], rec["message"]
-            if error is not None and Env.is_production():
-                # This goes to the visitor who waits for the job; the exception's own text (a DSN, a path, SQL)
-                # stays in failed_jobs() and stats().
-                public = rec.get("public_error") or "Internal Server Error"
+            if error is not None:
+                # This goes to the visitor who waits for the job, who may sit behind a tunnel in development too; the
+                # exception's own text (a DSN, a path, SQL) stays in Studio, the log, failed_jobs() and stats().
+                public = rec.get("public_error") or "The job failed"
                 message = str(message).replace(error, public) if error else message
                 error = public
             return {
@@ -305,6 +304,8 @@ class QueueManager:
             }
 
     def work_next(self, *, now: float | None = None) -> dict[str, Any] | None:
+        from .db import Db
+
         ts = time.time() if now is None else float(now)
         with self._guard:
             claimed = self._claim(ts)
@@ -321,16 +322,17 @@ class QueueManager:
             return self._fail_job(rec, f"No job handler defined for '{rec['name']}'")
 
         try:
-            res = _json_safe(spec["handler"](rec["payload"], JobContext(self, rec)))
+            with Db.nothing_left_open(f"the job {rec['name']}"):
+                res = _json_safe(spec["handler"](rec["payload"], JobContext(self, rec)))
         except Exception as exc:
             log.warning("job %s (%s) failed: %s", rec["name"], rec["id"], type(exc).__name__, exc_info=exc)
-            return self._fail_job(rec, str(exc), str(exc) if isinstance(exc, RpcError) else None)
+            return self._fail_job(rec, str(exc), str(exc) if isinstance(exc, RpcError) else None, type(exc).__name__)
         with self._guard:
             # Progress went to the store: from what it has now
             stored = self._load(rec["id"])
             if stored is None or not self._mine(rec):
                 return rec
-            stored.update(status="completed", percent=100, result=res, error=None, lease_until=None)
+            stored.update(status="completed", percent=100, result=res, error=None, lease_until=None, available_at=time.time())
             if stored["message"] == "Queued":
                 stored["message"] = "Completed"
             self._persist(stored)
@@ -380,9 +382,77 @@ class QueueManager:
                     rec["available_at"] = time.time()
                     rec["error"] = None
                     rec["message"] = "Re-queued"
-                    self._persist(rec)
-                    count += 1
+                    count += self._requeue(rec)
         return count
+
+    def _requeue(self, rec: dict[str, Any]) -> bool:
+        """Stores a failed job that is to run again. False when somebody else has done so meanwhile."""
+        self._persist(rec)
+        return True
+
+    def forget_failed(self, job_id: str | None = None) -> int:
+        """Removes a failed job (or every failed one, without an id) from the store; returns how many."""
+        removed = 0
+        with self._guard:
+            for rec in self._records():
+                if rec["status"] == "failed" and (job_id is None or rec["id"] == job_id):
+                    removed += self._remove(rec["id"])
+        return removed
+
+    def store_is_there(self) -> tuple[bool, bool]:
+        """For Studio: whether the jobs' store is connected, and whether it is made. (Asking makes nothing.)"""
+        return True, True
+
+    def counts(self) -> dict[str, int]:
+        """For Studio: how many jobs wait (`pending`), wait for a later time (`delayed`), run (`reserved`), have failed."""
+        now = time.time()
+        with self._guard:
+            records = self._records()
+            waits = [r for r in records if r["status"] == "queued"]
+            pending = sum(1 for r in waits if (r.get("available_at") or 0) <= now)
+            by_status = [r["status"] for r in records]
+        return {"pending": pending, "delayed": len(waits) - pending, "reserved": by_status.count("running"), "failed": by_status.count("failed")}
+
+    def newest(self, active: int, failed: int, recent: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """For Studio's lists: the first jobs that wait or run, those that failed last, and those dispatched last (copies)."""
+        with self._guard:
+            records = [dict(r) for r in self._records()]
+        dead = sorted((r for r in records if r["status"] == "failed"), key=self.updated_at, reverse=True)
+        return [r for r in records if r["status"] in ("queued", "running")][:active], dead[:failed], records[::-1][:recent]
+
+    def is_failed(self, job_id: str) -> bool:
+        with self._guard:
+            rec = self._load(job_id)
+            return rec is not None and rec["status"] == "failed"
+
+    def records(self) -> list[dict[str, Any]]:
+        """Every job the store has, oldest first (copies): what Lyn Studio's Queue view shows."""
+        with self._guard:
+            return [dict(r) for r in self._records()]
+
+    def updated_at(self, rec: dict[str, Any]) -> float:
+        """When a job of records() last changed. Its record has no column for that, but says so: a progress report
+        renews the lease of a running job, and `available_at` of a finished one is when it finished."""
+        if rec["status"] == "running" and rec.get("lease_until"):
+            return float(rec["lease_until"]) - (self._lease(rec, 0.0))
+        if rec["status"] in ("completed", "failed"):
+            return float(rec["available_at"])
+        if rec.get("attempts"):
+            return float(rec["available_at"]) - 2 ** int(rec["attempts"])  # waits after a failed attempt
+        return float(rec["created_at"])
+
+    def _remove(self, job_id: str) -> bool:
+        self._jobs.pop(job_id, None)
+        self._order = [j for j in self._order if j != job_id]
+        self._stamps.pop(job_id, None)
+        if self._storage_dir:
+            try:
+                os.remove(os.path.join(self._storage_dir, f"{job_id}.json"))
+            except OSError:
+                pass
+            if self._dir_lock is not None:
+                self._seen_mark = self._dir_lock.changed()
+        return True
 
     def stats(self) -> dict[str, Any]:
         with self._guard:
@@ -399,7 +469,9 @@ class QueueManager:
         with self._guard:
             return [dict(j) for j in self._records() if j["status"] == "failed"]
 
-    def _fail_job(self, rec: dict[str, Any], err_msg: str, public_error: str | None = None) -> dict[str, Any]:
+    def _fail_job(
+        self, rec: dict[str, Any], err_msg: str, public_error: str | None = None, error_class: str | None = None
+    ) -> dict[str, Any]:
         with self._guard:
             stored = self._load(rec["id"])
             if stored is None or not self._mine(rec):
@@ -409,22 +481,25 @@ class QueueManager:
             rec["lease_until"] = None
             rec["error"] = err_msg
             rec["public_error"] = public_error
+            rec["error_class"] = error_class
             if rec["attempts"] < rec["max_attempts"]:
                 rec["status"] = "queued"
                 rec["available_at"] = time.time() + (2 ** rec["attempts"])
                 rec["message"] = f"Retry {rec['attempts']}/{rec['max_attempts']}: {err_msg}"
             else:
                 rec["status"] = "failed"
+                rec["available_at"] = time.time()
                 rec["message"] = f"Failed: {err_msg}"
             self._persist(rec)
             rec = dict(rec)
         self._publish_progress(rec)
         return rec
 
-    def _publish_progress(self, rec: dict[str, Any]) -> None:
-        LiveHub.notify(f"job:{rec['id']}", self.progress(rec["id"]))
-        LiveHub.notify(
+    def _publish_progress(self, rec: dict[str, Any], conn: Any = None) -> None:
+        LiveHub.notify_written(f"job:{rec['id']}", conn, self.progress(rec["id"]))
+        LiveHub.notify_written(
             "jobs",
+            conn,
             {"id": rec["id"], "name": rec["name"], "status": rec["status"], "percent": rec["percent"]},
         )
 
@@ -500,10 +575,18 @@ class DatabaseQueueManager(QueueManager):
     def __init__(self, connection: str = "default") -> None:
         self._connection = str(connection)
         self._ready: Any = None
+        self._has_error_class = True
         super().__init__()
         # The database keeps the steps apart. (A lock held while waiting for the connection, which a thread in a
         # transaction has when it dispatches a job, would stop both.)
         self._guard = nullcontext()  # type: ignore[assignment]
+
+    def store_is_there(self) -> tuple[bool, bool]:
+        from .db import Db
+
+        if not Db.has_connection(self._connection):
+            return False, False
+        return True, Db.connection(self._connection).has_table(self.TABLE)
 
     def _table(self) -> Any:
         from .db import Db
@@ -511,9 +594,26 @@ class DatabaseQueueManager(QueueManager):
         conn = Db.connection(self._connection)
         if self._ready is not conn:
             Db.Schema(conn).create_missing(self.TABLE, self._columns)
+            # (a table made by an older version has no such column)
+            self._has_error_class = self._told_of_errors(conn) or self._add_error_class(conn)
             if not conn.in_transaction():  # (a rollback would take the new table away again)
                 self._ready = conn
         return conn.table(self.TABLE)
+
+    def _told_of_errors(self, conn: Any) -> bool:
+        return any(c["name"] == "error_class" for c in conn.columns(self.TABLE))
+
+    def _add_error_class(self, conn: Any) -> bool:
+        if conn.in_transaction():
+            return False  # (next time: MySQL would commit it)
+        try:
+            conn.execute(f"ALTER TABLE {conn.quote_ident(self.TABLE)} ADD COLUMN error_class VARCHAR(190)")
+        except Exception as exc:
+            if self._told_of_errors(conn):
+                return True  # another process was faster
+            log.warning("the table %s has no column error_class, and it can't be added: %s", self.TABLE, type(exc).__name__)
+            return False
+        return True
 
     @staticmethod
     def _columns(t: Any) -> None:
@@ -531,6 +631,7 @@ class DatabaseQueueManager(QueueManager):
         # The key's hash while the job waits or runs, else NULL: the database itself refuses a second one
         t.string("active_key", 64).nullable().unique()
         t.string("owner", 190).nullable()
+        t.string("error_class", 190).nullable()
         for name in ("payload", "message", "error", "public_error", "result", "extra"):
             t.long_text(name).nullable()
         t.index("status", "available_at")
@@ -539,6 +640,8 @@ class DatabaseQueueManager(QueueManager):
         row = {k: rec.get(k) for k in ("id", "name", "status", "percent", "attempts", "max_attempts", "priority", "available_at",
                                        "created_at", "lease_until", "unique_key", "owner", "message", "error", "public_error")}
         row.update({k: json.dumps(rec.get(k), default=str) for k in self._TEXT})
+        if self._has_error_class:
+            row["error_class"] = rec.get("error_class")
         key = rec.get("unique_key")
         active = key is not None and rec["status"] in ("queued", "running")
         row["active_key"] = hashlib.sha256(str(key).encode("utf-8")).hexdigest() if active else None
@@ -574,6 +677,21 @@ class DatabaseQueueManager(QueueManager):
                 raise
             return str(other["id"])
 
+    def _remove(self, job_id: str) -> bool:
+        # (only while it is still failed: somebody may have retried it since it was read)
+        return bool(self._table().where({"id": str(job_id), "status": "failed"}).delete())
+
+    def _requeue(self, rec: dict[str, Any]) -> bool:
+        # The update names the state it saw, so a second retry can't queue a job again that already runs
+        row = self._row(rec)
+        try:
+            with self._table()._conn.transaction():
+                return bool(self._table().where({"id": row.pop("id"), "status": "failed"}).update(row))
+        except Exception:
+            if rec["unique_key"] is not None and self._with_key(rec["unique_key"]) is not None:
+                return False  # the same work was dispatched meanwhile
+            raise
+
     def _persist(self, rec: dict[str, Any]) -> None:
         row = self._row(rec)
         self._table().where("id", row.pop("id")).update(row)
@@ -605,13 +723,34 @@ class DatabaseQueueManager(QueueManager):
         recent = self._table().order_by("created_at", "desc").limit(25).get()
         return {**counts, "recent": [self._record(r) for r in recent]}
 
+    def counts(self) -> dict[str, int]:
+        table, now = self._table, time.time()
+        by_status = {r["status"]: int(r["n"]) for r in table().select("status", "COUNT(*) AS n").group_by("status").get()}
+        delayed = int(table().where("status", "queued").where("available_at", ">", now).count())
+        pending = max(0, by_status.get("queued", 0) - delayed)
+        return {"pending": pending, "delayed": delayed, "reserved": by_status.get("running", 0), "failed": by_status.get("failed", 0)}
+
+    def newest(self, active: int, failed: int, recent: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """(Only these rows are read: a table keeps every job that was ever done.)"""
+        table = self._table
+        rows = (
+            table().where_in("status", ["queued", "running"]).order_by("created_at").limit(active),
+            table().where("status", "failed").order_by("available_at", "desc").limit(failed),  # (when it failed: see updated_at)
+            table().order_by("created_at", "desc").limit(recent),
+        )
+        first, dead, last = ([r for r in map(self._record, q.get()) if r] for q in rows)
+        return first, dead, last
+
     def failed_jobs(self) -> list[dict[str, Any]]:
         rows = self._table().where("status", "failed").order_by("created_at").get()
         return [r for r in map(self._record, rows) if r]
 
     def _publish_progress(self, rec: dict[str, Any]) -> None:
+        from .db import LiveNotice
+
         # Once it can be read: a page that asks for the job before the commit would find nothing
-        self._table()._conn.after_commit(lambda: super(DatabaseQueueManager, self)._publish_progress(rec))
+        on = self._table()._conn
+        on.after_commit(LiveNotice(f"job:{rec['id']}", lambda: super(DatabaseQueueManager, self)._publish_progress(rec, on)))
 
 
 class Queue:
@@ -706,6 +845,10 @@ class Queue:
     @classmethod
     def failed_jobs(cls) -> list[dict[str, Any]]:
         return cls.manager().failed_jobs()
+
+    @classmethod
+    def forget_failed(cls, job_id: str | None = None) -> int:
+        return cls.manager().forget_failed(job_id)
 
     @classmethod
     def reset(cls) -> None:

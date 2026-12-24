@@ -34,7 +34,7 @@ from lyn.queue import QueueManager
 from lyn.runtime.helpers import validate
 from lyn.runtime.server_registry import RateLimiter
 from lyn.ui.kit import UiError, UiKit
-from lyn.ui.studio import render_demo
+from lyn.ui.studio import render_remote_demo
 
 from test_feedback1_security import INDEX, call, make_app, rpc
 
@@ -161,6 +161,14 @@ class HardeningRound2Test(unittest.TestCase):
             self.assertTrue(out.startswith(b"HTTP/1.1 400"), (name, out[:60]))
         many = b"".join(b"X-%d: " % i + b"a" * 4000 + b"\r\n" for i in range(40))
         self.assertIn(b" 431 ", self.raw(srv, b"GET / HTTP/1.1\r\nHost: x\r\n" + many + b"\r\n")[:20])
+        # The answer arrives though the client still sends: a connection closed with unread data would lose it
+        for much in (b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 90000000\r\n\r\n"):
+            with socket.create_connection(("127.0.0.1", srv.port), 10) as client:
+                client.sendall(much + b"a" * 300_000)
+                time.sleep(0.1)
+                client.sendall(b"a" * 300_000)
+                time.sleep(0.1)
+                self.assertRegex(client.recv(100), rb"^HTTP/1.1 (501|413) ")
         ok = self.raw(srv, b"GET / HTTP/1.1\r\nHost: x\r\nX-A: \xc3\xa9\ttab\r\nConnection: close\r\n\r\n")
         self.assertTrue(ok.startswith(b"HTTP/1.1 200"), ok[:60])
         self.assertNotIn(b"Python/", ok)
@@ -341,6 +349,11 @@ class HardeningRound2Test(unittest.TestCase):
         self.assertNotIn("hunter2", seen)
         self.assertEqual(Queue.progress(b)["error"], "The file has no rows")
         self.assertIn("hunter2", json.dumps(Queue.failed_jobs()))
+        # In development too: a visitor may sit behind a tunnel
+        os.environ["LYN_ENV"] = "local"
+        for job, said in ((a, "The job failed"), (b, "The file has no rows")):
+            self.assertEqual((Queue.progress(job)["status"], Queue.progress(job)["error"]), ("failed", said))
+        self.assertNotIn("hunter2", json.dumps([Queue.progress(a), Live.recent_events()]))
 
     # --- H-43, H-50 ----------------------------------------------------------------------------------------
 
@@ -355,7 +368,7 @@ class HardeningRound2Test(unittest.TestCase):
 
     def test_h50_demo_folder_leaves_the_import_path(self) -> None:
         before = list(sys.path)
-        html = render_demo("Box", "def Box():\n    return <p>boxed</p>\n", "def Demo():\n    return <Box />\n")
+        html = render_remote_demo("Box", "def Box():\n    return <p>boxed</p>\n", "def Demo():\n    return <Box />\n")
         self.assertIn("boxed", html)
         self.assertEqual(sys.path, before)
 
@@ -363,8 +376,11 @@ class HardeningRound2Test(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_h44_exported_csv_cells_are_not_formulas(self) -> None:
-        src = admin_mod._ADMIN_CONSOLE_HTML
-        fns = [m.group(0) for m in re.finditer(r"^function (?:csvCell|exportCsv)\(.*?^\}$", src, re.M | re.S)]
+        from lyn.port_info import read_ui_file
+
+        src = read_ui_file("admin.html")
+        fns = [m.group(0) for m in re.finditer(r"^function (?:shownCols|exportCsv)\(.*?^\}$", src, re.M | re.S)]
+        self.assertEqual(len(fns), 2)
         rows = [{"=h": '=HYPERLINK("http://evil")', "b": "+1-2", "c": "@x", "d": "-5", "e": -5, "f": "\t=1", "g": "ok"}]
         script = (
             "const schema={items:[]}; const stOf=()=>({result:%s}); const extractRows=x=>x; let out='';\n"
@@ -494,10 +510,10 @@ class HardeningRound2Test(unittest.TestCase):
         self.assertEqual(res.status, 200, res.body_string)
         token = res.headers["set-cookie"].split(";", 1)[0].split("=", 1)[1]
         self.assertEqual(AdminPanel.decode_session(token, quick=True)["email"], "root@x.io")
-        self.assertIsNone(AdminPanel.decode_session(token))
+        self.assertIsNone(AdminPanel.decode_session(token))  # without a request that could sign in this way itself
         Auth.set_secret(Auth.secret())
         os.environ["LYN_ENV"] = "production"
-        self.assertIsNone(AdminPanel.decode_session(token))
+        self.assertIsNone(AdminPanel.decode_session(token, quick=True))
 
     def test_h53_all_sessions_of_a_user_can_be_ended(self) -> None:
         a, b = Auth.encode_session({"id": 7}), Auth.encode_session({"id": 8})
@@ -581,6 +597,39 @@ class HardeningRound2Test(unittest.TestCase):
         Service._seen_nonces = {}  # another worker process
         with self.assertRaises(RpcError):
             Service.verify_request(body, sig)
+
+    def test_a_sign_in_that_was_ended_stays_so_when_its_file_can_t_be_read(self) -> None:
+        folder = self.tmp()
+        Cache.use(FileStore(folder))
+        one, all_of_them, other = (Auth.encode_session({"id": n}) for n in (7, 8, 9))
+        self.assertTrue(Auth.revoke_session(one))
+        Auth.revoke_user_sessions(8)
+        files = [os.path.join(folder, name) for name in os.listdir(folder) if name.endswith(".cache")]
+        self.assertEqual(len(files), 2)
+
+        def signed_in() -> list[bool]:
+            with self.assertLogs("lyn", "ERROR"):
+                return [Auth.decode_session(token) is not None for token in (one, all_of_them, other)]
+
+        for damage in ("", "{", "[]", '{"expires_at": null}'):
+            for file in files:
+                with open(file, "w", encoding="utf-8") as fh:
+                    fh.write(damage)
+            self.assertEqual(signed_in(), [False, False, True], damage)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            for file in files:
+                os.chmod(file, 0)
+            self.assertEqual(signed_in(), [False, False, True])
+            os.chmod(folder, 0o600)
+            try:
+                self.assertEqual(signed_in()[:2], [False, False], "a folder that this user may not enter")
+            finally:
+                os.chmod(folder, 0o700)
+        # Ended anew, the file is whole again (it keeps its rights)
+        for file in files:
+            os.chmod(file, 0o600)
+        Auth.revoke_user_sessions(8)
+        self.assertEqual([Auth.is_cut_off(8, time.time() + after) for after in (-1, 1)], [True, False])
 
     def test_h47_redis_answer_cut_short_is_an_error(self) -> None:
         for cut in (b"", b"$5\r\nab", b"+O"):
@@ -756,9 +805,10 @@ class HardeningRound2Test(unittest.TestCase):
         evil = {**ADMIN_HDRS, "host": "evil.example", "origin": "http://evil.example", "sec-fetch-site": "same-origin"}
         self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", evil, json.dumps({"id": 1})).status, 403)
         self.assertNotIn("root@x.io", call(app, "GET", "/_lyn/admin/login", {"host": "evil.example"}).body_string)
-        # With a password set there is no quick sign-in at all
+        # A configured password is the way in then, on localhost too
         self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", ADMIN_HDRS, json.dumps({"id": 1})).status, 403)
         del os.environ["LYN_ADMIN_PASSWORD"]
+        self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", evil, json.dumps({"id": 1})).status, 403)
         self.assertEqual(call(app, "POST", "/_lyn/admin/api/dev-login", ADMIN_HDRS, json.dumps({"id": 1})).status, 200)
 
     def test_h53_login_in_a_host_app_view_is_for_that_request(self) -> None:

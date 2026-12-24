@@ -40,7 +40,7 @@ Mail.deliver_component(
 ## Resend, Postmark or Mailgun
 
 ```python
-# bootstrap.py
+# app/bootstrap.py
 Mail.use(Mail.HttpApiDriver(provider="resend", api_key=Env.require("RESEND_API_KEY")))
 ```
 
@@ -97,6 +97,30 @@ Mail.deliver(to=Mail.address(user["name"], user["email"]), subject="Welcome", te
 
 `to` is one address, or a list of them. `Mail.deliver(to="a@x.io, b@y.io")` raises `ValueError`, so a form field can't
 add recipients. `from_addr` is checked the same way.
+
+## Copies, answers and other headers
+
+```python
+Mail.deliver(
+    to=["ada@example.com", "grace@example.com"],
+    subject="Minutes",
+    text="The minutes are on the wiki.",
+    headers={"Cc": "team@example.com", "Bcc": "archive@example.com", "Reply-To": "office@example.com", "X-Entity-Ref-ID": "m-41"},
+)
+```
+
+- `Cc` and `Bcc` take a list with commas, reach everybody in it with every driver, and nobody sees who is in `Bcc`. `To` adds
+  recipients to those of `to=`.
+- `From` and `Subject` raise `ValueError` there: they are `from_addr=` and `subject=`.
+- When a mail server takes the message but refuses some of its recipients, the others have it, so it isn't sent again. The log names
+  those it refused, Studio shows them, and `Message.refused` has the server's reason for each. When it refuses all, sending raises.
+
+## Seeing mail in development
+
+[Lyn Studio](studio-lsp-testing.md#the-activity-tab) → **Activity → Sent Mail** shows the last 50 mails that the app sent, or failed to
+send, from the server and from `lynpy queue:work`. Without a driver, mail stays in the process's memory: it is listed as `logged`, so you can
+follow its links without sending it. (`Mail.use(Mail.LogDriver())` prints a line for each instead.) Nothing is kept in production, nor in tests
+([what is kept](studio-lsp-testing.md#what-is-kept-for-these-pages)).
 
 ## Testing Emails (`Mail.fake()`)
 

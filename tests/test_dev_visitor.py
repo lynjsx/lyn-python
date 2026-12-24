@@ -20,9 +20,10 @@ import unittest
 from typing import Any
 from unittest.mock import patch
 
-from lyn import App, Auth, Config, Db, DevServer, Project
+from lyn import App, Auth, Config, Db, DevServer, Project, Schedule
 from lyn._net import host_name, is_local_host, is_local_visitor, is_loopback, remote_header
 from lyn.admin_panel import AdminPanel
+from lyn.http.app import is_cross_site
 from lyn.http.dev_server import _LynHTTPServer
 from lyn.http.request import Request
 from lyn.http.response import Response
@@ -32,7 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECRET = "dev-visitor-test-secret-32-bytes-or-more"
 VARIABLES = (
     "LYN_ENV", "APP_ENV", "LYN_APP_SECRET", "LYN_ADMIN_PASSWORD", "LYN_ADMIN_PASSWORD_HASH", "LYN_ADMIN_EMAIL",
-    "LYN_ADMIN_USER", "LYN_ADMIN_HOSTS", "LYN_TRUSTED_PROXIES",
+    "LYN_ADMIN_USER", "LYN_ADMIN_HOSTS", "LYN_STUDIO_HOSTS", "LYN_TRUSTED_PROXIES",
 )  # fmt: skip
 INDEX = '@route("/mine")\n@auth("admin")\ndef mine():\n    return {"ok": True}\n\ndef Index():\n    return <p>hi</p>\n'
 TUNNEL = "abc.example-tunnel.dev"
@@ -65,6 +66,20 @@ REMOTE: dict[str, dict[str, str]] = {
     "Forwarded, text after the quotes": {"forwarded": 'for="127.0.0.1"x'},
     "Forwarded, an address after the quotes": {"forwarded": 'for="127.0.0.1" 203.0.113.9'},
     "Forwarded, a name it made up": {"forwarded": "for=_hidden"},
+    "Forwarded, a for= behind a space": {"x-forwarded-for": "127.0.0.1", "forwarded": "proto=https for=203.0.113.9"},
+    "Forwarded, the same behind an address": {"forwarded": "for=127.0.0.1;proto=https for=203.0.113.9"},
+    "Forwarded, a for= that isn't in front": {"forwarded": "proto=https;by=127.0.0.1; for=203.0.113.9"},
+    "Forwarded, words": {"forwarded": "for=127.0.0.1 evil"},
+    "Forwarded, no pairs": {"x-forwarded-for": "127.0.0.1", "forwarded": "127.0.0.1"},
+    "Forwarded, no address": {"forwarded": "for="},
+    "Forwarded, an empty text": {"forwarded": 'for=""'},
+    "Forwarded, another name": {"forwarded": f'for=127.0.0.1;proto=https;Host="{TUNNEL}:443"'},
+    "Forwarded, a name that only begins like this computer's": {"forwarded": 'for=127.0.0.1;host="localhost:80@evil.test"'},
+    "an open quote": {"x-forwarded-for": '"127.0.0.1'},
+    "a quote at its end": {"x-forwarded-for": '127.0.0.1"'},
+    "an open quote around a name": {"x-forwarded-for": "127.0.0.1", "x-forwarded-host": '"localhost'},
+    "no name at all, in both": {"host": "a@b", "x-forwarded-for": "127.0.0.1", "x-forwarded-host": "c@d"},
+    "a header of another proxy": {"x-forwarded-for": "127.0.0.1", "x_envoy.connecting_ip": "203.0.113.9"},
     "more than an address": {"x-forwarded-for": "127.0.0.1:80 203.0.113.9"},
     "an address with a zone": {"x-forwarded-for": "::1%203.0.113.9"},
     "half a bracket": {"x-forwarded-for": "[127.0.0.1"},
@@ -85,6 +100,12 @@ REMOTE: dict[str, dict[str, str]] = {
     "a name with dots": {"x.forwarded.for": "203.0.113.9"},
     "a name that hides another": {"x-forwarded-for": "203.0.113.9", "x_forwarded_for": "127.0.0.1"},
 }  # fmt: skip
+# Read as a whole, none of these is a name of this computer (no browser sends them)
+ODD_HOSTS = (
+    "localhost:80@evil.test", "[::1].evil.test", "[::1]evil.test", "[::1]:80x", "[127.0.0.1]", "localhost:80evil.test", "localhost:80:80",
+    "127.0.0.1:80@evil.test", "user:pw@localhost", "localhost:abc", "localhost/x", "localhost.", ".localhost", "*.localhost", "a b.localhost",
+    "localhost\n", "localhost:\u0661",
+)  # fmt: skip
 LOCAL: dict[str, dict[str, str]] = {
     "localhost": {"host": "localhost:8080", "origin": "http://localhost:8080", "sec-fetch-site": "same-origin"},
     "127.0.0.1": {"host": "127.0.0.1:8080"},
@@ -96,6 +117,10 @@ LOCAL: dict[str, dict[str, str]] = {
         "x-forwarded-proto": "http", "via": "1.1 localhost",
     },
     "Forwarded": {"forwarded": 'for="[::1]:4711";proto=http, For = 127.0.0.1', "x-real-ip": "::1"},
+    "Forwarded in every way it may be written": {
+        "forwarded": 'ext="a\\"b, for=203.0.113.9";FOR = "127.0.0.\\1" , ,for=[::1]:80;by=203.0.113.9;host="localhost:8080";'
+    },
+    "quotes in pairs": {"x-forwarded-for": '"127.0.0.1", "[::1]:80"', "x-forwarded-host": '"localhost:8080"'},
     "two local proxies": {"x-forwarded-for": "127.0.0.1:50122, ::ffff:127.0.0.1"},
     "a local proxy that asks for an address": {"host": "127.0.0.1:8080", "x-forwarded-for": "127.0.0.1", "x-forwarded-host": "localhost:9000"},
     "a list with an end missing": {"x-forwarded-for": "127.0.0.1, "},
@@ -105,8 +130,8 @@ LOCAL: dict[str, dict[str, str]] = {
 STUDIO_PATHS = tuple(
     ("GET", f"/_lyn/studio{sub}")
     for sub in ("", "/", "/api/overview", "/api/routes", "/api/graph", "/api/live", "/api/diagnostics", "/api/profiler",
-                "/api/database", "/api/database/table", "/api/queue", "/api/ui/catalog", "/demo/x")
-) + tuple(("POST", f"/_lyn/studio/api/{action}") for action in ("env/reveal", "live/notify", "profiler/clear", "database/migrate"))  # fmt: skip
+                "/api/db/tables", "/api/db/connections", "/api/queue", "/api/schedules", "/api/mail", "/api/ui/catalog", "/api/unknown")
+) + tuple(("POST", f"/_lyn/studio/api/{action}") for action in ("env/reveal", "live/send", "schedules/run", "mail/clear", "profiler/clear", "migrations/run"))  # fmt: skip
 ADMIN_PATHS = (
     ("GET", "/_lyn/admin"), ("GET", "/_lyn/admin/login"), ("GET", "/_lyn/admin/api/schema"), ("GET", "/_lyn/admin/api/rbac"),
     ("POST", "/_lyn/admin/api/invoke"), ("POST", "/_lyn/admin/api/login"), ("POST", "/_lyn/admin/api/dev-login"),
@@ -142,6 +167,7 @@ class VisitorCase(unittest.TestCase):
     def reset() -> None:
         Db.reset()
         Auth.reset()
+        Schedule.reset()
         AdminPanel.reset_login_limiter()
 
     def app(self, *, hot: bool = True, **config: Any) -> App:
@@ -175,8 +201,10 @@ class RuleTest(unittest.TestCase):
         for host in ("", ":80", "[]", "[::1", "evil.test", "localhost.evil.test", "evillocalhost", "localhost@evil.test", "127.evil.example",
                      "127.0.0.1.evil.example:80", "[::1].evil.test", "[::1]:80:90", "[::1%evil]", "192.168.1.5", "0.0.0.0", "[2001:db8::1]"):  # fmt: skip
             self.assertFalse(is_local_host(host), host)
-        self.assertEqual([host_name(h) for h in ("Example.com:8080", "[2001:DB8::1]:80", "2001:db8::1", " ")],
-                         ["example.com", "2001:db8::1", "2001:db8::1", None])  # fmt: skip
+        for host in ODD_HOSTS:
+            self.assertFalse(is_local_host(host), host)
+        self.assertEqual([host_name(h) for h in ("Example.com:8080", "[2001:DB8::1]:80", "2001:db8::1", " ", "my_app.test:", "a@b", "http://a")],
+                         ["example.com", "2001:db8::1", "2001:db8::1", None, "my_app.test", None, None])  # fmt: skip
 
     def test_a_visitor_of_a_tunnel_is_not_at_this_computer(self) -> None:
         for case, headers in REMOTE.items():
@@ -246,7 +274,7 @@ class DevelopmentToolsTest(VisitorCase):
         app = self.app(studio_hosts=[TUNNEL, "myapp.test"])
         for method, path in STUDIO_PATHS:
             with self.subTest(path):
-                self.assertNotEqual(call(app, method, path).body_string, "Not Found" if "/demo/" not in path else None)
+                self.assertNotEqual(call(app, method, path, body={} if method == "POST" else None).body_string, "Not Found")
                 for headers in (REMOTE["its own name"], REMOTE["CF-Connecting-IP"], REMOTE["Host rewritten"]):
                     res = call(app, method, path, headers)
                     self.assertEqual((res.status, res.body_string), (404, "Not Found"))
@@ -260,7 +288,18 @@ class DevelopmentToolsTest(VisitorCase):
                 with self.subTest(case, path=path):
                     self.assertEqual(call(app, "GET", path, headers).status, 404)
             self.assertEqual(call(app, "GET", path, {"host": "myapp.test", "x-forwarded-for": "::1", "x-forwarded-host": "myapp.test"}).status, 200)
-            self.assertEqual(call(app, "GET", path, {"host": "other.test"}).status, 404)
+            for host in ("other.test", *ODD_HOSTS):
+                self.assertEqual(call(app, "GET", path, {"host": host}).status, 404, host)
+        os.environ["LYN_STUDIO_HOSTS"] = f"http://other.test, other.test, {TUNNEL}"  # what the refusal suggests
+        self.assertEqual(call(app, "GET", "/_lyn/studio", {"host": "other.test"}).status, 200)
+        self.assertEqual(call(app, "GET", "/_lyn/studio", {"host": "http"}).status, 404)
+        self.assertEqual(call(app, "GET", "/_lyn/studio", REMOTE["its own name"]).status, 404)
+        refused = app._studio.refusal(Request.build(headers={"host": "localhost", "x-real-ip": "203.0.113.9"}))
+        self.assertIn("x-real-ip: 203.0.113.9", refused.body_string if refused else "")  # for the log
+        # A guard decides on its own
+        os.environ["LYN_STUDIO_HOSTS"] = ""
+        app.studio(guard=lambda r: True)
+        self.assertEqual(call(app, "GET", "/_lyn/studio", REMOTE["its own name"]).status, 200)
 
     def test_every_address_of_a_console_without_a_sign_in(self) -> None:
         app = self.app()
@@ -296,14 +335,14 @@ class DevelopmentToolsTest(VisitorCase):
         elsewhere = {"DNS rebinding": {"host": "evil.test"}, "the network": {"host": "192.168.1.5"}, "a name": {"host": "127.evil.example"}}
         for allowed in ("", f"{TUNNEL}, evil.test, 127.evil.example"):  # what the refusal of an unknown Host suggests
             os.environ["LYN_ADMIN_HOSTS"] = allowed
-            for case, headers in {**REMOTE, **elsewhere}.items():
+            for case, headers in {**REMOTE, **elsewhere, **{h: {"host": h} for h in ODD_HOSTS}}.items():
                 with self.subTest(case, allowed=allowed):
                     self.assertNotIn("root@x.io", call(app, "GET", "/_lyn/admin/login", headers).body_string)
                     res = self.quick(app, headers)
                     self.assertEqual((res.status, res.headers.get("set-cookie")), (403, None))
         self.assertEqual(self.quick(app, peer="192.168.1.20").status, 403)
         # At a name of the developer's own, the page says where to go
-        hint = "open this page at <code>localhost</code>"
+        hint = '"openAtLocalhost":true'
         self.assertIn(hint, call(app, "GET", "/_lyn/admin/login", {"host": "evil.test"}).body_string)
         self.assertNotIn(hint, call(app, "GET", "/_lyn/admin/login").body_string)
         Db.table("users").where("id", 1).update({"role": "member"})  # nobody to sign in as
@@ -458,6 +497,22 @@ class ServeTest(VisitorCase):
         for broken in (("X-A: b", " c"), ("X-A",), ("X-A : b",), ("X-A: b\rX-B: c",)):
             with self.subTest(broken):
                 self.assertEqual(self.status(port, *broken, "X-Forwarded-For: 203.0.113.9"), 400)
+
+    def test_bytes_no_browser_sends(self) -> None:
+        port = self.serve()
+        pages = {"/_lyn/studio": 404, "/_lyn/studio/api/overview": 404, "/_lyn/admin/api/schema": 403, "/_lyn/hmr": 404}
+        for odd in ("\xff\xfe", "\xed\xa0\x80", "\x00", "localhost\x00.evil.test", "[::1", "[::1]\xff", "http://[::1", "//", ":", "a" * 5000):
+            for path, refused in pages.items():
+                with self.subTest(odd[:20], path=path):
+                    host = self.raw(port, path=path, host=odd).split("\r\n", 1)[0]
+                    self.assertRegex(host, f" (?:400|{refused}) ")
+                    self.assertIn(self.status(port, f"Origin: {odd}", path=path), (400, refused))
+                    self.assertIn(self.status(port, f"Sec-Fetch-Site: {odd}", path=path), (400, refused))
+        self.log.seek(0)
+        self.assertNotIn("Traceback", self.log.read())
+        self.assertTrue(is_cross_site(Request.build(headers={"host": "localhost", "origin": "http://[::1"})))
+        res = call(self.app(), "POST", "/_lyn/rpc", {"x-lyn-rpc": "1", "origin": "http://[::1"}, {"fn": "x", "args": []})
+        self.assertEqual(res.status, 403)
 
     def test_a_server_on_every_address(self) -> None:
         port = self.serve("--host=0.0.0.0")

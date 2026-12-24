@@ -4,10 +4,13 @@ quoting, the new row's id, what tables there are. The rest of `lyn.db` writes `?
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 from functools import lru_cache
-from typing import Any
+from typing import Any, Callable
+
+log = logging.getLogger("lyn.db")
 
 IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
 
@@ -35,6 +38,15 @@ _ALIASES = {
 
 class DbError(Exception):
     """Raised on database configuration or execution errors."""
+
+
+def tidy_up(what: str, undo: Callable[[], Any]) -> None:
+    """Runs what puts a connection right after an error: a ROLLBACK, giving back a lock. When that fails too (mostly the
+    connection is gone) it is only logged, so that the first error is the one that is told."""
+    try:
+        undo()
+    except Exception as exc:
+        log.warning("after %s, the connection couldn't be put right: %s: %s", what, type(exc).__name__, exc)
 
 
 def dialect_name(name: str) -> str:

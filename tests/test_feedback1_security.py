@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import hmac
 import json
 import os
@@ -39,10 +40,14 @@ def make_app(files: dict[str, str], **cfg_kw: object) -> tuple[str, App]:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(textwrap.dedent(src))
-    cfg = Config.load_file(root)
-    for k, v in cfg_kw.items():
-        setattr(cfg, k, v)
-    return root, App(Project(cfg))
+    try:
+        cfg = Config.load_file(root)
+        for k, v in cfg_kw.items():
+            setattr(cfg, k, v)
+        return root, App(Project(cfg))
+    except BaseException:  # (for the tests of what doesn't compile)
+        shutil.rmtree(root, ignore_errors=True)
+        raise
 
 
 def call(app: App, method: str, path: str, headers: dict[str, str] | None = None, body: bytes | str = b"", ip: str = "127.0.0.1") -> Response:
@@ -61,7 +66,7 @@ class Feedback1SecurityTest(unittest.TestCase):
         Db.reset()
         Auth._secret = None
         Auth._generated = None
-        self._env = {k: os.environ.get(k) for k in ("LYN_APP_SECRET", "LYN_ENV", "APP_ENV", "LYN_SPLIT_ROLE", "LYN_SERVICE_SECRET")}
+        self._env = {k: os.environ.get(k) for k in ("LYN_APP_SECRET", "APP_KEY", "LYN_ENV", "APP_ENV", "LYN_SPLIT_ROLE", "LYN_SERVICE_SECRET")}
         for k in self._env:
             os.environ.pop(k, None)
         self._dirs: list[str] = []
@@ -95,10 +100,12 @@ class Feedback1SecurityTest(unittest.TestCase):
         self.assertEqual(call(app, "GET", "/_lyn/studio/api/overview", {**ok_hdrs, "host": "app.localhost"}).status, 200)
         # No custom header (what a cross-site form or simple fetch sends): refused.
         self.assertEqual(call(app, "GET", "/_lyn/studio/api/overview", {"host": "localhost"}).status, 403)
-        notify = json.dumps({"channel": "orders:1", "payload": {}})
-        self.assertEqual(call(app, "POST", "/_lyn/studio/api/live/notify", {"host": "localhost", "content-type": "text/plain"}, notify).status, 403)
-        self.assertEqual(call(app, "POST", "/_lyn/studio/api/live/notify", {**ok_hdrs, "content-type": "text/plain"}, notify).status, 415)
-        self.assertEqual(call(app, "POST", "/_lyn/studio/api/live/notify", {**ok_hdrs, "content-type": "application/json"}, notify).status, 200)
+        forget = json.dumps({"key": "orders:1"})
+        self.assertEqual(call(app, "POST", "/_lyn/studio/api/cache/forget", {"host": "localhost", "content-type": "text/plain"}, forget).status, 403)
+        self.assertEqual(call(app, "POST", "/_lyn/studio/api/cache/forget", {**ok_hdrs, "content-type": "text/plain"}, forget).status, 415)
+        self.assertEqual(call(app, "POST", "/_lyn/studio/api/cache/forget", {**ok_hdrs, "content-type": "application/json"}, forget).status, 200)
+        # A change is a POST
+        self.assertEqual(call(app, "GET", "/_lyn/studio/api/cache/forget", ok_hdrs).status, 405)
         page = call(app, "GET", "/_lyn/studio", {"host": "localhost"})
         self.assertEqual(page.status, 200)
         self.assertEqual(page.headers["x-frame-options"], "DENY")
@@ -238,11 +245,10 @@ class Feedback1SecurityTest(unittest.TestCase):
             def __init__(self, *a: object, **k: object) -> None:
                 seen["init"] = k.get("context")
 
-            def __enter__(self) -> "FakeSMTP":
-                return self
-
-            def __exit__(self, *a: object) -> None:
+            def quit(self) -> None:
                 pass
+
+            close = quit
 
             def starttls(self, context: object = None) -> None:
                 seen["starttls"] = context
@@ -401,7 +407,9 @@ class Feedback1SecurityTest(unittest.TestCase):
         self.assertEqual(res.status, 500)
         self.assertNotIn("hunter2", res.body_string)
         app.project.config.debug = True
-        self.assertIn("hunter2", call(app, "GET", "/api/boom").body_string)
+        shown = call(app, "GET", "/api/boom").body_string
+        self.assertIn('"error": "password=', shown)
+        self.assertNotIn("hunter2", shown)  # (masked for the developer too: such a page ends up in a screenshot)
 
     def test_11_rpc_batch_errors_are_generic(self) -> None:
         app = self.app({"ui/pages/index.lynpy": '''
@@ -434,6 +442,10 @@ class Feedback1SecurityTest(unittest.TestCase):
         statuses: list[int] = []
         app({"REQUEST_METHOD": "POST", "PATH_INFO": "/x", "CONTENT_LENGTH": "4096", "wsgi.input": Endless()}, lambda s, h: statuses.append(int(s.split()[0])))
         self.assertEqual(statuses, [413])
+        # The visitor went away in the middle: half a request is not the request
+        for came, status in ((b"amount=1", 400), (b"", 400), (b"amount=100", 404)):
+            app({"REQUEST_METHOD": "POST", "PATH_INFO": "/x", "CONTENT_LENGTH": "10", "wsgi.input": io.BytesIO(came)}, lambda s, h: statuses.append(int(s.split()[0])))
+            self.assertEqual(statuses[-1], status, came)
 
         async def asgi_big() -> int:
             sent: list[dict] = []
@@ -462,7 +474,8 @@ class Feedback1SecurityTest(unittest.TestCase):
 
     # 13. Header injection
     def test_13_crlf_cannot_split_responses(self) -> None:
-        self.assertEqual(Response.redirect("/a\r\nSet-Cookie: x=1").headers["location"], "/a%0D%0ASet-Cookie: x=1")
+        with self.assertRaises(ValueError):
+            Response.redirect("/a\r\nSet-Cookie: x=1")
         res = Response.text("ok", headers={"x-test": "a\r\nSet-Cookie: x=1"})
         with self.assertRaises(ValueError):
             res.header_items()
@@ -484,7 +497,7 @@ class Feedback1SecurityTest(unittest.TestCase):
         finally:
             srv.stop()
         self.assertNotIn("\r\nSet-Cookie: pwn=1", raw)
-        self.assertIn("302", raw.split("\r\n", 1)[0])
+        self.assertIn(" 500 ", raw.split("\r\n", 1)[0])  # (an address with a line break is never sent on)
 
     # 14. Mass assignment
     def test_14_mass_assignment(self) -> None:

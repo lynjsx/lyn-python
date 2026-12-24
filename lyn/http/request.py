@@ -114,6 +114,13 @@ class PayloadTooLarge(RpcError):
         super().__init__(f"Request body exceeds {int(limit)} bytes", 413)
 
 
+class BodyCutShort(RpcError):
+    """Less of the request body came than its Content-Length says: the visitor went away in the middle (HTTP 400)."""
+
+    def __init__(self) -> None:
+        super().__init__("The request body ended early", 400)
+
+
 def media_type(content_type: str) -> str:
     """The MIME type essence of a Content-Type header: `text/plain; charset=json` -> `text/plain`."""
     return str(content_type or "").split(";", 1)[0].strip().lower()
@@ -162,6 +169,8 @@ class Request:
         # Proxies whose X-Forwarded-For is believed (App sets this from Config.trusted_proxies).
         self.trusted_proxies: list[str] = []
         self.user: Any = None
+        # What was answered with a 500, for Studio's profiler
+        self.unexpected_error: BaseException | None = None
         self._query_cache: dict[str, str] | None = None
         self._query_lists_cache: dict[str, list[str]] | None = None
         self._json_error: JsonBodyError | None = None
@@ -199,7 +208,8 @@ class Request:
 
     @classmethod
     def from_wsgi(cls, environ: dict[str, Any], *, max_body_bytes: int | None = DEFAULT_MAX_BODY_BYTES) -> Request:
-        """Builds a Request from a WSGI environ; raises PayloadTooLarge past `max_body_bytes` (None: no limit)."""
+        """Builds a Request from a WSGI environ; raises PayloadTooLarge past `max_body_bytes` (None: no limit) and
+        BodyCutShort when less came than announced."""
         headers: dict[str, str] = {}
         if environ.get("CONTENT_TYPE"):
             headers["content-type"] = str(environ["CONTENT_TYPE"])
@@ -220,6 +230,8 @@ class Request:
             raw_body = b""
         elif length > 0:
             raw_body = wsgi_in.read(length)
+            if len(raw_body) < length:  # (half a request is not the request)
+                raise BodyCutShort
         elif environ.get("CONTENT_LENGTH") or not environ.get("wsgi.input_terminated"):
             # No body, or one whose end the server doesn't mark: reading on could wait on the socket for good.
             raw_body = b""

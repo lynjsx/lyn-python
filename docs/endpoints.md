@@ -115,7 +115,7 @@ Write custom middleware as `def mw(req, next_fn): ... return next_fn(req)`.
 ### Named middleware for pages, endpoints and server functions
 
 ```python
-# bootstrap.py
+# app/bootstrap.py
 from lyn import Middleware, Response
 
 @Middleware.define("members")
@@ -159,10 +159,10 @@ skipped.
 
 `App` is a WSGI application (`app(environ, start_response)`) and has an ASGI one (`app.asgi`), so any server can run
 it; see docs/wsgi-asgi-frameworks.md. Under `lynpy serve` there is no entry file of yours: add middleware in
-`bootstrap.py`, where `app` is the App that serves the project (see docs/auth-and-middleware.md):
+`app/bootstrap.py`, where `app` is the App that serves the project (see docs/auth-and-middleware.md):
 
 ```python
-# bootstrap.py
+# app/bootstrap.py
 from lyn import Auth
 
 app.use(Auth.session_middleware(cookie_name="lyn_session"))

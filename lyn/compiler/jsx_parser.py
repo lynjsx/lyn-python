@@ -65,7 +65,14 @@ JSX_ATTR_RE = re.compile(r"^[A-Za-z_:][A-Za-z0-9_.:-]*")
 MULTI_OP_RE = re.compile(
     r"^(?:\*\*=|//=|<<=|>>=|:=|->|\*\*|//|==|!=|<=|>=|<<|>>|\+=|-=|\*=|/=|%=|&=|\|=|\^=|@=)"
 )
+# {/* a comment, whatever is in it */}, or braces with nothing but Python comments
+JSX_COMMENT_RE = re.compile(r"\{\s*(?:/\*.*?\*/\s*|(?:#[^\n]*\n\s*)+)\}", re.S)
 SINGLE_EXPR_OPS: frozenset[str] = frozenset("=,:;+-*/%!~<>&|^@")
+
+
+def _blank_lines(code: str) -> int:
+    """How many lines pass before the code begins."""
+    return code[: len(code) - len(code.lstrip())].count("\n")
 
 
 class JsxParser:
@@ -415,11 +422,12 @@ class JsxParser:
                     attrs.append(AttrNode(name=name, kind="string", value="".join(val_chars), line=aline, col=acol))
                 elif self._peek() == "{":
                     self._advance()
+                    code_line = self._line
                     code = self._scan_python(stop_on_rbrace=True)
                     if self._peek() != "}":
                         self._error(f"Unterminated '{{' in attribute {name}", line=aline, col=acol)
                     self._advance()
-                    attrs.append(AttrNode(name=name, kind="expr", value=code.strip(), line=aline, col=acol))
+                    attrs.append(AttrNode(name=name, kind="expr", value=code.strip(), line=aline, col=acol, code_line=code_line + _blank_lines(code)))
                 else:
                     self._error(f"Attribute {name}= expects a string or {{expression}}")
             else:
@@ -468,8 +476,12 @@ class JsxParser:
                 children.append(self._parse_jsx_node())
                 continue
 
-            # Python expression `{ ... }`
+            # Python expression `{ ... }`, or a comment
             if self._peek() == "{":
+                comment = JSX_COMMENT_RE.match(self._src, self._pos)
+                if comment:
+                    self._advance(len(comment.group()))
+                    continue
                 eline = self._line
                 ecol = self._col
                 self._advance()
@@ -479,7 +491,7 @@ class JsxParser:
                 self._advance()
                 stripped = code.strip()
                 if stripped:
-                    children.append(ExprNode(code=stripped, line=eline, col=ecol))
+                    children.append(ExprNode(code=stripped, line=eline, col=ecol, code_line=eline + _blank_lines(code)))
                 continue
 
             # Raw text until `<` or `{`

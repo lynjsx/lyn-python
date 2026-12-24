@@ -28,7 +28,7 @@ from typing import Any, Callable
 
 from ..errors import CompileError
 from .flow import Base, Cond, Flow, Formula, Halt, Leaf, Opaque, Unset, f_and, f_decided, f_lit, f_or, f_ways, may_be, jsx_id
-from .jsx_ast import VOID_TAGS, ComponentNode, ElementNode, ExprNode, FragmentNode, TextNode
+from .jsx_ast import VOID_TAGS, ComponentNode, ElementNode, ExprNode, FragmentNode, TextNode, parse_expression
 
 EVENT_ATTR_RE = re.compile(r"^on[A-Z]")
 # A key a JS object files among its integer keys, ahead of the others, in ascending order
@@ -427,7 +427,7 @@ class PyToJs:
         return CompileError(message, file=self._file, line=line, col=(col or 0) + 1)
 
     def _parse(self, code: str, line: int) -> ast.expr:
-        tree = ast.parse(code, mode="eval")
+        tree = parse_expression(code)
         ast.increment_lineno(tree, max(0, int(line or 1) - 1))
         return tree.body
 
@@ -1662,8 +1662,8 @@ class PyToJs:
         parts: list[str] = []
         for k, v in zip(node.keys, node.values):
             if k is None:
-                self._use_py("items")
-                parts.append(f"...__pe.py.items({self.emit_expr(v)})")
+                self._use_py("unpack_dict")
+                parts.append(f"...__pe.py.unpack_dict({self.emit_expr(v)})")
             else:
                 parts.append(f"[{self.emit_expr(k)}, {self.emit_expr(v)}]")
         return f"__pe.py.dict_lit([{', '.join(parts)}])"
@@ -2015,8 +2015,8 @@ class PyToJs:
             pairs = []
             for kw in node.keywords:
                 if kw.arg is None:
-                    self._use_py("items")
-                    pairs.append(f"...__pe.py.items({self.emit_expr(kw.value)})")
+                    self._use_py("unpack_dict")
+                    pairs.append(f"...__pe.py.unpack_dict({self.emit_expr(kw.value)})")
                 else:
                     pairs.append(f"[{json.dumps(kw.arg)}, {self.emit_expr(kw.value)}]")
             if node.args:

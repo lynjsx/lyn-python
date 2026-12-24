@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -33,10 +34,13 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import quote, urlsplit
 
-from .kit import BUNDLE_EXTENSION, EXTENSION, UiError, UiKit
+from .._sources import EXTENSIONS, stem
+from .._sources import extension as source_extension
+from ..http.response import shown_address
+from .kit import BUNDLE_EXTENSION, UiError, UiKit
 
 DEFAULT_REPO = "lynjsx/python-components"
 DEFAULT_BRANCH = "main"
@@ -80,6 +84,7 @@ class RemoteRegistry:
     _fetcher: Fetcher | None = None
     _commits: dict[str, tuple[str, float]] = {}
     _lock = threading.Lock()
+    _installing = threading.Lock()
 
     # --- Listing -----------------------------------------------------------------------------------------
 
@@ -176,8 +181,8 @@ class RemoteRegistry:
             "docs": asset("docs", cls.is_asset_file),
             "faq": asset("faq", cls.is_asset_file),
             "image": image,
-            "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{image}" if image else None,
-            "kind": "bundle" if file.endswith(BUNDLE_EXTENSION) else "lynpy",
+            "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{quote(image)}" if image else None,
+            "kind": "bundle" if file.endswith(BUNDLE_EXTENSION) else "lyn",
         }
 
     @classmethod
@@ -224,8 +229,8 @@ class RemoteRegistry:
                     "website": f"https://github.com/{owner}",
                     "contributedAt": "",
                     "tags": list(dict.fromkeys(tags)),
-                    "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{g['image']}" if g["image"] else None,
-                    "kind": "bundle" if bundle else "lynpy",
+                    "imageUrl": f"https://raw.githubusercontent.com/{repo}/{commit}/{quote(g['image'])}" if g["image"] else None,
+                    "kind": "bundle" if bundle else "lyn",
                 }
             )
         for file in standalone:
@@ -248,7 +253,7 @@ class RemoteRegistry:
                     "faq": None,
                     "image": None,
                     "imageUrl": None,
-                    "kind": "bundle" if bundle else "lynpy",
+                    "kind": "bundle" if bundle else "lyn",
                 }
             )
         return items
@@ -325,7 +330,7 @@ class RemoteRegistry:
                 bundle = None
             src = bundle.get("source") if isinstance(bundle, dict) and isinstance(bundle.get("source"), str) else body
             return {"file": file, "kind": "bundle", "source": src, "bundle": bundle if isinstance(bundle, dict) else None, **pinned}
-        kind = "markdown" if file.endswith(".md") else "lynpy"
+        kind = "markdown" if file.endswith(".md") else "lyn"
         return {"file": file, "kind": kind, "source": body, "bundle": None, **pinned}
 
     @classmethod
@@ -371,24 +376,35 @@ class RemoteRegistry:
         overwrite: bool = False,
         lock_file: str | None = None,
         commit: str | None = None,
+        problem: Callable[[], str | None] | None = None,
+        have: Iterable[str] | None = None,
+        extension: str = EXTENSIONS[0],
     ) -> dict[str, Any]:
         """Downloads a component, checks that it compiles, writes it into dest_dir and records it in the lock file.
 
         `commit` installs that commit (say, the one a listing was read at) without looking up where the branch
         points now; the lock still records `branch`. If the lock file already has this file from the same
         repository at the same commit, the download must hash the same: a commit's content never changes, so a
-        difference means the download was changed on the way, and nothing is written.
+        difference means the download was changed on the way, and nothing is written. `problem`, `have` and `extension`: see UiKit.install.
         Returns path, repo, branch, commit, file, url, sourceSha256, sha256, installedAt and lockFile.
         """
         file = str(file).lstrip("/")
         if not cls.is_component_file(file):
-            raise UiError(f"Only {EXTENSION} or {BUNDLE_EXTENSION} component files can be installed: '{file}'")
+            raise UiError(f"Only {', '.join('.' + e for e in EXTENSIONS)} and {BUNDLE_EXTENSION} component files can be installed: '{file}'")
         if commit is not None and not _SHA_RE.match(str(commit)):
             raise UiError(f"Not a commit SHA: '{commit}'")
         prev = cls.preview(file, repo, commit or branch)
         if commit is not None:
             prev["branch"] = cls.validate_branch(branch)
 
+        with cls._installing:  # one at a time: each reads the lock file, and writes it with its own entry added
+            return cls._install(prev, file, dest_dir, overwrite, lock_file, problem, have, extension)
+
+    @classmethod
+    def _install(
+        cls, prev: dict[str, Any], file: str, dest_dir: str, overwrite: bool, lock_file: str | None, problem: Callable[[], str | None] | None,
+        have: Iterable[str] | None, extension: str,
+    ) -> dict[str, Any]:  # fmt: skip
         lock_path = lock_file or os.path.join(cls.project_root(dest_dir), LOCK_FILE)
         lock = cls._read_lock(lock_path)
         for entry in lock["components"].values():
@@ -405,12 +421,12 @@ class RemoteRegistry:
 
         if prev["kind"] == "bundle":
             raw = json.dumps(prev["bundle"]) if prev["bundle"] is not None else prev["source"]
-            path = UiKit.install(raw, dest_dir, overwrite=overwrite)
+            path = UiKit.install(raw, dest_dir, overwrite=overwrite, problem=problem, have=have, extension=extension)
         else:
             name = UiKit.sanitize_name(cls._base_name(file))
-            if not UiKit._component_names(prev["source"], name + EXTENSION):
+            if not UiKit._component_names(prev["source"], f"{name}.{extension}"):
                 raise UiError(f"{file} has no components (Capitalized functions)")
-            path = UiKit._write(name, prev["source"], dest_dir, overwrite)
+            path = UiKit._write(name, prev["source"], dest_dir, overwrite, problem, extension)
 
         with open(path, "rb") as fh:
             installed_sha = hashlib.sha256(fh.read()).hexdigest()
@@ -509,7 +525,7 @@ class RemoteRegistry:
 
     @classmethod
     def is_component_file(cls, file: str) -> bool:
-        return cls._safe_path(file) and (file.endswith(EXTENSION) or file.endswith(BUNDLE_EXTENSION))
+        return cls._safe_path(file) and (file.endswith(BUNDLE_EXTENSION) or source_extension(file) != "")
 
     @classmethod
     def is_asset_file(cls, file: str) -> bool:
@@ -522,17 +538,12 @@ class RemoteRegistry:
     @staticmethod
     def sanitize_http_url(url: str) -> str | None:
         url = str(url).strip()
-        if not re.match(r"^https?://[^\s/$.?#][^\s]*$", url, re.IGNORECASE):
-            return None
-        return url
+        return shown_address(url) if re.match(r"https?://[^\s/$.?#]", url, re.IGNORECASE) else None
 
     @staticmethod
     def _base_name(file: str) -> str:
         base = os.path.basename(file)
-        for ext in (BUNDLE_EXTENSION, EXTENSION):
-            if base.endswith(ext):
-                return base[: -len(ext)]
-        return base
+        return base[: -len(BUNDLE_EXTENSION)] if base.endswith(BUNDLE_EXTENSION) else stem(base)
 
     # --- HTTP --------------------------------------------------------------------------------------------
 
@@ -562,7 +573,7 @@ class RemoteRegistry:
             except urllib.error.HTTPError as exc:
                 raw = exc.read(MAX_RESPONSE_BYTES + 1) if exc.fp else b""
                 status = exc.code
-            except (urllib.error.URLError, OSError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
                 if attempt < 3:
                     time.sleep(0.15 * attempt)
                     continue

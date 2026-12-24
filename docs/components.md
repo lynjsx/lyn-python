@@ -11,6 +11,9 @@ In `.lynpy`, **Capitalized functions** (`def Counter(...)`) are UI components an
 - If it uses any of those, `lyn-python` hydrates it as a lightweight island (`data-pe-id` + JSON state script) and bundles only the JS runtime modules it uses.
 - An island's page state holds the props its browser code reads, and no others. A prop that a handler or a reactive part does read is in the page's source in full: pass `name={user["name"]}` rather than the whole `user` row.
 
+A comment in markup is `{/* … */}`, or braces with nothing but Python comments (`# …`, the `}` on the next line). Nothing
+of it reaches the page.
+
 ## Reactive State (`state()`) & Derived Locals
 
 ```python
@@ -167,7 +170,8 @@ def Tasks():
 ```
 
 The page gets such a component's code, with the helpers it calls, only when markup like this uses it. So don't keep
-secrets in it. One with `@permission` is sent only to visitors who have the permission.
+secrets in it. A parameter with a default gets it there too when the tag leaves it out, so the default has to be something
+the browser can work out. One with `@permission` is sent only to visitors who have the permission.
 
 These can't be there, and `lynpy check` says so at the tag:
 
@@ -377,7 +381,7 @@ def TaskCard(task: dict):
 ```
 
 - Both `isAllowed("key")` and `is_allowed("key")` work in top component bodies and inline JSX expressions, and support OR expressions (`"tasks.edit|tasks.manage"`) as well as role wildcards (`"*"`, `"tasks.*"`, `"billing:*"`).
-- Effective permissions for the active user are evaluated during SSR and hydrated into `<meta name="lyn-permissions" content="[...]">` (and kept in sync across SPA navigations) so reactive browser islands match server-side checks.
+- Effective permissions for the active user are evaluated during SSR and hydrated into `<meta name="lyn-permissions" content="[...]">` (and kept in sync across SPA navigations; only in pages whose browser code asks) so reactive browser islands match server-side checks.
 
 See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for Roles, User Groups, and the `/_lyn/admin#rbac` Access Control console.
 

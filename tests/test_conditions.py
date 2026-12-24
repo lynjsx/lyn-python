@@ -155,6 +155,45 @@ class ConditionsFollowedTest(_Case):
             return <p>{size} INC</p> if n % 2 == 0 else <div>{size} INC</div>
         """)
 
+    def test_expressions_of_several_lines(self) -> None:
+        """Inside {...} a line may end anywhere, as inside brackets. The browser follows them as it does those of one line."""
+        seen = self.follows("""
+            n = state(start
+              + 0)
+            return <p title={n
+                + 1}>{"none" if n == 0
+                  else "some"} {n > 1 and
+                    <b>many {n
+                      * 2}</b>} INC</p>
+        """)
+        self.assertIn('<p title="1">none', seen[0])
+        self.assertIn('<p title="4">some <b>many 6</b>', seen[3])
+        # A handler, and markup in a component without a state
+        app = self.app("""
+def Note(text, big=False):
+    return <i>{text
+        if big
+        else text.lower()}</i>
+
+def save(n):
+    return n
+
+def Index():
+    n = state(0)
+    return <main><button id="b" onClick={lambda: (n := n + 1)
+        if n < 1
+        else save(n)}>{n}</button><Note
+        text="Hi" /></main>
+""")
+        self.assertIn("<i>hi</i>", self.get(app, "").body_string)
+        self.assertIn("save", app.project.server_registry._entries)
+
+    def test_a_mistake_in_an_expression_of_several_lines(self) -> None:
+        for code, line in (("a\n  + b)", 4), ("a\n  b", 3), ("(a\n  + b", 3)):
+            with self.subTest(code), self.assertRaises(CompileError) as raised:
+                FileCompiler.compile_source("def Box(a, b):\n    return <p>\n{" + code + "}</p>\n", file="box.lynpy")
+            self.assertEqual((raised.exception.file, raised.exception.line), ("box.lynpy", line))
+
     def test_markup_assigned_in_branches_has_live_handlers(self) -> None:
         app = self.app(component("""
             n = state(start)
@@ -308,11 +347,12 @@ class ConditionsFollowedTest(_Case):
             "import os\ndef load_salaries():\n    return [{'name': 'ann', 'salary': os.environ['LYN_TEST_SALARY']}]\n" + salaries.replace("<p ", '<p id="x" ').replace("<button ", '<button id="x" ')
             + "\ndef Index(request=None):\n    return <main><Salaries is_admin={request.query.get('a') == '1'} /></main>\n"
         )
-        os.environ["LYN_TEST_SALARY"] = "4217"
+        # (a comma: a random token of the page can hold digits, but no comma)
+        os.environ["LYN_TEST_SALARY"] = "4,217"
         self.addCleanup(os.environ.pop, "LYN_TEST_SALARY", None)
-        self.assertNotIn("4217", self.get(app, "a=0").body_string)
+        self.assertNotIn("4,217", self.get(app, "a=0").body_string)
         self.assertIn("Ask your manager", self.drive(app, "a=0", ["x"])[1]["html"])
-        self.assertIn("ann: 4217", self.drive(app, "a=1", ["x"])[1]["html"])
+        self.assertIn("ann: 4,217", self.drive(app, "a=1", ["x"])[1]["html"])
 
     def test_every_return_is_an_island(self) -> None:
         both = """
@@ -813,6 +853,42 @@ class ComponentsInMarkupTest(_Case):
         for text in ('<b class="green">* a</b>', '<b class="gray">* b</b>', "* shown<em>1</em>", "* n1", "another helper of this name"):
             self.assertIn(text, second)
         self.assertEqual(last, '<main><b class="gray">* last</b></main>')
+
+    def test_defaults_count_in_the_browser_too(self) -> None:
+        app = self.project({"ui/pages/index.lynpy": """
+            # it's a comment above an import
+            from math import (
+                floor,  # it's one (inside
+            )
+            LIMIT = 3
+
+
+            def Tag(
+                n: int = LIMIT + 2,  # it's five, (really)
+                t: str = "a, )",
+                b: bool = True,
+                l: list = ["x", "y"],
+                *,
+                note: str | None = "note",
+                children: str = "none",
+            ):
+                return <b title={note}>{n}|{t}|{"yes" if b else "no"}|{"+".join(l)}|{children}</b>
+
+
+            def Index():
+                on = state(False)
+                return <main>
+                    {/* it's a "comment } */}{# it's one
+                    }
+            import this
+                    <button id="b" onClick={lambda: (on := True)}>on</button><Tag /><i>{<p>don't {/* it's */}<Tag /><Tag n={0} t="" b={False} note={None}>c</Tag></p> if on else ""}</i></main>
+        """})
+        first, second = [s["html"] for s in self.drive(app, "", ["b"])]
+        full = '<b title="note">5|a, )|yes|x+y|none</b>'
+        self.assertIn("import this", first)
+        self.assertNotIn("it's", first)
+        self.assertIn(f"{full}<i></i>", first)
+        self.assertIn(f"{full}<i><p>don't {full}<b>0||no|x+y|c</b></p></i>", second)
 
     def test_its_code_comes_only_with_markup_that_uses_it(self) -> None:
         app = self.project({"ui/components/badge.lynpy": BADGE, "ui/pages/index.lynpy": """

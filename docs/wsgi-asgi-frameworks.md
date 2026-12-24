@@ -8,7 +8,7 @@ LYN_ENV=production gunicorn wsgi:application -w 4 -b 0.0.0.0:8000
 ```
 
 With more than one process, share what they keep: `Queue.use_database()`, `Live.use_database()` (or `use_redis()`) and a
-`Cache` store in `bootstrap.py`.
+`Cache` store in `app/bootstrap.py`.
 
 ## 1. Standalone WSGI (Gunicorn / uWSGI / Waitress)
 
@@ -34,7 +34,7 @@ application.use(Auth.security_headers_middleware())
 #   make_server("127.0.0.1", 8000, application).serve_forever()
 ```
 
-Middleware and other setup that `lynpy serve` should use too belongs in `bootstrap.py`, where `app` is the App
+Middleware and other setup that `lynpy serve` should use too belongs in `app/bootstrap.py`, where `app` is the App
 being served (see [Auth & Middleware](auth-and-middleware.md#middleware-and-app-setup-under-lynpy-serve)): every
 way of starting the app runs that file.
 

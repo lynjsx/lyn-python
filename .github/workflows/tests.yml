@@ -24,6 +24,7 @@ jobs:
       matrix:
         python: ['3.10', '3.13', '3.15']
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       # Actions are pinned to a commit: a tag can be moved to other code. Dependabot updates both.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -42,16 +43,35 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install tzdata
+      # jsdom, in which Studio's pages run once more, by a browser's rules for HTML (tests/test_devtools_pages.py)
+      - name: Packages of the page tests
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: live() in several tabs
         run: node tests/live_tabs.mjs
       - name: Tests
         run: python -m unittest discover -s tests
+
+  # A demo from GitHub runs in the system's sandbox, and macOS has another one than Linux
+  macos:
+    name: Demos in macOS's sandbox
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+      - name: Tests
+        run: python -m unittest discover -s tests -p 'test_remote_demos.py'
 
   # Everything again with the database and Redis tests that the job above skips, on real servers, and how much of Lyn
   # all of it runs
   servers:
     name: PostgreSQL, MySQL, Redis
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17
@@ -90,10 +110,16 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install tzdata 'psycopg[binary]' psycopg2-binary pymysql cryptography 'coverage>=7.18,<8'
+      - name: Packages of the page tests
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Tests
         run: python -m coverage run -m unittest discover -s tests
-      # The minimum is today's coverage rounded down: raise it when a change covers more, never lower it
+      # The minimums are just under what is measured: raise them when a change covers more, never lower them
       - name: Coverage of the library
         run: |
           python -m coverage combine --quiet
-          python -m coverage report --fail-under=96
+          python -m coverage report --fail-under=97.90
+      - name: Coverage of Studio, the Admin Console and lyn.json
+        run: >
+          python -m coverage report --fail-under=99.80
+          --include='lyn/_masking.py,lyn/_net.py,lyn/_sql_columns.py,lyn/activity_store.py,lyn/admin.py,lyn/admin_panel.py,lyn/config.py,lyn/env.py,lyn/migrations.py,lyn/permissions.py,lyn/port_info.py,lyn/scaffold.py,lyn/sql_guard.py,lyn/studio*.py,lyn/table_reader.py,lyn/task_runs.py,lyn/ui/*.py'

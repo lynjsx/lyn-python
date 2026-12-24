@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from typing import Any
 
@@ -39,6 +40,9 @@ STRING_BOOLEANS: frozenset[str] = frozenset({"draggable", "spellcheck", "content
 _SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.-]*):", re.IGNORECASE)
 _CAMEL_RE = re.compile(r"([A-Z])")
 _CSS_ESC_RE = re.compile(r"\\[\s\S]?|[;{}]")
+_OPTION_RE = re.compile(r"""(<option)((?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?)>(.*?)(?=</?(?:option|optgroup|select)\b|\Z)""", re.IGNORECASE | re.DOTALL)
+_ATTR_RE = re.compile(r"""\s+([^\s=>"']+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>"']+))?""")
+_TAG_RE = re.compile(r"<!--.*?-->|<[^>]*>", re.DOTALL)
 
 
 class RawHtml:
@@ -121,7 +125,38 @@ class RawHtml:
     def textarea_value(cls, val: Any) -> str:
         """<textarea value={x}>: the value as the textarea's content, escaped (a textarea has no value attribute).
         It starts with a newline, which the HTML parser drops, so a value that starts with one keeps it."""
-        return "\n" if val is None or val is False else "\n" + cls.escape(val)
+        return "\n" + cls.escape(cls._field_text(val))
+
+    @staticmethod
+    def _field_text(val: Any) -> str:
+        """The value of a form field as the browser runtime writes it: True is "1", False and None are empty."""
+        return "" if val is None or val is False else "1" if val is True else str(val)
+
+    @classmethod
+    def select_options(cls, val: Any, options: RawHtml) -> str:
+        """<select value={x}>: its options, the one with that value `selected` (a select has no value attribute). A
+        list, for `multiple`, selects each of its values."""
+        several = isinstance(val, (list, tuple, set, frozenset))
+        wanted = {cls._field_text(v) for v in val} if several else {cls._field_text(val)}
+        found = False
+
+        def mark(m: re.Match[str]) -> str:
+            nonlocal found
+            value = None
+            attrs = ""
+            for attr in _ATTR_RE.finditer(m.group(2)):
+                name = attr.group(1).lower()
+                if name == "value" and value is None:
+                    value = html.unescape((attr.group(2) or "").strip("\"'"))
+                attrs += "" if name == "selected" else attr.group()
+            if value is None:
+                value = " ".join(html.unescape(_TAG_RE.sub("", m.group(3))).split())
+            if value in wanted and (several or not found):
+                found = True
+                attrs += " selected"
+            return f"{m.group(1)}{attrs}>{m.group(3)}"
+
+        return _OPTION_RE.sub(mark, options.html)
 
     @staticmethod
     def inner_html(val: Any) -> str:

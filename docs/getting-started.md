@@ -7,7 +7,7 @@
 Lyn is released on GitHub, not on PyPI:
 
 ```bash
-pip install "git+https://github.com/lynjsx/lyn-python@v0.7.4"
+pip install "git+https://github.com/lynjsx/lyn-python@v0.8.0"
 ```
 
 To update, run the same command with the number of the [latest release](https://github.com/lynjsx/lyn-python/releases), and restart your servers.
@@ -37,50 +37,70 @@ Open:
 - Lyn Studio: `http://127.0.0.1:8080/_lyn/studio`
 - Lyn Admin: `http://127.0.0.1:8080/_lyn/admin`
 
-> **Production safety:** Hot Module Replacement (`/_lyn/hmr`, `<meta name="lyn-hmr">`, `hmr.js`), Lyn Studio, and debug error messages are automatically disabled whenever `LYN_ENV=production` or `APP_ENV=production` (or when `hot_reload=False`). Static pages in production continue to ship **0 bytes of JavaScript**.
+> **Production safety:** Hot Module Replacement (`/_lyn/hmr`, `<meta name="lyn-hmr">`, `hmr.js`), Lyn Studio, and debug error messages are automatically disabled whenever `LYN_ENV`, else `APP_ENV`, is `production` or any name other than `development`, `dev`, `local`, `test` and `testing` (or when `hot_reload=False`). Static pages in production continue to ship **0 bytes of JavaScript**.
 
 ## Project Layout
 
+`lynpy new my-app` writes the layout every Lyn port uses (see [Project structure](project-structure.md)):
+
 ```text
 my-app/
-├── lyn.json
-├── bootstrap.py          # Optional startup hook (DB, Live channels, Queue handlers)
-├── database/migrations/  # Optional: lynpy make:migration, lynpy migrate
+├── lyn.json              # the project's settings (below)
+├── .env                  # APP_ENV, APP_NAME, APP_KEY (random), DB_DATABASE; never committed
+├── .gitignore
+├── app/
+│   └── bootstrap.py      # runs first: .env, the database, auth, Live channels, Queue handlers
+├── database/
+│   ├── app.sqlite        # the default SQLite database (made on first use, gitignored)
+│   └── migrations/       # lynpy make:migration, lynpy migrate
 ├── public/
 │   └── style.css
 └── ui/
-    ├── api/
-    │   └── endpoints.lynpy
+    ├── components/
+    │   └── Counter.lynpy
     └── pages/
         ├── layout.lynpy
         ├── index.lynpy
         └── about.lynpy
 ```
 
+`app/` is on the import path, so pages import your modules there by name (`from shop_store import ShopStore`).
+
 ## Configuration (`lyn.json`)
 
 ```json
 {
-  "sources": ["ui"],
-  "pages": "ui/pages",
-  "cache": ".lyn-cache",
-  "navigation": "spa",
-  "bootstrap": "bootstrap.py",
-  "public": "public"
+    "name": "My App",
+    "sources": ["ui"],
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "spa",
+    "bootstrap": "app/bootstrap.py",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8080
 }
 ```
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `sources` | `["ui"]` | Directories scanned recursively for `*.lynpy` files |
+| `name` | none | The app's name: the Admin Console's title (`<name> Admin`) |
+| `sources` | `["ui"]` | Directories scanned recursively for `*.lynpy` and `*.lpy` files |
 | `pages` | `"ui/pages"` | Directory mapped to file-based GET routes (`false` disables) |
+| `components` | `components/` in the first source folder | Where `lynpy ui:add`, `lynpy make:component`, Studio's UI kit and the generators put components |
+| `extension` | `"lynpy"` | What the generators name source files, `"lynpy"` or `"lpy"`. Files of both are read ([File extensions](project-structure.md#file-extensions)) |
 | `cache` | `".lyn-cache"` | Output directory for `lynpy cache` precompiled `.py`/`.js` |
 | `navigation` | `"spa"` | `"spa"` for in-place page swaps or `"mpa"` for full page loads |
-| `bootstrap` | `null` | Optional Python file run on startup, with `app` (the App being served: add middleware with `app.use(...)`) and `project` set. `lynpy serve` runs it again when it is saved. See [Auth & Middleware](auth-and-middleware.md#middleware-and-app-setup-under-lynpy-serve) |
+| `bootstrap` | `null` | Optional Python file run on startup, with `app` (the App being served: add middleware with `app.use(...)`) and `project` set. `lynpy serve` runs it again when it is saved. Its folder is on the import path. See [Auth & Middleware](auth-and-middleware.md#middleware-and-app-setup-under-lynpy-serve) |
+| `database` | `null` | The default SQLite database, used when the bootstrap file connects none; opened (and made, with its folder) on the first query |
+| `migrations` | `"database/migrations"` | The migrations folder: `lynpy migrate`, `lynpy make:migration`, Studio's Migrations tab |
+| `port` | `8080` | The port `lynpy serve` listens on unless `--port` is given |
 | `public` | `"public"` | Directory served as static assets (dotfiles such as `.env` are never served, except `/.well-known/`) |
 | `studio` | on with hot reload | Enable Lyn Studio at `studio_path`; it answers only loopback requests (see [Studio](studio-lsp-testing.md)). Always off in production (`LYN_ENV` / `APP_ENV` = `production`) |
 | `studio_hosts` | `[]` | Extra `Host` names Studio answers on, besides `localhost`, `127.0.0.1` and `[::1]` |
-| `debug` | on with hot reload | Put real exception messages in 500 responses. Off: clients see `Internal Server Error` and the error is logged. Always off in production |
+| `debug` | on with hot reload | Tell a browser on this computer what an error was ([who sees it](pages.md#errors-in-a-page)). Off: clients see `Internal Server Error` and the error is logged. Always off in production |
 | `max_body_bytes` | `16777216` | Largest request body read; bigger requests get HTTP 413 |
 | `max_json_bytes` | `1048576` | Largest JSON body (RPC calls, JSON endpoints); bigger ones get HTTP 413. JSON nested deeper than 64 levels is refused with a 400 (`Invalid JSON payload: nested deeper than 64 levels`; an RPC call's envelope counts 2 of them), and forms are limited to 1000 fields / parts |
 | `max_live_streams` | `200` | `live()` event streams open at once in one process; more get HTTP 503 |

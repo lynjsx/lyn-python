@@ -94,7 +94,8 @@ The helpers raise the error Python would, with its class name as the JavaScript 
 | `KeyError` | `d["missing"]`, `{}.pop("k")`, `del d["missing"]` |
 | `IndexError` | `xs[5]` and `"abc"[9]` out of range, `[].pop()` |
 | `ValueError` | `int("x")`, `float("")`, `xs.index(v)` / `s.index(sub)` / `xs.remove(v)` when it isn't there, `range(1, 5, 0)`, a slice step of `0`, `s.split("")`, `min([])` / `max([])`, a format spec that doesn't fit the value |
-| `TypeError` | `None < 1`, `[1] < "a"`, `"a" + 1`, `None + 1`, `[1] + "a"`, `"x" * "y"`, `len(5)`, `None[0]`, `", ".join([1, 2])`, `1 in "abc"`, `sorted([1, "a"])`, a `%`-format with too few or too many arguments |
+| `TypeError` | `None < 1`, `[1] < "a"`, `"a" + 1`, `None + 1`, `[1] + "a"`, `"x" * "y"`, `len(5)`, `None[0]`, `", ".join([1, 2])`, `1 in "abc"`, `sorted([1, "a"])`, `xs.extend(None)`, `{**None}`, a `%`-format with too few or too many arguments |
+| `AttributeError` | a method the value doesn't have: `{"a": 1}.append(3)`, `None.append(3)`, `None.get("k")`, `[1].items()` |
 | `ZeroDivisionError` | `x / 0`, `x // 0`, `x % 0` (and `/=`, `//=`, `%=`) |
 | `AssertionError` | `assert` with a false condition |
 | `OverflowError` | `int(float("inf"))`, `round(float("inf"))` |

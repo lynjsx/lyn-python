@@ -126,6 +126,13 @@ class CliTest(unittest.TestCase):
         Db.reset()
         bare = os.path.join(os.path.dirname(self.root), "bare")
         self.lynpy("new", bare)
+        # A project without lyn.json's "database" (and a bootstrap that connects none)
+        cfg_file = os.path.join(bare, "lyn.json")
+        with open(cfg_file, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg.pop("database")
+        with open(cfg_file, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh)
         return self.lynpy(command, bare, code=1)
 
     # --- make:crud ----------------------------------------------------------------
@@ -188,17 +195,31 @@ class CliTest(unittest.TestCase):
         said = self.lynpy("make:crud", "User", self.root, "--ability=users")
         self.assertIn("password_hash, role", said)
         page = self.read("ui/pages/users.lynpy")
-        self.assertNotIn("password_hash", page)
+        note = [line for line in page.splitlines() if "password_hash" in line]
+        self.assertEqual(note, ["    # The table wants these in a new row too, and the page leaves them out. Fill them in here: password_hash"])
         self.assertEqual(page.count('@auth("users")'), 4)
         http = self.client()
         http.acting_as({"id": 1, "role": "member"}).rpc("list_users", []).assert_status(403)
-        http.acting_as({"id": 1, "role": "admin"}).rpc("list_users", []).assert_ok()
+        Db.table("users").insert({"email": "ann@x.example", "password_hash": "hash-of-ann", "role": "boss"})
+        listed = http.acting_as({"id": 1, "role": "admin"}).rpc("list_users", []).assert_ok()
+        self.assertIn("ann@x.example", listed.body)
+        shown = http.acting_as({"id": 1, "role": "admin"}).get("/users").body
+        self.assertIn("ann@x.example", shown)
+        for kept in ("hash-of-ann", "boss"):
+            self.assertNotIn(kept, listed.body)
+            self.assertNotIn(kept, shown)
+        # What the page doesn't show, it doesn't save either
+        ann = Db.table("users").where("email", "ann@x.example").first()["id"]
+        values = {"email": "ann@x.example", "role": "admin", "password_hash": "x"}
+        http.acting_as({"id": 1, "role": "admin"}).rpc("save_user", [ann, values]).assert_ok()
+        row = Db.table("users").where("id", ann).first()
+        self.assertEqual((row["role"], row["password_hash"]), ("boss", "hash-of-ann"))
         self.assertIn("no column nope", self.lynpy("make:crud", "User", self.root, "--force", "--fields=nope", code=1))
         self.assertIn("exclude", self.lynpy("make:crud", "User", self.root, "--public", "--ability=x", code=1))
         self.assertNotIn("@auth", (self.lynpy("make:crud", "User", self.root, "--public", "--force"), self.read("ui/pages/users.lynpy"))[1])
 
-    FAR = "CREATE TABLE orders (id INTEGER PRIMARY KEY, name TEXT, stamp INTEGER, amount NUMERIC)"
-    FAR_ROWS = """INSERT INTO orders VALUES (9007199254740992, 'even', 5, 1.5), (7, 'small', -9007199254740991, 2),
+    FAR = "CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, name TEXT, stamp INTEGER, amount NUMERIC)"
+    FAR_ROWS = """INSERT INTO "order" VALUES (9007199254740992, 'even', 5, 1.5), (7, 'small', -9007199254740991, 2),
         (9007199254740993, 'odd', 9223372036854775807, 9007199254740995), (-3, 'below', NULL, NULL)"""
 
     def test_crud_keeps_every_whole_number(self) -> None:
@@ -206,13 +227,13 @@ class CliTest(unittest.TestCase):
         self.lynpy("migrate", self.root)
         Db.connection().execute(self.FAR)
         Db.connection().execute(self.FAR_ROWS)
-        self.lynpy("make:crud", "Order", self.root)
-        self.lynpy("make:crud", "Order", self.root, "--force")
+        self.lynpy("make:crud", "order", self.root)
+        self.lynpy("make:crud", "order", self.root, "--force")
         http = self.client().acting_as({"id": 1})
-        shown = http.get("/orders").assert_ok().body
+        shown = http.get("/order").assert_ok().body
         self.assertIn("9007199254740993", shown)
         self.assertIsNone(re.search(r"[:\[,] ?900719925474099[235][^0-9<\"&]", shown))
-        listed = http.rpc("list_orders", ["", "id", "asc", 1]).assert_ok().json["result"]["items"]
+        listed = http.rpc("list_order", ["", "id", "asc", 1]).assert_ok().json["result"]["items"]
         odd = {"id": "9007199254740993", "name": "odd", "stamp": "9223372036854775807", "amount": "9007199254740995"}
         self.assertEqual(listed, [
             {"id": -3, "name": "below", "stamp": None, "amount": None},
@@ -220,14 +241,14 @@ class CliTest(unittest.TestCase):
             {"id": "9007199254740992", "name": "even", "stamp": 5, "amount": 1.5}, odd,
         ])
         values = {k: v for k, v in odd.items() if k != "id"}
-        before = Db.connection().query('SELECT * FROM orders ORDER BY id')
+        before = Db.connection().query('SELECT * FROM "order" ORDER BY id')
         http.rpc("save_order", [odd["id"], values]).assert_ok().assert_json_path("result", odd["id"])
-        self.assertEqual(Db.connection().query('SELECT * FROM orders ORDER BY id'), before)
+        self.assertEqual(Db.connection().query('SELECT * FROM "order" ORDER BY id'), before)
         http.rpc("save_order", [odd["id"], {**values, "name": "changed"}]).assert_ok()
         http.rpc("save_order", [-3, {**values, "name": "below 0"}]).assert_ok()
-        self.assertEqual([r["name"] for r in Db.connection().query('SELECT name FROM orders ORDER BY id')], ["below 0", "small", "even", "changed"])
+        self.assertEqual([r["name"] for r in Db.connection().query('SELECT name FROM "order" ORDER BY id')], ["below 0", "small", "even", "changed"])
         http.rpc("delete_order", [odd["id"]]).assert_ok()
-        self.assertEqual([r["id"] for r in Db.connection().query('SELECT id FROM orders ORDER BY id')], [-3, 7, 9007199254740992])
+        self.assertEqual([r["id"] for r in Db.connection().query('SELECT id FROM "order" ORDER BY id')], [-3, 7, 9007199254740992])
 
         # "Saved" and "deleted" only when a row was
         http.rpc("delete_order", [7]).assert_ok()
@@ -238,7 +259,7 @@ class CliTest(unittest.TestCase):
             self.assertEqual(http.rpc(fn, args).assert_status(409).json["error"], why)
         for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
             Db.connection().execute(
-                f'CREATE TRIGGER keep_{event} BEFORE {event} ON orders WHEN {row}.name IN (\'skip\', \'even\') '
+                f'CREATE TRIGGER keep_{event} BEFORE {event} ON "order" WHEN {row}.name IN (\'skip\', \'even\') '
                 "BEGIN SELECT RAISE(IGNORE); END"
             )
         skip = {**values, "name": "skip"}
@@ -248,27 +269,29 @@ class CliTest(unittest.TestCase):
             ("delete_order", ["9007199254740992"], "Not deleted"),
         ):
             self.assertIn(why, http.rpc(fn, args).assert_status(409).json["error"])
-        self.assertEqual(len(Db.connection().query('SELECT id FROM orders')), 2)
+        self.assertEqual(len(Db.connection().query('SELECT id FROM "order"')), 2)
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_crud_of_long_ids_in_a_browser(self) -> None:
         self.lynpy("new", self.root, "--saas")
         self.lynpy("migrate", self.root)
-        Db.connection().execute(self.FAR)
-        Db.connection().execute(self.FAR_ROWS)
-        self.lynpy("make:crud", "Order", self.root)
-        before = Db.connection().query('SELECT * FROM orders ORDER BY id')
-        http = self.client()
-        Auth.login({"id": 1})
-        http.acting_as({"id": 1})
-        with http.browser("/orders") as page:  # the longest id comes first
-            page.click("button.edit").assert_see("Edit order #9007199254740993").submit("form").assert_dont_see("Edit order")
-            self.assertEqual(Db.connection().query('SELECT * FROM orders ORDER BY id'), before)
-            page.click("button.delete").click("button.delete").assert_see("3 in all")
-            self.assertEqual([r["id"] for r in Db.connection().query('SELECT id FROM orders ORDER BY id')], [-3, 7, 9007199254740992])
-            Db.connection().execute('DELETE FROM orders WHERE id = 9007199254740992')
-            page.click("button.delete").click("button.delete").assert_see("Not deleted: there is no #9007199254740992 any more")
-            page.assert_no_errors()
+        for more in ([], ["--virtual"]):
+            Db.connection().execute('DROP TABLE IF EXISTS "order"')
+            Db.connection().execute(self.FAR)
+            Db.connection().execute(self.FAR_ROWS)
+            self.lynpy("make:crud", "order", self.root, "--force", *more)
+            before = Db.connection().query('SELECT * FROM "order" ORDER BY id')
+            http = self.client()
+            Auth.login({"id": 1})
+            http.acting_as({"id": 1})
+            with self.subTest(more), http.browser("/order") as page:  # the longest id comes first
+                page.click("button.edit").assert_see("Edit order #9007199254740993").submit("form").assert_dont_see("Edit order")
+                self.assertEqual(Db.connection().query('SELECT * FROM "order" ORDER BY id'), before)
+                page.click("button.delete").click("button.delete").assert_see("3 in all")
+                self.assertEqual([r["id"] for r in Db.connection().query('SELECT id FROM "order" ORDER BY id')], [-3, 7, 9007199254740992])
+                Db.connection().execute('DELETE FROM "order" WHERE id = 9007199254740992')
+                page.click("button.delete").click("button.delete").assert_see("Not deleted: there is no #9007199254740992 any more")
+                page.assert_no_errors()
 
     def test_names_can_not_put_code_in_the_page(self) -> None:
         for spec in ("a b", 'x"+y', "x:string:maybe", "x:blob", "x:enum", 'x:enum(a"|b)', "x:enum(<b>)", "id", "x,x", "x:string:nullable:y"):
@@ -286,7 +309,7 @@ class CliTest(unittest.TestCase):
 
     def test_queue_and_schedule_commands(self) -> None:
         self.lynpy("new", self.root, "--saas")
-        with open(os.path.join(self.root, "bootstrap.py"), "a", encoding="utf-8") as fh:
+        with open(os.path.join(self.root, "app", "bootstrap.py"), "a", encoding="utf-8") as fh:
             fh.write(
                 "from lyn import Schedule\n"
                 "def ship(payload, job):\n    if payload == 'bad':\n        raise ValueError('lost')\n"
@@ -309,7 +332,7 @@ class CliTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "needs POSIX signals")
     def test_a_worker_finishes_its_job_when_told_to_stop(self) -> None:
         self.lynpy("new", self.root, "--saas")
-        with open(os.path.join(self.root, "bootstrap.py"), "a", encoding="utf-8") as fh:
+        with open(os.path.join(self.root, "app", "bootstrap.py"), "a", encoding="utf-8") as fh:
             fh.write(
                 "import time\n"
                 "def slow(payload, job):\n    print('begun', flush=True)\n    time.sleep(0.6)\n"
@@ -336,7 +359,8 @@ class CliTest(unittest.TestCase):
 
     def test_build_checks_the_app_and_writes_the_entry_files(self) -> None:
         self.lynpy("new", self.root)
-        self.assertIn("LYN_APP_SECRET", self.lynpy("build", self.root))
+        # lynpy new wrote a random APP_KEY in .env: nothing to warn about
+        self.assertNotIn("Set APP_KEY", self.lynpy("build", self.root))
         self.assertTrue(os.listdir(os.path.join(self.root, ".lyn-cache", "compiled")))
         space: dict[str, object] = {"__file__": os.path.join(self.root, "wsgi.py")}
         exec(compile(self.read("wsgi.py"), "wsgi.py", "exec"), space)

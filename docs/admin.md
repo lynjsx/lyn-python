@@ -6,9 +6,9 @@ Unlike Lyn Studio (which is strictly development-only), **Lyn Admin works in bot
 
 ```bash
 lynpy serve
-# App:           http://127.0.0.1:8000
-# Lyn Studio UI: http://127.0.0.1:8000/_lyn/studio
-# Lyn Admin UI:  http://127.0.0.1:8000/_lyn/admin
+# App:           http://127.0.0.1:8080
+# Lyn Studio UI: http://127.0.0.1:8080/_lyn/studio
+# Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin
 ```
 
 ---
@@ -128,7 +128,7 @@ def prune_sessions(older_than_days: int = 30):
 | **HTTP Endpoints** | `endpoint:METHOD:/path` | Direct HTTP `GET`/`POST`/`PUT`/`PATCH`/`DELETE` or `multipart/form-data` | Add `@admin(...)` alongside `@route("/api/...")` in a `.lynpy` file | At its `@route` URL |
 | **Public RPC Functions** | `rpc:fn_name` | `POST /_lyn/rpc` | Add `@admin(...)` to a server function called from a browser event handler | Via `/_lyn/rpc` |
 | **Admin-Only `.lynpy` Functions** | `admin_rpc:fn_name` | `POST /_lyn/admin/api/invoke` | Add `@admin(...)` to a plain `.lynpy` function with no `@route` and no UI callers | **Admin only** (never on `/_lyn/rpc`) |
-| **Programmatic Callables** | `registered:id` | `POST /_lyn/admin/api/invoke` | Call `Admin.register("id", handler, ...)` in `bootstrap.py` | **Admin only** |
+| **Programmatic Callables** | `registered:id` | `POST /_lyn/admin/api/invoke` | Call `Admin.register("id", handler, ...)` in `app/bootstrap.py` | **Admin only** |
 
 ### Automatic Convention Discovery (`auto_discover=True`)
 
@@ -136,6 +136,7 @@ Even without an explicit `@admin` decorator, any `@route` endpoint or public RPC
 
 - Route path equals or starts with `/admin` or `/api/admin`, or contains `/admin/`
 - Function name starts with `admin_`
+- The file is in a folder called `admin` (`ui/admin/reports.lynpy`, `ui/pages/admin/...`)
 - Function declares `@auth("...admin...")` (any ability containing `admin`)
 
 Plain `.lynpy` helper functions without `@route` or UI callers are **never** guessed by convention — they only appear when explicitly decorated with `@admin(...)`.
@@ -179,13 +180,13 @@ When properties are omitted on convention-discovered items:
 | `columns` | `list[str]` | `[]` | Preferred table column order for `TABLE`, or CSV template header columns for `IMPORT` |
 | `confirm` | `str \| None` | `None` | Inline amber confirmation prompt required before executing |
 | `danger` | `bool` | `False` | Renders the action/submit button in destructive red styling |
-| `auto_load` | `bool \| None` | `None` | Override automatic loading on tab open (`None` uses type default) |
+| `auto_load` | `bool \| None` | `None` | `False` keeps a `table`, `stats`, `chart`, `log` or `detail` panel from loading when its tab opens; `True` loads it although a parameter has no default. A `form`, `action`, `import` or `custom` panel never runs by itself, whatever this says |
 | `submit_label` | `str \| None` | `None` | Custom submit button text |
 | `hidden` | `bool` | `False` | Exclude from `/_lyn/admin` even if auto-discovery matches |
 
 ### `Admin.group(...)` & `Admin.register(...)`
 
-Configure group tab metadata and register plain Python functions/lambdas outside `.lynpy` files in `bootstrap.py`:
+Configure group tab metadata and register plain Python functions/lambdas outside `.lynpy` files in `app/bootstrap.py`:
 
 ```python
 from lyn import Admin
@@ -214,7 +215,7 @@ Admin.register(
 | `guard` | `Callable[[Request], bool] \| None` | `None` | Explicit access predicate (must return `True`) |
 | `ability` | `str \| None` | `None` | `Auth.can(ability)` gate required to access `/_lyn/admin` |
 | `authenticate` | `Callable[[str, str, Request], Any] \| None` | `None` | Custom login verifier returning user dict, `True`, or `None`/`False` |
-| `title` | `str` | `"Lyn Admin"` | Console brand title |
+| `title` | `str` | `"<name> Admin"`, or `"Lyn Admin"` when lyn.json has no `name` | Console brand title |
 | `built_in_login` | `bool` | `True` | Serve built-in login page (`False` redirects guests via `Auth.login_redirect()`) |
 | `require_login` | `bool \| None` | `None` | Force login in dev (`True`) or allow loopback without login (`False`); `None` auto-enables login when auth is configured |
 | `auto_discover` | `bool` | `True` | Enable convention discovery |
@@ -293,12 +294,14 @@ When an `Admin.TABLE` and an `Admin.IMPORT` share the same `group`, the table to
 
 ## 7. Built-in Login, Localhost Picker & Production Security
 
-`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (counted in `Cache` when that is a shared store; `10` attempts / `60s` from one address, `30` / 15 minutes on one account from all addresses), signed purpose-separated HttpOnly cookies, and a Sign Out button in the topbar.
+`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (counted in `Cache` when that is a shared store; `10` attempts / `60s` from one address, `20` / `300s` on one account from addresses that haven't signed in to it in the last 30 days), signed purpose-separated HttpOnly cookies, and a Sign Out button in the topbar.
 
 Credentials are verified automatically in this priority order:
 1. **Custom verifier**: `app.admin(authenticate=lambda email, password, req: ...)`
 2. **Environment credentials**: `LYN_ADMIN_PASSWORD_HASH` (or `LYN_ADMIN_PASSWORD`) + optional `LYN_ADMIN_EMAIL` / `LYN_ADMIN_USER` (defaults to `admin`)
 3. **Database `users` table (`Auth`)**: verifies email/username against `Auth.table_name()` and `Auth.password_column()` with constant-time dummy-hash protection. Without an `ability`, `guard` or `authenticate`, only administrators get in: an admin `role` (below), or the `admin` or `*` permission. Any other account gets `403`
+
+While the `users` table decides who gets in and the database can't be reached, the console is closed for everybody, you included: pages answer `403`, the API `503`, and the terminal or the log has the error. Start the database, or set `LYN_ADMIN_PASSWORD` to get in without it.
 
 A session lasts 24 hours and follows its login: for a database account, the row is read again on each request, so a changed role counts at once and a changed password or a deleted row ends the session. A changed `LYN_ADMIN_PASSWORD*` ends sessions made with the old one. The framework can't recheck an `authenticate=` login: call `Auth.revoke_user_sessions(user_id)` to end those.
 
@@ -348,7 +351,7 @@ Security guarantees enforced on every request:
 - Every `/_lyn/admin/api/*` call requires `X-Lyn-Admin: 1`, same-origin `Origin`/`Host`, and non-`cross-site` `Sec-Fetch-Site`.
 - Per-item `@admin(ability="...")` (or `@auth("...")`) hides unauthorized items from `/_lyn/admin/api/schema` and refuses direct `/_lyn/admin/api/invoke` calls with HTTP `403`.
 - Target functions' own `@auth`, `@permission`, and `@rate_limit` decorators are always enforced on invocation, on `Admin.register(...)` handlers too, and so is the app's `Config.rpc_guard` (except for `@route` endpoints).
-- Responses always include `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-origin`, and `Referrer-Policy: no-referrer`.
+- Responses always include `Cache-Control: no-store`, `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `Cross-Origin-Resource-Policy: same-origin`, and `Referrer-Policy: same-origin`.
 
 ---
 
@@ -364,6 +367,15 @@ Getting into the console isn't enough to use Access Control, or a support accoun
 - **The `admin.rbac` permission**: may see the tab and edit roles and groups, but only give, take away or edit permissions they hold themselves.
 
 Everybody else gets a `403` on that tab. The inspector shows a user's id, name, email and role, never the row's other columns.
+
+Looking at the tab changes nothing in your database: the tables of Access Control are made by the first role, group or permission that
+is saved (or by `Permissions.ensure_tables()`). A change is saved whole or not at all, and one to a role or group that doesn't exist is
+refused. So a seed makes the roles first, then gives them out:
+
+```python
+support = Permissions.create_role("Support", permissions=["tickets.*"])
+Permissions.create_user_group("Desk", role_ids=[support["id"]], member_ids=[7, 12])
+```
 
 ### 4 Ways Developers Define & Check Permission Objects
 
@@ -394,4 +406,4 @@ Permission Objects are automatically discovered across your `.lynpy` project and
    {<a href="/export">Export CSV</a> if is_allowed("tasks.export") else <span>Read-only</span>}
    ```
 
-Effective permissions for the active user are evaluated on the server during SSR and hydrated into `<meta name="lyn-permissions" content="[...]">` so reactive client-side re-renders and SPA navigations stay 100% consistent with server-side checks. Programmatic definitions (`Permissions.define()`), role/group seeding (`Permissions.create_role()`, `Permissions.create_user_group()`), OR expressions (`"tasks.edit|tasks.manage"`), and wildcards (`"*"`, `"tasks.*"`, `"billing:*"`) are all supported out of the box.
+Effective permissions for the active user are evaluated on the server during SSR and hydrated into `<meta name="lyn-permissions" content="[...]">` so reactive client-side re-renders and SPA navigations stay 100% consistent with server-side checks. Only pages whose browser code asks for a permission have it: the others don't look for the roles in the database. Programmatic definitions (`Permissions.define()`), role/group seeding (`Permissions.create_role()`, `Permissions.create_user_group()`), OR expressions (`"tasks.edit|tasks.manage"`), and wildcards (`"*"`, `"tasks.*"`, `"billing:*"`) are all supported out of the box.

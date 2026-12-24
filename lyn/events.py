@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from ._registered import source
+
 
 class Events:
     _listeners: dict[str, list[dict[str, Any]]] = {}
@@ -11,11 +13,11 @@ class Events:
     @classmethod
     def on(cls, event_name: str, fn: Callable[[Any], Any] | None = None) -> Any:
         if fn is not None:
-            cls._listeners.setdefault(str(event_name), []).append({"fn": fn, "once": False})
+            cls._listeners.setdefault(str(event_name), []).append({"fn": fn, "once": False, "source": source()})
             return fn
 
         def decorator(func: Callable[[Any], Any]) -> Callable[[Any], Any]:
-            cls._listeners.setdefault(str(event_name), []).append({"fn": func, "once": False})
+            cls._listeners.setdefault(str(event_name), []).append({"fn": func, "once": False, "source": source()})
             return func
 
         return decorator
@@ -23,11 +25,11 @@ class Events:
     @classmethod
     def once(cls, event_name: str, fn: Callable[[Any], Any] | None = None) -> Any:
         if fn is not None:
-            cls._listeners.setdefault(str(event_name), []).append({"fn": fn, "once": True})
+            cls._listeners.setdefault(str(event_name), []).append({"fn": fn, "once": True, "source": source()})
             return fn
 
         def decorator(func: Callable[[Any], Any]) -> Callable[[Any], Any]:
-            cls._listeners.setdefault(str(event_name), []).append({"fn": func, "once": True})
+            cls._listeners.setdefault(str(event_name), []).append({"fn": func, "once": True, "source": source()})
             return func
 
         return decorator

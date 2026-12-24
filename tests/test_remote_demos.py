@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import copy
-import glob
 import json
 import os
 import shutil
@@ -17,9 +15,10 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 from unittest.mock import patch
 
+from devtools_base import measure_demos, together
 from lyn import BrowserRuntime
 from lyn.ui import _demo_child
 from lyn.ui import studio as ui_studio
@@ -28,55 +27,6 @@ from lyn.ui.kit import UiError
 
 CARD = "def Card(title: str = 'x'):\n    return <article>{title}</article>\n"
 DEMO = "def Demo():\n    return <Card title=\"shown\" />\n"
-
-
-def together(*tasks: Callable[[], Any]) -> list[Any]:
-    """What each answers, or the error it raised, when all run at the same time."""
-    out: list[Any] = [None] * len(tasks)
-
-    def run(i: int) -> None:
-        try:
-            out[i] = tasks[i]()
-        except Exception as exc:
-            out[i] = exc
-
-    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(tasks))]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    return out
-
-
-def measure_demos(test: unittest.TestCase) -> None:
-    """Under coverage.py, measures the processes demos run in too. They get none of this one's environment and can't write,
-    so here they run without the system's sandbox and may write in their own folder; what the measuring wrote there is
-    taken out before the folder goes. (Without coverage.py, as in most of CI's jobs, demos run as they do for people.)"""
-    module = sys.modules.get("coverage")
-    running = module.Coverage.current() if module is not None and hasattr(module, "Coverage") else None
-    if running is None or "COVERAGE_PROCESS_CONFIG" not in os.environ:
-        return
-    env, rmtree = ui_studio._demo_env, shutil.rmtree
-    kept = os.path.dirname(os.path.abspath(running.config.data_file))
-
-    def demo_env(folder: str) -> dict[str, str]:
-        config = copy.copy(running.config)
-        config.data_file = os.path.join(folder, ".coverage")
-        return {**env(folder), "COVERAGE_PROCESS_CONFIG": config.serialize()}
-
-    def command(folder: str) -> list[str]:
-        ui = os.path.dirname(ui_studio.__file__)
-        code = "import sys; sys.path.insert(0, sys.argv[1]); import _demo_child as c; sys.path.pop(0); c.main(*sys.argv[2:], writes=True)"
-        return [sys.executable, "-I", "-B", "-c", code, ui, os.path.dirname(os.path.dirname(ui)), folder]
-
-    def remove(folder: str, **options: Any) -> None:
-        for file in glob.glob(os.path.join(glob.escape(folder), ".coverage.*")):
-            shutil.move(file, kept)
-        rmtree(folder, **options)
-
-    for change in (patch.object(ui_studio, "_demo_env", demo_env), patch.object(ui_studio, "_demo_command", command), patch.object(ui_studio.shutil, "rmtree", remove)):
-        change.start()
-        test.addCleanup(change.stop)
 
 
 class DemoCase(unittest.TestCase):
@@ -152,6 +102,7 @@ class RemoteDemoTest(DemoCase):
         page = ui_studio.render_remote_demo("Card", code, "def Demo():\n    return <Card />\n")
         self.assertNotRegex(page, r"<script[^>]*\bsrc=")
         self.assertIn("<script data-lyn-runtime>" + BrowserRuntime.asset_content("lyn.js")[:200], page)
+        self.assertIn("<script data-lyn-components>", page)
 
     def test_what_a_demo_may_not_do(self) -> None:
         secret = self.write(".env", "APP_KEY=abc")

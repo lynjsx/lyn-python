@@ -255,7 +255,8 @@ class Service:
         except ValueError:
             parsed = None
         if not isinstance(parsed, dict):
-            raise ServiceError(f"Service RPC failed (HTTP {status})", status=status)
+            # (a wrong address or a proxy's page: a fault on this side, whatever status it has; never the visitor's 404)
+            raise ServiceError(f"Lyn service '{service_name}' gave no JSON (HTTP {status})", status=max(status, 502) if status != 500 else 500)
         if not 200 <= status < 300 or parsed.get("ok") is False:
             message = parsed.get("error") or f"Service RPC failed (HTTP {status})"
             raise ServiceError(str(message), status=status, data=parsed.get("data"))

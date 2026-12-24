@@ -17,6 +17,20 @@ Db.connect(":memory:")
 Db.connect("data/app.sqlite3", wal=True, foreign_keys=True)
 ```
 
+### More than one database
+
+```python
+Db.register(lambda: Db.Connection(native=psycopg.connect(Env.require("REPORTS_URL"), connect_timeout=5)),
+            name="reports", dialect="postgres")
+
+Db.connection("reports").query("SELECT * FROM visits")
+with Db.as_default("reports"):           # in this block, and this thread or task alone
+    Db.table("visits").count()
+```
+
+`dialect` (`"sqlite"`, `"postgres"` or `"mysql"`) tells [Lyn Studio](studio-lsp-testing.md#several-database-connections) what a
+connection is before anything has opened it.
+
 ## PostgreSQL and MySQL
 
 ```python
@@ -88,7 +102,7 @@ Db.table("posts").where("id", 1).increment("views")
 ```
 
 An operator that isn't `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE`, `NOT LIKE`, `IN` or `NOT IN` raises `Db.Error`.
-`update()` and `delete()` refuse a query with a join, a limit or a group, which they would not honor.
+`update()` and `delete()` refuse a query with a join, a limit, an offset, a group or a having, which they would not honor.
 
 ## Transactions
 
@@ -107,6 +121,10 @@ A nested `transaction()` is a SAVEPOINT: if it raises, only its own writes roll 
 it is part of the outer transaction. `conn.in_transaction()` (or `Db.in_transaction()`) is
 true inside any `transaction()` block, and in a transaction begun with a raw `conn.execute("BEGIN")`, which runs
 until your own `COMMIT` or `ROLLBACK`.
+
+`conn.query(sql)` returns the rows of a statement, and saves what it writes, as in `INSERT ... RETURNING id`: outside a transaction at
+once, inside one with the rest. Of two columns with one name (`SELECT a.id, b.id`), SQLite's rows have the first and those of
+PostgreSQL and MySQL the last: give one another name with `AS`.
 
 `conn.after_commit(fn)` runs `fn` once the open transaction has committed (at once outside one), and never if it
 rolls back. Model broadcasts use it, so subscribers never refetch data that isn't committed yet.
@@ -268,5 +286,4 @@ lynpy make:crud Task --fields='title:string,done:bool,state:enum(open|closed)'  
 
 The page lists, searches, sorts, pages, creates, edits and deletes rows, and each of its functions has `@auth`
 (`--ability=NAME` asks for an ability, `--public` for nothing). Columns that look like a password, token or role are left
-out unless `--fields` names them. Whole numbers beyond 9007199254740991, which JavaScript would round, go to the browser as
-text, so Edit and Delete find the row they were clicked on.
+out unless `--fields` names them; those that a new row has to have are named in a comment of the page's save function.

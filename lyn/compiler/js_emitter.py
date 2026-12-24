@@ -17,6 +17,7 @@ from typing import Any
 from ..errors import CompileError
 from .analyzer import CALL_STATE_SLOTS, CallSpec, ComponentDef, FileAnalysis, FunctionDef, is_browser_pure_expr
 from .flow import Base, Cond, Formula, Leaf, Unset, f_decided, f_or, stored_names
+from .jsx_ast import parse_expression
 from .py_emitter import IslandPlan
 from .py_to_js import Place, PyToJs, js_local
 
@@ -136,7 +137,7 @@ class JsEmitter:
 
     def _parse(self, code: str, line: int) -> ast.expr:
         try:
-            tree = ast.parse(code, mode="eval")
+            tree = parse_expression(code)
         except SyntaxError as exc:  # (the Analyzer reports these first)
             raise CompileError(
                 exc.msg or "Python syntax error", file=self._file, line=max(1, int(line or 1)) + max(0, (exc.lineno or 1) - 1)
@@ -246,11 +247,24 @@ class JsEmitter:
         )
         trans._server_fns = set(self._server_fns)
         body = trans.emit_body(comp.ast_node.body, return_last=False)
+        body = self._emit_defaults(comp, trans) + body
         self._merge_usage(trans)
         return (
             f"(__pe.comps = __pe.comps || {{}})[{json.dumps(self._component_keys[comp.name])}] = "
             f"{{ name: {json.dumps(comp.name)}, render: (s, p) => {{ {body} }} }};"
         )
+
+    @staticmethod
+    def _emit_defaults(comp: ComponentDef, trans: PyToJs) -> str:
+        """The parameters the component reads and its tag left out get their defaults, as on the server."""
+        args = comp.ast_node.args
+        named = [*args.posonlyargs, *args.args]
+        pairs = [*zip(named[len(named) - len(args.defaults):], args.defaults), *zip(args.kwonlyargs, args.kw_defaults)]
+        given = {a.arg: node for a, node in pairs if node is not None and a.arg in trans.used_props}
+        js = {name: trans.emit_expr(node) for name, node in given.items()}
+        children = js.pop("children", None)
+        fields = ", ".join(f"{json.dumps(name)}: {value}" for name, value in js.items())
+        return (f"p = {{ {fields}, ...p }}; " if js else "") + (f"p = {{ ...p, children: p.children ?? {children} }}; " if children else "")
 
     @staticmethod
     def _computed_on_server(comp: ComponentDef, name: str) -> str:

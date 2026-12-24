@@ -13,7 +13,9 @@ to User Groups, and add users to User Groups directly from `/_lyn/admin` (or via
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -22,7 +24,10 @@ from typing import Any, Callable
 
 from .auth import Auth, _request_box, _request_permissions
 from ._dialects import id_column
+from ._masking import message
 from .db import Db
+
+log = logging.getLogger("lyn")
 
 _UNSET = object()
 _PERM_KEY_RE = re.compile(r"[a-z0-9][a-z0-9._:*-]{0,188}")
@@ -88,6 +93,22 @@ def permission(
 
 def _now_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _whole(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """A change of roles or groups happens as a whole or not at all, with the checks before it: two saves at once leave
+    the last one, and a refused one nothing."""
+
+    @functools.wraps(fn)
+    def run(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        cls.ensure_tables()  # (before: MySQL ends a transaction for it)
+        try:
+            with Db.connection().transaction(immediate=True):
+                return fn(cls, *args, **kwargs)
+        finally:
+            cls.clear_cache()
+
+    return run
 
 
 class Permissions:
@@ -246,12 +267,17 @@ class Permissions:
 
     @classmethod
     def has_tables(cls) -> bool:
-        if not Db.has_connection():
-            return False
+        """False as well when the database can't be reached: nobody has the permissions of a role that can't be read."""
         try:
-            return Db.has_table(cls.TABLE_ROLES) and Db.has_table(cls.TABLE_ROLE_PERMISSIONS)
-        except Exception:
+            return cls._tables_are_there()
+        except Exception as exc:
+            log.warning("The roles can't be read, so they give nobody a permission now: %s", message(exc))
             return False
+
+    @classmethod
+    def _tables_are_there(cls) -> bool:
+        """(Raises when the database can't be reached: "there are no roles" would be a wrong answer.)"""
+        return Db.has_connection() and Db.has_table(cls.TABLE_ROLES) and Db.has_table(cls.TABLE_ROLE_PERMISSIONS)
 
     @classmethod
     def ensure_tables(cls) -> None:
@@ -260,7 +286,7 @@ class Permissions:
             raise RuntimeError(
                 "No database connection configured. Connect a database via Db.connect() to manage roles and user groups."
             )
-        if cls._tables_ensured and cls.has_tables():
+        if cls._tables_ensured and cls._tables_are_there():
             return
 
         # The types are SQLite's, so tables of older versions stay the same. MySQL can't index TEXT or give it a default.
@@ -308,8 +334,10 @@ class Permissions:
                 UNIQUE(user_id, role_id)""",
         }
         for table, columns in tables.items():
-            conn.execute(f"CREATE TABLE IF NOT EXISTS {conn.quote_ident(table)} (\n                id {pk},{columns}\n            )")
-        cls._tables_ensured = True
+            # Looking first: PostgreSQL refuses even IF NOT EXISTS to an account that may not create tables
+            if not conn.has_table(table):
+                conn.execute(f"CREATE TABLE IF NOT EXISTS {conn.quote_ident(table)} (\n                id {pk},{columns}\n            )")
+        cls._tables_ensured = not conn.in_transaction()  # (a rollback takes them away again)
 
     # -------------------------------------------------------------------------
     # Static Discovery of Permission Objects Across a Lyn Python Project
@@ -468,7 +496,7 @@ class Permissions:
             )
 
         # 4. Custom DB-stored permission objects
-        if Db.has_connection() and Db.has_table(cls.TABLE_PERMISSIONS):
+        if cls.has_tables() and Db.has_table(cls.TABLE_PERMISSIONS):
             for row in Db.table(cls.TABLE_PERMISSIONS).order_by("perm_key", "asc").get():
                 k = cls.normalize_key(str(row.get("perm_key") or ""))
                 if not k:
@@ -490,6 +518,7 @@ class Permissions:
     # Admin CRUD: Permission Objects, Roles, User Groups, Members, Inspector
 
     @classmethod
+    @_whole
     def save_custom_permission(
         cls,
         key: str,
@@ -497,7 +526,6 @@ class Permissions:
         category: str = "",
         description: str = "",
     ) -> dict[str, Any]:
-        cls.ensure_tables()
         clean = cls.normalize_key(key)
         if not clean or not _PERM_KEY_RE.fullmatch(clean):
             raise ValueError(
@@ -537,23 +565,23 @@ class Permissions:
         }
 
     @classmethod
+    @_whole
     def delete_custom_permission(cls, key: str) -> bool:
-        cls.ensure_tables()
         clean = cls.normalize_key(key)
         if not clean:
             return False
         deleted = Db.table(cls.TABLE_PERMISSIONS).where("perm_key", clean).delete()
         Db.table(cls.TABLE_ROLE_PERMISSIONS).where("permission_key", clean).delete()
-        cls.clear_cache()
         return deleted > 0
 
     @classmethod
     def list_roles(cls) -> list[dict[str, Any]]:
-        if not Db.has_connection() or not cls.has_tables():
+        if not cls._tables_are_there():
             return []
         roles = Db.table(cls.TABLE_ROLES).order_by("name", "asc").get()
         rp_rows = Db.table(cls.TABLE_ROLE_PERMISSIONS).get()
         gr_rows = Db.table(cls.TABLE_GROUP_ROLES).get() if Db.has_table(cls.TABLE_GROUP_ROLES) else []
+        there = set(cls._that_exist(cls.TABLE_GROUPS, [int(gr["group_id"]) for gr in gr_rows]))
 
         perms_by_role: dict[int, list[str]] = {}
         for rp in rp_rows:
@@ -563,7 +591,8 @@ class Permissions:
         groups_by_role: dict[int, list[int]] = {}
         for gr in gr_rows:
             rid = int(gr["role_id"])
-            groups_by_role.setdefault(rid, []).append(int(gr["group_id"]))
+            if int(gr["group_id"]) in there:
+                groups_by_role.setdefault(rid, []).append(int(gr["group_id"]))
 
         out: list[dict[str, Any]] = []
         for r in roles:
@@ -594,6 +623,7 @@ class Permissions:
         return None
 
     @classmethod
+    @_whole
     def create_role(
         cls,
         name: str,
@@ -603,11 +633,10 @@ class Permissions:
         *,
         is_system: bool = False,
     ) -> dict[str, Any]:
-        cls.ensure_tables()
         clean_name = str(name).strip()
         if not clean_name:
             raise ValueError("Role name is required.")
-        clean_slug = cls._slugify(slug if slug and str(slug).strip() else clean_name)
+        clean_slug = cls._new_slug(cls.TABLE_ROLES, slug, clean_name)
         if Db.table(cls.TABLE_ROLES).where("slug", clean_slug).first() is not None:
             raise ValueError(f"Role slug '{clean_slug}' already exists.")
 
@@ -622,9 +651,11 @@ class Permissions:
                 }
             )
         )
+        # What an older version stored for this id when there was no such role
+        for table in (cls.TABLE_ROLE_PERMISSIONS, cls.TABLE_GROUP_ROLES, cls.TABLE_USER_ROLES):
+            Db.table(table).where("role_id", role_id).delete()
         if permissions:
             cls.set_role_permissions(role_id, permissions)
-        cls.clear_cache()
         return cls.get_role(role_id) or {
             "id": role_id,
             "slug": clean_slug,
@@ -634,6 +665,7 @@ class Permissions:
         }
 
     @classmethod
+    @_whole
     def update_role(
         cls,
         role_id: int,
@@ -642,7 +674,6 @@ class Permissions:
         permissions: list[str] | None = None,
         slug: str | None = None,
     ) -> dict[str, Any]:
-        cls.ensure_tables()
         rid = int(role_id)
         existing = Db.table(cls.TABLE_ROLES).where("id", rid).first()
         if existing is None:
@@ -664,29 +695,39 @@ class Permissions:
         Db.table(cls.TABLE_ROLES).where("id", rid).update(update)
         if permissions is not None:
             cls.set_role_permissions(rid, permissions)
-        cls.clear_cache()
         return cls.get_role(rid) or {}
 
     @classmethod
+    def _need_roles(cls, ids: list[int]) -> None:
+        """ValueError for a role that doesn't exist: the one that gets its id later would be given out unseen."""
+        for rid in ids:
+            if Db.table(cls.TABLE_ROLES).where("id", rid).lock_for_update().first() is None:
+                raise ValueError(f"Role #{rid} not found.")
+
+    @classmethod
+    def _need_group(cls, gid: int) -> None:
+        if Db.table(cls.TABLE_GROUPS).where("id", gid).lock_for_update().first() is None:
+            raise ValueError(f"User group #{gid} not found.")
+
+    @classmethod
+    @_whole
     def set_role_permissions(cls, role_id: int, permission_keys: list[str]) -> list[str]:
-        cls.ensure_tables()
         rid = int(role_id)
+        cls._need_roles([rid])
         clean = cls._normalize_list(list(permission_keys))
         Db.table(cls.TABLE_ROLE_PERMISSIONS).where("role_id", rid).delete()
         for k in clean:
             Db.table(cls.TABLE_ROLE_PERMISSIONS).insert({"role_id": rid, "permission_key": k})
-        cls.clear_cache()
         return clean
 
     @classmethod
+    @_whole
     def delete_role(cls, role_id: int) -> bool:
-        cls.ensure_tables()
         rid = int(role_id)
         Db.table(cls.TABLE_ROLE_PERMISSIONS).where("role_id", rid).delete()
         Db.table(cls.TABLE_GROUP_ROLES).where("role_id", rid).delete()
         Db.table(cls.TABLE_USER_ROLES).where("role_id", rid).delete()
         deleted = Db.table(cls.TABLE_ROLES).where("id", rid).delete()
-        cls.clear_cache()
         return deleted > 0
 
     @classmethod
@@ -710,22 +751,14 @@ class Permissions:
         out: list[dict[str, Any]] = []
         for g in groups:
             gid = int(g["id"])
-            rids = list(dict.fromkeys(role_ids_by_group.get(gid, [])))
+            rids = [rid for rid in dict.fromkeys(role_ids_by_group.get(gid, [])) if rid in roles_by_id]
             mids = list(dict.fromkeys(members_by_group.get(gid, [])))
             role_objs: list[dict[str, Any]] = []
             eff_perms: list[str] = []
             for rid in rids:
-                r = roles_by_id.get(rid)
-                if r is not None:
-                    role_objs.append(
-                        {
-                            "id": r["id"],
-                            "slug": r["slug"],
-                            "name": r["name"],
-                            "permissionCount": r["permissionCount"],
-                        }
-                    )
-                    eff_perms.extend(r["permissions"])
+                r = roles_by_id[rid]
+                role_objs.append({"id": r["id"], "slug": r["slug"], "name": r["name"], "permissionCount": r["permissionCount"]})
+                eff_perms.extend(r["permissions"])
             out.append(
                 {
                     "id": gid,
@@ -750,6 +783,7 @@ class Permissions:
         return None
 
     @classmethod
+    @_whole
     def create_user_group(
         cls,
         name: str,
@@ -758,11 +792,10 @@ class Permissions:
         role_ids: list[int | str] | None = None,
         member_ids: list[int | str] | None = None,
     ) -> dict[str, Any]:
-        cls.ensure_tables()
         clean_name = str(name).strip()
         if not clean_name:
             raise ValueError("User group name is required.")
-        clean_slug = cls._slugify(slug if slug and str(slug).strip() else clean_name)
+        clean_slug = cls._new_slug(cls.TABLE_GROUPS, slug, clean_name)
         if Db.table(cls.TABLE_GROUPS).where("slug", clean_slug).first() is not None:
             raise ValueError(f"User group slug '{clean_slug}' already exists.")
 
@@ -776,14 +809,16 @@ class Permissions:
                 }
             )
         )
+        for table in (cls.TABLE_GROUP_ROLES, cls.TABLE_GROUP_MEMBERS):  # (as for a role)
+            Db.table(table).where("group_id", gid).delete()
         if role_ids:
             cls.set_group_roles(gid, role_ids)
         if member_ids:
             cls.set_group_members(gid, member_ids)
-        cls.clear_cache()
         return cls.get_user_group(gid) or {"id": gid, "slug": clean_slug, "name": clean_name}
 
     @classmethod
+    @_whole
     def update_user_group(
         cls,
         group_id: int,
@@ -793,7 +828,6 @@ class Permissions:
         member_ids: list[int | str] | None = None,
         slug: str | None = None,
     ) -> dict[str, Any]:
-        cls.ensure_tables()
         gid = int(group_id)
         existing = Db.table(cls.TABLE_GROUPS).where("id", gid).first()
         if existing is None:
@@ -817,12 +851,11 @@ class Permissions:
             cls.set_group_roles(gid, role_ids)
         if member_ids is not None:
             cls.set_group_members(gid, member_ids)
-        cls.clear_cache()
         return cls.get_user_group(gid) or {}
 
     @classmethod
+    @_whole
     def set_group_roles(cls, group_id: int, role_ids: list[int | str]) -> list[int]:
-        cls.ensure_tables()
         gid = int(group_id)
         clean: list[int] = []
         for r in role_ids:
@@ -832,30 +865,31 @@ class Permissions:
                 continue
             if rv > 0 and rv not in clean:
                 clean.append(rv)
+        cls._need_group(gid)
+        cls._need_roles(clean)
         Db.table(cls.TABLE_GROUP_ROLES).where("group_id", gid).delete()
         for rid in clean:
             Db.table(cls.TABLE_GROUP_ROLES).insert({"group_id": gid, "role_id": rid})
-        cls.clear_cache()
         return clean
 
     @classmethod
+    @_whole
     def set_group_members(cls, group_id: int, member_ids: list[int | str]) -> list[str]:
-        cls.ensure_tables()
         gid = int(group_id)
         clean: list[str] = []
         for m in member_ids:
             val = str(m).strip()
             if val and val not in clean:
                 clean.append(val)
+        cls._need_group(gid)
         Db.table(cls.TABLE_GROUP_MEMBERS).where("group_id", gid).delete()
         for uid in clean:
             Db.table(cls.TABLE_GROUP_MEMBERS).insert({"group_id": gid, "user_id": uid})
-        cls.clear_cache()
         return clean
 
     @classmethod
+    @_whole
     def set_user_roles(cls, user_id: int | str, role_ids: list[int | str]) -> list[int]:
-        cls.ensure_tables()
         uid_str = str(user_id).strip()
         clean: list[int] = []
         for r in role_ids:
@@ -865,35 +899,26 @@ class Permissions:
                 continue
             if rv > 0 and rv not in clean:
                 clean.append(rv)
+        cls._need_roles(clean)
         Db.table(cls.TABLE_USER_ROLES).where("user_id", uid_str).delete()
         for rid in clean:
             Db.table(cls.TABLE_USER_ROLES).insert({"user_id": uid_str, "role_id": rid})
-        cls.clear_cache()
         return clean
 
     @classmethod
+    @_whole
     def delete_user_group(cls, group_id: int) -> bool:
-        cls.ensure_tables()
         gid = int(group_id)
         Db.table(cls.TABLE_GROUP_ROLES).where("group_id", gid).delete()
         Db.table(cls.TABLE_GROUP_MEMBERS).where("group_id", gid).delete()
         deleted = Db.table(cls.TABLE_GROUPS).where("id", gid).delete()
-        cls.clear_cache()
         return deleted > 0
 
     @classmethod
     def inspect_user(cls, user_id: int | str) -> dict[str, Any]:
-        """Inspects a user's User Groups, effective Roles (with source), and Effective Permissions."""
-        user: dict[str, Any] | None = None
-        if Db.has_connection() and Db.has_table(Auth.table_name()):
-            row = Db.table(Auth.table_name()).where(Auth.id_column(), user_id).first()
-            if row is not None:
-                user = dict(row)
-                user.pop(Auth.password_column(), None)
-                user.pop("password", None)
-                user.pop("password_hash", None)
-        if user is None:
-            user = {Auth.id_column(): user_id}
+        """Inspects a user's User Groups, effective Roles (with source), and Effective Permissions. (An id without a
+        row in the users table is inspected too: an app may keep its users elsewhere and give them groups here.)"""
+        user = Auth.account(user_id) or {Auth.id_column(): user_id}
 
         uid_str = str(user_id)
         groups: list[dict[str, Any]] = []
@@ -958,12 +983,14 @@ class Permissions:
                     int(r["group_id"])
                     for r in Db.table(cls.TABLE_GROUP_MEMBERS).where("user_id", uid_str).get()
                 ]
+                group_ids = cls._that_exist(cls.TABLE_GROUPS, group_ids)
                 if group_ids:
                     for gr in Db.table(cls.TABLE_GROUP_ROLES).where_in("group_id", group_ids).get():
                         role_ids.append(int(gr["role_id"]))
             if Db.has_table(cls.TABLE_USER_ROLES):
                 for ur in Db.table(cls.TABLE_USER_ROLES).where("user_id", uid_str).get():
                     role_ids.append(int(ur["role_id"]))
+        role_ids = cls._that_exist(cls.TABLE_ROLES, role_ids)
 
         if isinstance(role_slug, str) and role_slug.strip():
             row = Db.table(cls.TABLE_ROLES).where("slug", role_slug.strip().lower()).first()
@@ -971,6 +998,13 @@ class Permissions:
                 role_ids.append(int(row["id"]))
 
         return list(dict.fromkeys(role_ids))
+
+    @classmethod
+    def _that_exist(cls, table: str, ids: list[int]) -> list[int]:
+        """The ids that have a row. Older versions stored any id, and one that isn't listed gives nobody a permission."""
+        if not ids or not Db.has_table(table):
+            return []
+        return [int(r["id"]) for r in Db.table(table).where_in("id", list(dict.fromkeys(ids))).get()]
 
     @classmethod
     def _user_cache_key(cls, user: Any) -> str | None:
@@ -1045,6 +1079,20 @@ class Permissions:
         clean = re.sub(r"([a-z])([A-Z])", r"\1 \2", word)
         clean = clean.replace("_", " ").replace("-", " ")
         return " ".join(w.capitalize() for w in clean.split())
+
+    @classmethod
+    def _new_slug(cls, table: str, slug: str | None, name: str) -> str:
+        """The slug asked for, or one from the name. Names without a Latin letter or digit all give "custom": those
+        after the first are numbered, so that a second role in Japanese can be made."""
+        slug = str(slug or "").strip()
+        found = cls._slugify(slug or name)
+        if slug or found != "custom" or "custom" in name.lower():
+            return found
+        number = 1
+        while Db.table(table).where("slug", found).first() is not None:
+            number += 1
+            found = f"custom_{number}"
+        return found
 
     @staticmethod
     def _slugify(text: str) -> str:

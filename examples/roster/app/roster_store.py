@@ -10,7 +10,8 @@ from typing import Any
 
 from lyn.errors import RpcError
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# The project folder (this file is in app/)
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DAYS: list[dict[str, Any]] = [
     {"index": 0, "short": "Mon", "label": "Monday"},
     {"index": 1, "short": "Tue", "label": "Tuesday"},
@@ -53,7 +54,7 @@ class RosterStore:
         env_path = os.environ.get("ROSTER_DB_PATH")
         if env_path:
             return os.path.abspath(env_path)
-        return os.path.join(BASE_DIR, "data", "roster.sqlite")
+        return os.path.join(BASE_DIR, "database", "roster.sqlite")
 
     @classmethod
     def _connect(cls) -> sqlite3.Connection:

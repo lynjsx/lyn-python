@@ -5,21 +5,27 @@ LogDriver (dev), and stdlib smtplib SmtpDriver (with STARTTLS / SSL / AUTH).
 from __future__ import annotations
 
 import base64
+import contextlib
 import ipaddress
 import json
+import logging
 import re
 import smtplib
 import ssl
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr
 from typing import Any, TextIO
 from urllib.parse import quote, urlencode
 
-from . import _http
+from . import _http, _masking
+from .activity_store import ActivityStore
 from .env import Env
 from .queue import JobContext, Queue, builtin_job
+
+log = logging.getLogger("lyn.mail")
 
 
 def _is_loopback(host: str) -> bool:
@@ -34,6 +40,14 @@ def _is_loopback(host: str) -> bool:
 # One address, alone or after a name: `a@b.c`, `Ann <a@b.c>`, `"Doe, Ann" <a@b.c>`.
 _ADDR = r"[^\s,;:<>()\[\]\"\\@]+@(?:[^\s,;:<>()\[\]\"\\@]+|\[[0-9A-Za-z:.]+\])"
 _ONE_ADDRESS_RE = re.compile(rf'{_ADDR}|(?:"(?:[^"\\\r\n]|\\[^\r\n])*" *|[^",;:<>()@\\\r\n]*)<{_ADDR}>')
+
+
+_IN_A_LIST_RE = re.compile(r'(?:"(?:[^"\\]|\\.)*"|[^",])+')
+
+
+def _addresses(value: Any) -> list[str]:
+    """The addresses of a header such as `Cc: "Doe, Ann" <a@b.c>, d@e.f`."""
+    return [_one_address(item) for item in _IN_A_LIST_RE.findall(str(value)) if item.strip()]
 
 
 def _one_address(value: Any) -> str:
@@ -52,6 +66,11 @@ class Message:
     html: str | None = None
     text: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
+
+    # (not a field) The headers of the message a driver built from this one, for Studio's list: made again, they would be others
+    handed_over = None
+    # (not a field either) What the mail server said about each recipient it didn't take, while it took the others
+    refused = None
 
 
 class ArrayDriver:
@@ -121,6 +140,7 @@ class SmtpDriver:
             em.set_content(msg.html, subtype="html")
         else:
             em.set_content(msg.text or "")
+        msg.handed_over = [(k, str(v)) for k, v in em.items()]
 
         wants_auth = bool(self._username and self._password)
         encrypted = self._use_ssl or self._use_tls
@@ -130,17 +150,33 @@ class SmtpDriver:
             )
 
         if self._use_ssl:
-            smtp_cm = smtplib.SMTP_SSL(self._host, self._port, timeout=self._timeout, context=self._ssl_context)
+            smtp: smtplib.SMTP = smtplib.SMTP_SSL(self._host, self._port, timeout=self._timeout, context=self._ssl_context)
         else:
-            smtp_cm = smtplib.SMTP(self._host, self._port, timeout=self._timeout)
-        with smtp_cm as smtp:
+            smtp = smtplib.SMTP(self._host, self._port, timeout=self._timeout)
+        try:
             if self._use_tls and not self._use_ssl:
                 # Raises SMTPNotSupportedError if the server doesn't offer STARTTLS: never falls back to plain text.
                 smtp.starttls(context=self._ssl_context)
             if wants_auth:
                 smtp.login(self._username, self._password)
-            smtp.send_message(em)
+            refused = smtp.send_message(em)
+        finally:
+            # What the server says to the goodbye changes nothing: a message it took would be sent again
+            with contextlib.suppress(smtplib.SMTPException, OSError):
+                smtp.quit()
+            smtp.close()
+        # (when it takes none of them, send_message() raises)
+        msg.refused = {
+            str(address): f"{code} {text.decode('utf-8', 'replace') if isinstance(text, bytes) else text}"
+            for address, (code, text) in (refused or {}).items()
+        } or None
+        if msg.refused:
+            log.warning("The mail server refused %d of the recipients of a mail; the others get it: %s", len(msg.refused), _masking.message(_said(msg.refused)))
         return True
+
+
+def _said(refused: dict[str, str]) -> str:
+    return "refused " + ", ".join(f"{address} ({text})" for address, text in refused.items())
 
 
 class HttpApiDriver:
@@ -181,37 +217,51 @@ class HttpApiDriver:
         return True
 
     def request_for(self, msg: Message) -> tuple[dict[str, str], str]:
-        """The headers and the body of the request that sends `msg`."""
+        """The headers and the body of the request that sends `msg`. The recipients and the address for answers among
+        the message's headers go where each service has them: as plain headers they would do nothing."""
         to = list(msg.to) if isinstance(msg.to, (list, tuple)) else [msg.to]
+        given = {str(k).lower(): v for k, v in msg.headers.items()}
+        cc, bcc, reply_to = (_addresses(given.get(name) or "") for name in _OWN_FIELDS)
+        others = {k: str(v) for k, v in msg.headers.items() if str(k).lower() not in _OWN_FIELDS}
         if self.provider == "mailgun":
-            form = [("from", msg.from_addr), *(("to", a) for a in to), ("subject", msg.subject)]
+            form = [("from", msg.from_addr), *(("to", a) for a in to), *(("cc", a) for a in cc), *(("bcc", a) for a in bcc)]
+            form += [("subject", msg.subject)]
             form += [(k, v) for k, v in (("html", msg.html), ("text", msg.text)) if v is not None]
-            form += [(f"h:{k}", str(v)) for k, v in msg.headers.items()]
+            form += [("h:Reply-To", ", ".join(reply_to))] if reply_to else []
+            form += [(f"h:{k}", v) for k, v in others.items()]
             auth = base64.b64encode(f"api:{self._api_key}".encode("utf-8")).decode("ascii")
             return {"authorization": f"Basic {auth}", "content-type": "application/x-www-form-urlencoded"}, urlencode(form)
         if self.provider == "postmark":
             data: dict[str, Any] = {
                 "From": msg.from_addr,
                 "To": ", ".join(to),
+                "Cc": ", ".join(cc) or None,
+                "Bcc": ", ".join(bcc) or None,
+                "ReplyTo": ", ".join(reply_to) or None,
                 "Subject": msg.subject,
                 "HtmlBody": msg.html,
                 "TextBody": msg.text,
-                "Headers": [{"Name": k, "Value": str(v)} for k, v in msg.headers.items()] or None,
+                "Headers": [{"Name": k, "Value": v} for k, v in others.items()] or None,
             }
             headers = {"x-postmark-server-token": self._api_key, "accept": "application/json"}
         else:
             data = {
                 "from": msg.from_addr,
                 "to": to,
+                "cc": cc or None,
+                "bcc": bcc or None,
+                "reply_to": reply_to or None,
                 "subject": msg.subject,
                 "html": msg.html,
                 "text": msg.text,
-                "headers": {k: str(v) for k, v in msg.headers.items()} or None,
+                "headers": others or None,
             }
             headers = {"authorization": f"Bearer {self._api_key}"}
         body = json.dumps({k: v for k, v in data.items() if v is not None})
         return {**headers, "content-type": "application/json"}, body
 
+
+_OWN_FIELDS = ("cc", "bcc", "reply-to")
 
 QUEUE_JOB = "lyn:mail"
 
@@ -225,6 +275,7 @@ class Mail:
 
     default_from: str | None = None
     _driver: Any = None
+    _faked = False
 
     @staticmethod
     def address(name: str | None, email: str) -> str:
@@ -247,11 +298,13 @@ class Mail:
     @classmethod
     def use(cls, drv: Any) -> None:
         cls._driver = drv
+        cls._faked = False
 
     @classmethod
     def fake(cls) -> ArrayDriver:
         drv = ArrayDriver()
         cls._driver = drv
+        cls._faked = True
         return drv
 
     @classmethod
@@ -266,8 +319,29 @@ class Mail:
         headers: dict[str, str] | None = None,
     ) -> Message:
         msg = cls._message(to=to, subject=subject, html=html, text=text, from_addr=from_addr, headers=headers)
-        cls.driver().deliver(msg)
+        drv = cls.driver()
+        kept = None if cls._faked else ActivityStore.keeping()  # Studio's list, in development
+        if kept is None:
+            drv.deliver(msg)
+            return msg
+        at = time.time()
+        try:
+            answer = drv.deliver(msg)
+        except Exception as exc:
+            kept.add_mail(msg, cls._transport(drv), "failed", at, exc)
+            raise
+        if answer is False:
+            kept.add_mail(msg, cls._transport(drv), "failed", at, "")
+        else:
+            kept.add_mail(msg, cls._transport(drv), "logged" if isinstance(drv, (ArrayDriver, LogDriver)) else "sent", at, _said(msg.refused) if msg.refused else None)
         return msg
+
+    @staticmethod
+    def _transport(drv: Any) -> str:
+        """What a driver is called in Studio: never its host, user or key."""
+        if type(drv) is HttpApiDriver:
+            return drv.provider
+        return {ArrayDriver: "memory", LogDriver: "log", SmtpDriver: "smtp"}.get(type(drv), type(drv).__name__)
 
     @classmethod
     def queue(
@@ -293,13 +367,22 @@ class Mail:
         for value in (subject, *(headers or {}), *(headers or {}).values()):
             if re.search(r"[\r\n\x00]", str(value)):
                 raise ValueError("A mail subject or header holds a line break or NUL")
+        recipients = [_one_address(a) for a in to] if isinstance(to, (list, tuple)) else _one_address(to)
+        others: dict[str, str] = {}
+        for name, value in (headers or {}).items():
+            if str(name).lower() in ("from", "subject"):
+                raise ValueError(f"A mail's {name} isn't one of its headers=: pass {'from_addr' if str(name).lower() == 'from' else 'subject'}=")
+            if str(name).lower() == "to":  # more recipients
+                recipients = [*(recipients if isinstance(recipients, list) else [recipients]), *_addresses(value)]
+            else:
+                others[name] = value
         return Message(
-            to=[_one_address(a) for a in to] if isinstance(to, (list, tuple)) else _one_address(to),
+            to=recipients,
             from_addr=_one_address(from_addr or Mail.default_from or "noreply@localhost"),
             subject=str(subject),
             html=None if html is None else str(html),
             text=text,
-            headers=dict(headers or {}),
+            headers=others,
         )
 
     @classmethod
@@ -345,6 +428,7 @@ class Mail:
     @classmethod
     def reset(cls) -> None:
         cls._driver = None
+        cls._faked = False
         cls.default_from = None
 
 

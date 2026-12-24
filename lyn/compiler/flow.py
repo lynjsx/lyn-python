@@ -27,7 +27,7 @@ from functools import lru_cache
 from typing import Any, Callable, Iterator, Union
 
 from ..errors import CompileError
-from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode
+from .jsx_ast import ComponentNode, ElementNode, ExprNode, FragmentNode, parse_expression
 
 # --- formulas over decisions and conditions on state -----------------------------------------------------------------
 
@@ -363,7 +363,7 @@ class Reader:
         key = (code, line)
         if key not in self._parsed:
             try:
-                tree = ast.parse(code, mode="eval")
+                tree = parse_expression(code)
                 ast.increment_lineno(tree, max(0, int(line or 1) - 1))
                 self._parsed[key] = tree.body
             except SyntaxError:

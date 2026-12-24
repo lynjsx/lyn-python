@@ -2,15 +2,15 @@
 
 // Form fields in blocks, on a page the framework rendered (tests/test_typed_before.py): what a visitor typed or chose
 // before the page's scripts ran, in a block (block-…) and in a condition inside another one (nested-…). The blocks take
-// the server's elements over. The same rules as lyn-php's tests/js/typed-before.js, which runs them in jsdom too.
-//   node typed_before.js <case> <pages.json> <runtime/dist>
+// the server's elements over. The same rules as lyn-php's tests/js/typed-before.js.
+//   node typed_before.js <case> <pages.json> <runtime/dist> [jsdom]      in the small DOM, or in jsdom
 
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { installBrowser, settle } = require('./fake-browser.js');
+const settle = () => new Promise((done) => setTimeout(done, 5));
 
-const [name, pagesFile, dist] = process.argv.slice(2);
+const [name, pagesFile, dist, dom] = process.argv.slice(2);
 const pages = JSON.parse(fs.readFileSync(pagesFile, 'utf8'));
 const runtime = path.join(path.resolve(dist), 'lyn.js');
 
@@ -36,21 +36,46 @@ async function open(before = () => {}, edit = {}) {
     }
     return tag + JSON.stringify(carried) + end;
   });
-  const b = installBrowser(pages, '/');
+  const b = dom === 'jsdom' ? browser(pages['/'].body) : require('./fake-browser.js').installBrowser(pages, '/');
   const $ = (id) => {
-    const el = global.document.querySelector('[id="' + id + '"]');
+    const el = b.document.querySelector('[id="' + id + '"]');
     assert.ok(el, 'on the page: ' + id);
     return el;
   };
   before($);
   const served = BOTH.map((block) => $(block + '-text'));
-  b.start(runtime);
+  await b.start(runtime);
   await settle();
   BOTH.forEach((block, i) => assert.strictEqual($(block + '-text'), served[i], 'the server\'s own fields: ' + block));
-  const S = global.document.querySelector('[data-pe-id]').__peState;
+  const S = b.document.querySelector('[data-pe-id]').__peState;
   assert.ok(S, 'the page has started');
-  return { $, S, errors: b.errors };
+  return { $, S, errors: b.errors, win: b.win };
 }
+
+/** The page in jsdom, by a browser's rules for form fields. Its scripts run when start() says so. */
+function browser(html) {
+  const { JSDOM, VirtualConsole } = require('jsdom');
+  const errors = [], scripts = [];
+  const say = new VirtualConsole();
+  for (const type of ['jsdomError', 'error', 'warn']) say.on(type, (...all) => errors.push(all.map(String).join(' ')));
+  const page = html.replace(/<script(?![^>]*\btype="application)([^>]*)>([\s\S]*?)<\/script>/g, (all, attrs, code) => {
+    const src = /src="[^"]*\/([a-z]+\.js)/.exec(attrs);
+    scripts.push(src ? fs.readFileSync(path.join(path.resolve(dist), src[1]), 'utf8') : code);
+    return '';
+  });
+  const win = new JSDOM(page, { url: 'http://localhost/', runScripts: 'outside-only', virtualConsole: say }).window;
+  Object.assign(win, { matchMedia: () => ({ matches: false, addEventListener() {} }), scrollTo() {}, fetch: async () => ({ ok: false, status: 404, text: async () => '' }) });
+  win.addEventListener('lyn:error', (ev) => errors.push(String(ev.detail.error || ev.detail)));
+  return {
+    win, errors, document: win.document,
+    async start() {
+      for (const code of scripts) win.eval(code);
+      if (win.document.readyState === 'loading') await new Promise((done) => win.document.addEventListener('DOMContentLoaded', done));
+    },
+  };
+}
+
+const fire = (p, id, type) => p.$(id).dispatchEvent(dom === 'jsdom' ? new p.win.Event(type, { bubbles: true }) : { type });
 
 const values = ($, block, of) => Object.fromEntries(Object.keys(of).map((id) => [id, $(block + '-' + id).value]));
 const checked = ($, ids) => ids.filter((id) => $(id).checked);
@@ -71,6 +96,76 @@ function choose($) {
 }
 
 const cases = {
+  // The rules the small DOM shares with a browser
+  async inputs() {
+    let p = { errors: [] };
+    if (dom === 'jsdom') p = await open();
+    else require('./fake-dom.js').install('');
+    const { document } = p.win || global;
+    const input = (attributes, parent) => {
+      const el = document.createElement('input');
+      for (const [key, value] of Object.entries(attributes)) el.setAttribute(key, value);
+      if (parent) parent.appendChild(el);
+      return el;
+    };
+    const text = input({ value: 'a' });
+    text.setAttribute('value', 'b');
+    assert.deepStrictEqual([text.type, text.name, text.value, text.cloneNode(false).value], ['text', '', 'b', 'b']);
+    const twin = text.cloneNode(false);
+    twin.setAttribute('value', 'z');
+    assert.strictEqual(twin.value, 'z');
+    text.value = 'x\r\ny';
+    text.setAttribute('value', 'c');
+    assert.deepStrictEqual([text.value, text.defaultValue, text.cloneNode(false).value], ['xy', 'c', 'xy'], 'once set, the attribute is only the default');
+    text.defaultValue = 'd';
+    assert.strictEqual(text.getAttribute('value'), 'd');
+    const box = input({ type: 'CheckBox', checked: '' });
+    assert.deepStrictEqual([box.type, box.value, box.checked], ['checkbox', 'on', true]);
+    const copy = box.cloneNode(false);
+    copy.removeAttribute('checked');
+    assert.strictEqual(copy.checked, false, 'a copy of an untouched one is untouched');
+    box.checked = false;
+    assert.deepStrictEqual([box.checked, box.defaultChecked, box.cloneNode(false).checked], [false, true, false]);
+    box.defaultChecked = false;
+    assert.strictEqual(box.hasAttribute('checked'), false);
+    box.defaultChecked = true;
+    assert.deepStrictEqual([box.hasAttribute('checked'), box.checked], [true, false]);
+    box.value = 'v';
+    assert.strictEqual(box.getAttribute('value'), 'v');
+    const hidden = input({ type: 'hidden', value: 'a' });
+    hidden.value = 'b';
+    assert.strictEqual(hidden.defaultValue, 'b');
+    const page = document.createElement('div');
+    const [one, two] = [0, 1].map(() => page.appendChild(document.createElement('form')));
+    const [a, b, c, other] = [[one, 'r'], [one, 'r'], [two, 'r'], [one, 's']].map(([form, group]) => input({ type: 'radio', name: group }, form));
+    for (const el of [c, other, a, b]) el.checked = true;
+    assert.deepStrictEqual([a, b, c, other].map((el) => el.checked), [false, true, true, true], 'one of a name in each form');
+    return p;
+  },
+
+  // <select value={...}>: before the scripts it shows what the server marked, then what the state has (jsdom only)
+  async selects() {
+    const ids = ['plain', 'block', 'nested'];
+    const shown = ($, id) => ids.map((block) => $(block + '-' + id).value);
+    const p = await open(($) => {
+      for (const [id, value] of Object.entries({ pick: 'a', size: '1', word: 'saved', choose: '' })) assert.deepStrictEqual(shown($, id), Array(3).fill(value), id);
+      for (const el of $('plain-pick').options) assert.strictEqual(el.defaultSelected, el.value === 'a');
+      assert.deepStrictEqual([...$('fixed').selectedOptions].map((el) => el.value), ['x', 'z & "y"']);
+      assert.deepStrictEqual([$('text').value, $('none').value, $('grouped').value], ['b', '1', '2']);
+      assert.ok(!$('text').hasAttribute('value'));
+    });
+    for (const [id, value] of Object.entries({ pick: 'a', size: '1', word: 'saved', choose: '' })) assert.deepStrictEqual(shown(p.$, id), Array(3).fill(value), id + ' once the scripts ran');
+    p.$('nested-pick').value = 'c';
+    fire(p, 'nested-pick', 'change');
+    await settle();
+    assert.strictEqual(p.S.pick, 'c');
+    assert.deepStrictEqual(shown(p.$, 'pick'), ['c', 'c', 'c']);
+    Object.assign(p.S, { text: 'other', num: 7, none: 'a', zero: 1 });
+    await settle();
+    assert.deepStrictEqual(['size', 'word', 'choose'].map((id) => shown(p.$, id)), [['2', '2', '2'], ['other', 'other', 'other'], ['a', 'a', 'a']]);
+    return p;
+  },
+
   async untouched() {
     const p = await open();
     for (const n of [0, 1]) { // the first render, and another
@@ -120,7 +215,7 @@ const cases = {
     });
     assert.deepStrictEqual(values(p.$, 'plain', TYPED), TYPED, 'kept');
     assert.deepStrictEqual(choices(p.$, 'plain'), ['c'], 'kept');
-    p.$('plain-text').dispatchEvent({ type: 'input' });
+    fire(p, 'plain-text', 'input');
     assert.strictEqual(p.S.text, 'typed');
     await settle();
     assert.deepStrictEqual(values(p.$, 'plain', SAVED), { ...SAVED, text: 'typed', search: 'typed', hidden: 'typed', area: 'typed' }, 'the next update shows the state');
@@ -130,9 +225,9 @@ const cases = {
 
   async reported() {
     const p = await open(type);
-    p.$('nested-text').dispatchEvent({ type: 'input' }); // (typing on: the event says what the field shows)
+    fire(p, 'nested-text', 'input'); // (typing on: the event says what the field shows)
     assert.strictEqual(p.S.text, 'typed');
-    p.$('nested-number').dispatchEvent({ type: 'input' });
+    fire(p, 'nested-number', 'input');
     assert.strictEqual(p.S.num, 7);
     await settle();
     for (const block of BOTH) {
@@ -147,7 +242,7 @@ const cases = {
     for (const block of BOTH) assert.deepStrictEqual(choices(p.$, block), ['off', 'c'], block + ': kept');
     assert.deepStrictEqual(checked(p.$, ROWS), ['row-2'], 'a group over the rows of a list');
     assert.deepStrictEqual(checked(p.$, ['both-block', 'both-nested']), ['both-block'], 'a group over two blocks');
-    p.$('nested-on').dispatchEvent({ type: 'change' });
+    fire(p, 'nested-on', 'change');
     assert.strictEqual(p.S.yes, false, 'the first handler sees what was chosen before');
     await settle();
     for (const block of BOTH) assert.deepStrictEqual(choices(p.$, block), ['a'], block + ': the next render shows the state');

@@ -1,63 +1,197 @@
-"""Built-in Developer Management UI at `/_lyn/studio` (auto-enabled in dev / `lynpy serve`).
+"""Lyn Studio at `/_lyn/studio` (development only; auto-enabled by `lynpy serve`).
 
-Shares the unified Lyn Studio layout: topbar, collapsible left sidebar, dark/light theme,
-Overview + Environment (secrets with their middle hidden), Routes & RPC Playground, the component graph (Components), Live Hub Monitor, Jobs & Queue,
-live Request Profiler, `lynpy check` Compiler Diagnostics, and the UI Kit (built-in components,
-Online Explorer, bundle export/install).
+The page is lyn/devui/studio.html, the same file in every Lyn port; this module serves it and answers its API, the
+contract in docs/studio-api.md: Overview (summary, .env with the middle of secrets hidden, cache), Routes & RPC
+(pages, endpoints, server functions, microservices, RPC playground), the component graph, Auth & Middleware
+(impersonation, route matrix, global stack, built-ins), Database (tables, guarded SQL Runner, migrations, queue),
+UI & Generator (UI kit, online explorer, CRUD generator, bundle export/install), the request & SQL profiler and
+`lynpy check` diagnostics.
+
+Guards (never weaker than lyn-php's): the Host must be a loopback name, an IP or an allowed name (DNS rebinding);
+other sites are refused (Sec-Fetch-Site, Origin); only a loopback peer reached directly (no reverse proxy headers),
+or an explicit guard that returns True, gets in. Every API call carries `X-Lyn-Studio: 1` (stricter than the
+contract, which asks it only of calls that change something), and every mutation is a same-origin POST.
+
+Differences from the contract, all stricter: `Origin: null` is refused; a refused request (wrong Host, another
+site, a stranger) gets `404 Not Found`, as if there were no Studio, instead of a 403 with the reason (H-01; the
+reason is logged); and the remote demo page (`ui/remote/demo`) is sandboxed (CSP `sandbox`), so code from GitHub
+runs in an opaque origin.
 """
 
 from __future__ import annotations
 
+import datetime as _dt
+import decimal
+import html
+import ipaddress
 import json
+import logging
+import math
 import os
-import platform
 import re
 import threading
-from datetime import datetime
-from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+import time
+import uuid
+from typing import Any, Callable
+from urllib.parse import quote, quote_plus, urlsplit
 
-from ._net import host_name, is_local_host, is_local_visitor
-from .env import Env
+from . import _masking
+from ._masking import is_secret_name, message
+from .activity_store import ActivityStore
+from ._sql_columns import UNKNOWN, placeholders
+from .db import QueryLog
+from ._net import host_name, is_local_visitor, is_loopback, remote_header
+from .env import MASK, Env
 from .http.request import Request
 from .http.response import Response
-from .queue import Queue
-from .runtime.live_hub import LiveHub
-from .studio_database import DATABASE_JS, database_payload, migrate_response, table_response
-from .ui.studio import UI_CSS, UI_JS, UiStudioApi, demo_response
-from .version import VERSION
+from .port_info import read_ui_file
 
-SECRET_ENV_RE = re.compile(
-    r"(?:SECRET|TOKEN|PASS|PWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|URL|URI|SALT|SIGNATURE|CERT|COOKIE|SESSION)",
-    re.IGNORECASE,
-)
-# The component graph view: one file every Lyn port carries, byte for byte
-GRAPH_JS = (Path(__file__).parent / "studio-graph.js").read_text(encoding="utf-8")
+SECRET_COLUMN_RE = re.compile(r"passw|secret|token|api_?key|salt|otp", re.IGNORECASE)
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 ENV_PREFIXES = ("LYN_", "PYTHON", "FLASK_", "DJANGO_", "FASTAPI_", "UVICORN_", "PORT", "HOST")
+HOSTS_ENV = "LYN_STUDIO_HOSTS"
+HEADER = "x-lyn-studio"
+PREFIX = "/_lyn/studio"
+log = logging.getLogger("lyn.studio")
+
+
+def _now_hms() -> str:
+    return _dt.datetime.now().strftime("%H:%M:%S")
+
+
+# JavaScript reads a bigger integer as another one
+_MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def json_safe(value: Any, depth: int = 0) -> Any:
+    """A value JSON can carry and the page can show: bytes as their size, dates, decimals, integers beyond 2^53 and
+    infinities as text, deep or long values cut."""
+    if depth > 6:
+        return "…"
+    if isinstance(value, int) and not isinstance(value, bool) and abs(value) > _MAX_SAFE_INTEGER:
+        return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value if len(value) <= 1024 else value[:1024] + "…"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"({len(bytes(value))} bytes)"
+    if isinstance(value, (_dt.date, _dt.time, decimal.Decimal, uuid.UUID)):
+        return str(value)
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for i, (k, v) in enumerate(value.items()):
+            if i >= 100:
+                out["…"] = f"({len(value) - 100} more)"
+                break
+            out[str(k)] = json_safe(v, depth + 1)
+        return out
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+        return [json_safe(v, depth + 1) for v in items[:100]] + ([f"({len(items) - 100} more)"] if len(items) > 100 else [])
+    return type(value).__name__
+
+
+def shown_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A database row for Studio: secrets in it (password hashes, tokens) are hidden, it shows data, not credentials."""
+    return {k: (MASK if v is not None and SECRET_COLUMN_RE.search(str(k)) else json_safe(v)) for k, v in row.items()}
+
+
+# --- The request & SQL profiler -----------------------------------------------------------------------------------
 
 
 class RequestProfiler:
-    MAX_ENTRIES = 100
+    """The last requests, in this process's memory: params, headers, route, user, response, SQL with timings.
+
+    Sensitive headers (Cookie, Authorization, ...) and values under sensitive keys (password, token, ...) are
+    redacted before they are kept, in the address as well as in the body; so are SQL bindings that go to a sensitive
+    column, look like a password hash, or repeat a value redacted from the request. Of a body without keys to go by
+    (text, a JSON body that was cut off) only the size is kept.
+    """
+
+    MAX_ENTRIES = 80
+    MAX_SQL = 100_000
+    # The fields of a page, and what a JSON text that can't be parsed says
+    _FIELD_RE = re.compile(r'''(?P<before>\bname="(?P<name>[^"<>]*)"[^<>]*?\s(?:value|content)=")[^"]+''')
+    _FIELD_AFTER_RE = re.compile(r'''(?P<before>\s(?:value|content)=")[^"<>]*(?P<after>"[^<>]*?\sname="(?P<name>[^"<>]*)")''')
+    _JSON_VALUE_RE = re.compile(r'''(?P<before>"(?P<name>[^"\\]*(?:\\.[^"\\]*)*)"\s*:\s*)(?:"[^"\\]*(?:\\.[^"\\]*)*"?|[^\s,}\]"\[{]+)''', re.DOTALL)
+    _JSON_LIST_RE = re.compile(r'''"(?P<name>[^"\\]*(?:\\.[^"\\]*)*)"\s*:\s*[\[{]''', re.DOTALL)
 
     def __init__(self) -> None:
         self._entries: list[dict[str, Any]] = []
         self._lock = threading.Lock()
+        self._last_compile: dict[str, Any] | None = None
 
+    # (kept for code that called the old, smaller profiler)
     def record(self, *, method: str, path: str, status: int, duration_ms: float) -> None:
+        req = Request.build(method=method, path=path)
+        self.record_request(req, None, duration_ms, status=status)
+
+    def record_request(
+        self,
+        req: Request,
+        res: Response | None,
+        duration_ms: float,
+        *,
+        status: int | None = None,
+        queries: list[dict[str, Any]] | None = None,
+        route: dict[str, Any] | None = None,
+        error: str | None = None,
+        user: Any = None,
+        impersonating: bool = False,
+        param_names: Callable[[str], list[str] | None] | None = None,
+    ) -> None:
+        secrets_seen: set[str] = set()
+        route = json_safe(route) or {}
+        self._collect(dict(req.query), secrets_seen)
+        self._collect(route.get("params"), secrets_seen)
+        path = self._scrub(req.path, secrets_seen)
+        status = int(res.status if res is not None else (status or 500))
+        body = self._body(req, secrets_seen)
+        rpc = None
+        if isinstance(body, dict) and ("fn" in body or "batch" in body):
+            body = self._redact_rpc(body, secrets_seen, param_names)
+            rpc = body
+        queries = queries if queries is not None else QueryLog()
+        total_sql = queries.total_ms if isinstance(queries, QueryLog) else sum(float(q.get("durationMs") or 0) for q in queries)
+        res_headers = self._redact_headers(dict(res.headers), secrets_seen) if res is not None else {}
+        size = 0
+        preview: Any = None
+        if res is not None and not getattr(res, "is_stream", False):
+            raw = res.body_bytes
+            size = len(raw)
+            preview = self._preview(raw, res.headers.get("content-type", ""), secrets_seen)
+        entry = {
+            "id": os.urandom(4).hex(),
+            "time": _now_hms(),
+            "timestamp": time.time(),
+            "method": req.method,
+            "uri": path + ("?" + self._scrub(_masking.fields(req.query_string), secrets_seen) if req.query_string else ""),
+            "path": path,
+            "ip": req.remote_ip,
+            "status": status,
+            "durationMs": round(float(duration_ms), 2),
+            "memoryMb": _peak_memory_mb(),
+            "route": {**route, "params": self._sanitize(route.get("params") or {})} if route else None,
+            "params": {
+                "query": self._sanitize(dict(req.query)),
+                "route": self._sanitize(route.get("params") or {}),
+                "body": body,
+                "rpc": rpc,
+            },
+            "headers": self._redact_headers(dict(req.headers), secrets_seen),
+            "context": {"user": self._user_summary(user), "isImpersonating": bool(impersonating), "values": {}},
+            "response": {"status": status, "size": size, "headers": res_headers, "preview": preview},
+            "queryCount": queries.total if isinstance(queries, QueryLog) else len(queries),
+            "totalSqlMs": round(total_sql, 2),
+            "queries": [self._redact_query(q, secrets_seen) for q in queries[: QueryLog.KEPT]],
+            "error": message(self._scrub(error, secrets_seen)) if error else error,
+        }
         with self._lock:
-            self._entries.insert(
-                0,
-                {
-                    "time": datetime.now().strftime("%H:%M:%S"),
-                    "method": str(method),
-                    "path": str(path),
-                    "status": int(status),
-                    "durationMs": round(float(duration_ms), 2),
-                },
-            )
-            while len(self._entries) > self.MAX_ENTRIES:
-                self._entries.pop()
+            self._entries.insert(0, entry)
+            del self._entries[self.MAX_ENTRIES :]
 
     def entries(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -67,585 +201,492 @@ class RequestProfiler:
         with self._lock:
             self._entries.clear()
 
+    def record_compile(self, duration_ms: float, compiled_files: int, total_files: int) -> None:
+        self._last_compile = {
+            "durationMs": round(float(duration_ms), 2),
+            "compiledFiles": int(compiled_files),
+            "totalFiles": int(total_files),
+            "time": _now_hms(),
+            "timestamp": time.time(),
+        }
 
-# Studio's Environment view script: a secret arrives with its middle hidden; its full value is fetched only for
-# Unmask or Copy (a secret set only in the process environment is never sent to the page, so it has neither).
-ENV_JS = """
-let envShown = [];
-function envRowsFrom(env) {
-  envShown = Array.isArray(env)
-    ? env.map(e => ({ key: e.key, value: e.value, masked: !!e.masked, fromFile: !!e.fromFile, full: e.masked ? null : e.value, open: false }))
-    : Object.entries(env || {}).map(([key, value]) => ({ key, value, masked: false, fromFile: false, full: value, open: false }));
-  return envShown;
-}
-async function envFull(e) {
-  if (e.full !== null) return e.full;
-  const res = await api('env/reveal', { method: 'POST', body: JSON.stringify({ key: e.key }) });
-  if (typeof res.value !== 'string') throw new Error(res.error || 'Could not read the value');
-  e.full = res.value;
-  return e.full;
-}
-window.toggleEnv = async (i) => {
-  const e = envShown[i];
-  const val = document.getElementById('env-val-' + i);
-  const eye = document.getElementById('env-eye-' + i);
-  if (!e || !val || !eye) return;
-  try {
-    e.open = !e.open;
-    val.textContent = e.open ? await envFull(e) : e.value;
-    eye.textContent = e.open ? 'Mask' : 'Unmask';
-  } catch (err) {
-    e.open = false;
-    eye.textContent = 'Unmask';
-    val.textContent = e.value + ' (' + err.message + ')';
-  }
-};
-function copyText(text) {
-  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
-  const area = document.createElement('textarea');
-  area.value = text;
-  area.setAttribute('readonly', '');
-  area.style.position = 'fixed';
-  area.style.opacity = '0';
-  document.body.appendChild(area);
-  area.select();
-  const ok = document.execCommand('copy');
-  area.remove();
-  return ok ? Promise.resolve() : Promise.reject(new Error('Copy is blocked by the browser'));
-}
-window.copyEnv = async (i) => {
-  const e = envShown[i];
-  const btn = document.getElementById('env-copy-' + i);
-  if (!e || !btn) return;
-  try {
-    await copyText(await envFull(e));
-    btn.textContent = 'Copied';
-  } catch (err) {
-    btn.textContent = 'Copy failed';
-    btn.title = err.message;
-  }
-  setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
-};
-function envActions(e, i) {
-  if (e.masked && !e.fromFile) return '<span class="muted" title="Set in the process environment, not a .env file">process env</span>';
-  return (e.masked ? `<button class="btn sec sm" id="env-eye-${i}" onclick="toggleEnv(${i})">Unmask</button> ` : '')
-    + `<button class="btn sec sm" id="env-copy-${i}" onclick="copyEnv(${i})">Copy</button>`;
-}
-function renderEnvTable(list) {
-  const rows = list.map((e, i) => `<tr>
-      <td><code>${esc(e.key)}</code></td>
-      <td><code id="env-val-${i}" class="env-val">${esc(e.value)}</code></td>
-      <td class="env-actions">${envActions(e, i)}</td></tr>`).join('')
-    || '<tr><td colspan="3" class="muted">No .env values loaded with Env.load, and no matching environment variables set.</td></tr>';
-  setMain(`<h1>Environment Variables (the middle of secrets is hidden) <button class="btn sec" onclick="renderOverview('env')">Refresh</button></h1>
-    <div class="card"><div class="card-head"><span>.env files &amp; Runtime ENV</span><span>${list.length} entries</span></div>
-    <table><thead><tr><th>Key</th><th>Value</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`);
-}
-"""
+    def last_compile(self) -> dict[str, Any] | None:
+        return self._last_compile
+
+    # -- redaction --
+
+    @classmethod
+    def _sanitize(cls, value: Any, depth: int = 0) -> Any:
+        if depth > 6:
+            return "…"
+        if isinstance(value, dict):
+            out: dict[str, Any] = {}
+            for i, (k, v) in enumerate(value.items()):
+                if i >= 100:
+                    out["…"] = f"({len(value) - 100} more)"
+                    break
+                out[str(k)] = MASK if is_secret_name(str(k)) else cls._sanitize(v, depth + 1)
+            return out
+        if isinstance(value, (list, tuple)):
+            return [cls._sanitize(v, depth + 1) for v in list(value)[:100]]
+        return json_safe(_masking.field(value) if isinstance(value, str) else value, depth)
+
+    @classmethod
+    def _collect(cls, value: Any, found: set[str], key: str | None = None, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(value, dict):
+            for k, v in value.items():
+                cls._collect(v, found, key if key is not None and is_secret_name(key) else str(k), depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for v in value:
+                cls._collect(v, found, key, depth + 1)
+        elif key is not None and is_secret_name(key) and value and isinstance(value, (str, int, float)):
+            # (a number too: SQL binds it, and an answer repeats it)
+            found.add(str(value))
+
+    def _body(self, req: Request, found: set[str]) -> Any:
+        raw = req.body or b""
+        if not raw.strip():
+            return None
+        ctype = req.header("content-type").lower()
+        text = raw.decode("utf-8", "replace")
+        if "json" in ctype or text.lstrip().startswith(("{", "[")):
+            try:
+                data = json.loads(text)
+            except (ValueError, RecursionError):
+                data = None
+            if isinstance(data, (dict, list)):
+                self._collect(data, found)
+                return self._sanitize(data)
+            ctype = ("application/json" if data is not None else "malformed JSON") if "json" in ctype else ctype
+        if "application/x-www-form-urlencoded" in ctype:
+            from urllib.parse import parse_qsl
+
+            form = dict(parse_qsl(text, keep_blank_values=True))
+            self._collect(form, found)
+            return self._sanitize(form)
+        # Nothing here says which part of it is a password
+        kind = "multipart" if "multipart/form-data" in ctype else ctype.split(";")[0].strip()
+        return f"({kind or 'untyped'} body, {len(raw)} bytes)"
+
+    def _redact_rpc(self, payload: dict[str, Any], found: set[str], names_of: Any) -> dict[str, Any]:
+        if isinstance(payload.get("batch"), list):
+            payload["batch"] = [self._redact_rpc(c, found, names_of) if isinstance(c, dict) else c for c in payload["batch"]]
+            return payload
+        fn, args = payload.get("fn"), payload.get("args")
+        if not isinstance(fn, str):
+            return payload
+        names = names_of(fn) if names_of is not None else None
+        if isinstance(args, list):
+            for i, value in enumerate(args):
+                # A function that isn't known can't be matched by name: keep nothing that could be a secret
+                name = None if names is None else (names[i] if i < len(names) else (names[-1] if names else None))
+                if (names is None and value is not None) or (name is not None and is_secret_name(name)):
+                    self._collect({"secret": value}, found)
+                    args[i] = MASK
+        elif isinstance(args, dict):
+            for k, v in list(args.items()):
+                if is_secret_name(k):
+                    args[k] = MASK
+        return payload
+
+    @classmethod
+    def _redact_headers(cls, headers: dict[str, str], found: set[str]) -> dict[str, str]:
+        return {k: cls._scrub(_masking.header(k, v), found) for k, v in headers.items()}
+
+    @staticmethod
+    def _scrub(text: str, found: set[str]) -> str:
+        """`text` without the secrets seen in the request (not ones too short to be told from ordinary text), as they are and as
+        an address, JSON or a page writes them, and without the passwords in addresses."""
+        forms: set[str] = set()
+        for secret in found:
+            if len(secret) >= 4:
+                forms.update((secret, quote(secret, safe=""), quote_plus(secret), json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1], html.escape(secret)))
+        for form in sorted(forms, key=len, reverse=True):
+            text = text.replace(form, MASK)
+        return _masking.addresses(text)
+
+    @classmethod
+    def _scrub_value(cls, value: Any, found: set[str]) -> Any:
+        if isinstance(value, str):
+            return _masking.tokens(cls._scrub(value, found))
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return MASK if len(str(value)) >= 4 and str(value) in found else value
+        if isinstance(value, dict):
+            return {cls._scrub(k, found): cls._scrub_value(v, found) for k, v in value.items()}
+        return [cls._scrub_value(v, found) for v in value] if isinstance(value, list) else value
+
+    def _redact_query(self, q: dict[str, Any], found: set[str]) -> dict[str, Any]:
+        sql = str(q.get("sql") or "")
+        bindings = list(q.get("bindings") or [])
+        hidden: dict[int, bool] = {}  # (thousands of values can have the same columns)
+        out = []
+        for value, place in zip(bindings, placeholders(sql, len(bindings))):
+            columns = place.columns
+            if id(columns) not in hidden:
+                hidden[id(columns)] = any(is_secret_name(c) for c in columns)
+            sensitive = hidden[id(columns)]
+            if not sensitive and isinstance(value, (str, bytes, bytearray, memoryview)):
+                # The column isn't known: keep nothing that could be a secret
+                sensitive = UNKNOWN in columns or (isinstance(value, str) and (self._was_seen(value, found) or _masking.tokens(value) != value or _masking.holds_secret(value)))
+            elif not sensitive and isinstance(value, (int, float)):
+                sensitive = str(value) in found
+            out.append(MASK if sensitive else json_safe(value))
+        shown = _masking.secrets(self._scrub(sql, found), sql=True)
+        if len(shown) > self.MAX_SQL:
+            shown = f"{shown[: self.MAX_SQL]}… (cut at {self.MAX_SQL:,} characters)"
+        return {**q, "sql": shown, "bindings": out}
+
+    @staticmethod
+    def _was_seen(value: str, found: set[str]) -> bool:
+        # (of a long one only the start was recorded)
+        return value in found or (len(value) == QueryLog.LONGEST_VALUE and any(s.startswith(value) for s in found))
+
+    @classmethod
+    def _preview(cls, raw: bytes, ctype: str, found: set[str]) -> Any:
+        if not raw:
+            return None
+        text = raw.decode("utf-8", "replace")
+        is_json = "json" in ctype.lower()
+        if is_json or text.lstrip()[:1] in ("{", "["):
+            try:
+                return cls._scrub_value(cls._sanitize(json.loads(text)), found)
+            except (ValueError, RecursionError):
+                if is_json:
+                    return f"(malformed JSON, {len(raw)} bytes)"  # nothing in it can be masked by name
+        text = cls._scrub(text, found)  # before the cut, which could leave half a secret
+        text = cls._redact_text(text[:8192])
+        return text if len(text) <= 512 else text[:512] + "…"
+
+    @classmethod
+    def _redact_text(cls, text: str) -> str:
+        """A text that isn't parsed, without the values of secret names: JSON that breaks off, a form or a query, the fields and
+        metas of a page; and without tokens and password hashes."""
+
+        def hide(m: re.Match[str]) -> str:
+            return m["before"] + MASK + (m.groupdict().get("after") or "") if is_secret_name(html.unescape(m["name"])) else m[0]
+
+        text = cls._JSON_VALUE_RE.sub(hide, text)
+        for opened in cls._JSON_LIST_RE.finditer(text):
+            if opened["name"] == "args" or is_secret_name(opened["name"]):  # where it ends isn't known, and arguments go by position
+                text = text[: opened.end()] + MASK
+                break
+        text = cls._FIELD_AFTER_RE.sub(hide, cls._FIELD_RE.sub(hide, text))
+        return _masking.tokens(_masking.fields(text))
+
+    @staticmethod
+    def _user_summary(user: Any) -> dict[str, Any] | None:
+        if not isinstance(user, dict):
+            return None
+        user = with_id(user)
+        return {k: json_safe(user[k]) for k in ("id", "name", "fullName", "email", "role", "status") if k in user}
+
+
+def with_id(user: dict[str, Any]) -> dict[str, Any]:
+    """A user with its key as `id`, whatever the table calls it (Auth.configure(id_column=...)): Studio's page finds the
+    account in its list by it, and impersonation/start takes it."""
+    from .auth import Auth
+
+    return {**user, "id": "?" if Auth.id_of(user) is None else Auth.id_of(user)}
+
+
+def _peak_memory_mb() -> float | None:
+    try:
+        import resource
+        import sys
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return round(peak / (1048576 if sys.platform == "darwin" else 1024), 2)
+    except Exception:
+        return None
+
+
+# --- Studio ---------------------------------------------------------------------------------------------------------
+
+
+class StudioError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _err(message: str, status: int, headers: dict[str, str] | None = None) -> Response:
+    return Response.json({"error": message}, status=status, headers={"cache-control": "no-store", **(headers or {})})
+
+
+def _is_ip(name: str) -> bool:
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+def _origin_host(origin: str) -> str | None:
+    try:
+        parts = urlsplit(origin)
+        if not parts.hostname:
+            return None
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError:
+        return None
+    host = parts.hostname.lower()
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _normalize_host(host: str, origin: str) -> str:
+    if re.search(r":\d+$", host) and not host.startswith("["):
+        return host
+    if host.startswith("[") and re.search(r"\]:\d+$", host):
+        return host
+    scheme = urlsplit(origin).scheme.lower()
+    return f"{host}:{443 if scheme == 'https' else 80}"
 
 
 class Studio:
-    def __init__(self, project: Any, profiler: RequestProfiler) -> None:
+    def __init__(
+        self,
+        project: Any,
+        profiler: RequestProfiler,
+        *,
+        guard: Callable[[Request], Any] | None = None,
+        allowed_hosts: list[str] | tuple[str, ...] = (),
+    ) -> None:
         self._project = project
         self._profiler = profiler
-        self._ui = UiStudioApi(project)
+        self.guard = guard
+        self.allowed_hosts = [str(h) for h in allowed_hosts]
+
+    # -- guards --
+
+    def _allowed_host_names(self) -> list[str]:
+        names: list[str] = []
+        raw: list[str] = [*self.allowed_hosts, *self._project.config.studio_hosts]
+        for listed in (Env.get(HOSTS_ENV), os.environ.get(HOSTS_ENV)):
+            if isinstance(listed, str):
+                raw.extend(listed.split(","))
+        for h in raw:
+            name = host_name(h) if str(h).strip() else None
+            if name and name not in names:
+                names.append(name)
+        return names
+
+    def _host_error(self, req: Request) -> Response | None:
+        allowed = self._allowed_host_names()
+        if self.guard is not None and not allowed:
+            return None
+        raw = req.header("host")
+        if not raw.strip():
+            return None  # every browser sends Host, so a request without one isn't a rebinding page
+        name = host_name(raw)
+        if name is not None and name in allowed:
+            return None
+        if name is not None and self.guard is None and (name in LOOPBACK_HOSTS or name.endswith(".localhost") or _is_ip(name)):
+            return None
+        shown = name or raw.strip()
+        return _err(
+            f"Lyn Studio doesn't answer to the host name '{shown}': only to localhost, *.localhost, IP addresses and the "
+            "names you allow, so that a page on another site can't reach it through DNS rebinding. To open Studio at "
+            f"this name, add {HOSTS_ENV}={shown} to .env (or \"studio_hosts\" in lyn.json).",
+            403,
+        )
+
+    @staticmethod
+    def _cross_origin_error(req: Request) -> Response | None:
+        origin = req.header("origin").strip()
+        if not origin:
+            return None
+        if origin == "null":
+            # An opaque origin (a sandboxed frame such as the remote demo, a file: page): stricter than the contract,
+            # which lets it through
+            return _err("Requests from an opaque origin (Origin: null) are not allowed", 403)
+        host = req.header("host").strip().lower()
+        origin_host = _origin_host(origin)
+        if origin_host is None or not host or origin_host != _normalize_host(host, origin):
+            return _err("Cross-origin requests to Lyn Studio are not allowed", 403)
+        return None
+
+    def refusal(self, req: Request) -> Response | None:
+        """Why a request to Studio (or the hot reloader) is refused, as the contract words it (403): a Host DNS
+        rebinding could use, another site (Sec-Fetch-Site: cross-site, or an Origin that isn't this host), or a peer
+        that isn't this machine. None when it may come in."""
+        refused = self._host_error(req)
+        if refused is not None:
+            return refused
+        if req.header("sec-fetch-site").strip().lower() not in ("", "same-origin", "same-site", "none"):
+            return _err("Lyn dev tools do not answer requests from other sites. Open the URL directly.", 403)
+        refused = self._cross_origin_error(req)
+        if refused is not None:
+            return refused
+        if self.guard is not None:
+            # Only True lets a request in: a guard returning a user must not open Studio, which runs SQL
+            return None if self.guard(req) is True else _err("Forbidden", 403)
+        if not is_local_visitor(req):
+            forwarded = remote_header(req.headers, through_server=req.through_server)
+            why = f" (this request came through a proxy or tunnel, {forwarded})" if forwarded and is_loopback(req.remote_ip) else ""
+            return _err(f"Lyn Studio is restricted to localhost unless an explicit guard is configured{why}", 403)
+        return None
+
+    def refuse_request(self, req: Request) -> Response | None:
+        """The answer to a refused request: 404 Not Found, as if there were no Studio (H-01), where the contract has a
+        403 with the reason. A page on another site, or a stranger, learns nothing, not even that Studio runs here;
+        the reason goes to the server's log instead. Studio's own page never gets this answer."""
+        refused = self.refusal(req)
+        if refused is None:
+            return None
+        log.warning("Lyn Studio refused %s %s: %s", req.method, req.path, json.loads(refused.body_string)["error"])
+        return Response.text("Not Found", status=404, headers={"cache-control": "no-store"})
 
     def allows(self, req: Request) -> bool:
-        """Studio answers only this machine: a visitor at this computer (see is_local_visitor), and a loopback (or
-        listed) Host.
+        return self.refuse_request(req) is None
 
-        The Host check stops DNS rebinding: a page on evil.example whose name now points at 127.0.0.1.
-        """
-        cfg = self._project.config
-        if not is_local_visitor(req):
-            return False
-        host = req.header("host").strip().lower()
-        if not host:
-            return True
-        if not is_local_host(host) and host_name(host) not in {h.strip().lower() for h in cfg.studio_hosts}:
-            return False
-        # Another site's page (a cross-site Origin or Sec-Fetch-Site) never reaches Studio, even with a loopback Host.
+    def _studio_call_error(self, req: Request) -> Response | None:
+        if req.header(HEADER) != "1":
+            return _err("Missing X-Lyn-Studio header", 403)
         site = req.header("sec-fetch-site").strip().lower()
         if site and site not in ("same-origin", "none"):
-            return False
-        origin = req.header("origin").strip().lower()
-        if origin:
-            if origin == "null" or urlsplit(origin).netloc != host:
-                return False
-        return True
+            return _err("Cross-site requests to Lyn Studio are not allowed", 403)
+        return self._cross_origin_error(req)
+
+    def _mutation_error(self, req: Request) -> Response | None:
+        if req.method != "POST":
+            return _err("Method Not Allowed", 405, {"allow": "POST"})
+        refused = self._studio_call_error(req)
+        if refused is not None:
+            return refused
+        if req.body.strip() and not req.is_json:
+            return _err("Studio requires application/json", 415)
+        return None
+
+    def _frame_error(self, req: Request) -> Response | None:
+        if req.header("sec-fetch-site").strip().lower() != "same-origin":
+            return Response.text(
+                "Lyn Studio only shows this page inside Studio itself (it needs a browser that sends "
+                "Sec-Fetch-Site: same-origin).",
+                status=403,
+                headers={"cache-control": "no-store"},
+            )
+        return self._cross_origin_error(req)
+
+    # -- dispatch --
 
     def handle(self, req: Request) -> Response:
-        if not self.allows(req):
-            return Response.text("Not Found", status=404)
+        refused = self.refuse_request(req)
+        if refused is not None:
+            return refused
+        ActivityStore(self._project.config.cache_path).renew()  # Studio is in use: mails and runs are kept for it
         base = self._project.config.studio_path.rstrip("/")
         sub = req.path[len(base) :] if req.path.startswith(base) else req.path
-        if not sub:
-            sub = "/"
-        if sub.startswith("/api/"):
-            # A custom header forces a CORS preflight, which other sites can't pass: no cross-site calls.
-            if req.header("x-lyn-studio") != "1":
-                return Response.json({"ok": False, "error": "Missing X-Lyn-Studio header"}, status=403)
-            if req.method == "POST" and not req.is_json:
-                return Response.json({"ok": False, "error": "Studio requires application/json"}, status=415)
-
-        if req.method == "GET" and sub.startswith("/demo/"):
-            # Serves only HTML a Studio POST rendered; the token is random and expires.
-            return demo_response(sub[len("/demo/") :])
-        if sub.startswith("/api/ui/"):
-            res = self._ui.handle(req, sub)
-            if res is not None:
-                return res
-        if req.method == "GET" and sub == "/":
+        if sub in ("", "/"):
+            if req.method not in ("GET", "HEAD"):
+                return _err("Method Not Allowed", 405, {"allow": "GET, HEAD"})
             return Response.html(
-                self._render_html(base),
+                "" if req.method == "HEAD" else self.render_html(),
                 headers={
                     "cache-control": "no-store",
+                    "x-content-type-options": "nosniff",
                     "x-frame-options": "DENY",
                     "content-security-policy": "frame-ancestors 'none'",
                     "referrer-policy": "no-referrer",
                 },
             )
-        if req.method == "GET" and sub == "/api/overview":
-            return Response.json(self._overview_payload())
-        if sub == "/api/env/reveal":
-            # A secret's full value: a POST from Studio's own page only (the header and same-site checks above)
-            if req.method != "POST":
-                return Response.json({"ok": False, "error": "Use POST"}, status=405, headers={"allow": "POST"})
-            return self._env_reveal(req)
-        if req.method == "GET" and sub == "/api/routes":
-            return Response.json(self._routes_payload())
-        if req.method == "GET" and sub == "/api/graph":
-            return Response.json(self._project.graph())
-        if req.method == "GET" and sub == "/api/live":
-            return Response.json(self._live_payload())
-        if req.method == "POST" and sub == "/api/live/notify":
-            data = req.json if isinstance(req.json, dict) else {}
-            ch = str(data.get("channel", "")).strip()
-            if not ch:
-                return Response.json({"ok": False, "error": "Channel required"}, status=400)
-            ev = LiveHub.notify(ch, data.get("payload"))
-            return Response.json({"ok": True, "event": ev.to_dict()})
-        if req.method == "GET" and sub == "/api/diagnostics":
-            return Response.json(self._diagnostics_payload())
-        if req.method == "GET" and sub == "/api/profiler":
-            return Response.json({"entries": self._profiler.entries()})
-        if req.method == "POST" and sub == "/api/profiler/clear":
-            self._profiler.clear()
-            return Response.json({"ok": True})
-        if req.method == "GET" and sub == "/api/database":
-            return Response.json(database_payload(self._project.config.root))
-        if req.method == "GET" and sub == "/api/database/table":
-            page = req.query.get("page", "1")
-            return table_response(
-                req.query.get("connection", ""), req.query.get("table", ""), int(page) if page.isascii() and page.isdigit() else 1
-            )
-        if req.method == "POST" and sub == "/api/database/migrate":
-            return migrate_response(self._project.config.root)
-        if req.method == "GET" and sub == "/api/queue":
-            return Response.json(Queue.stats())
-        return Response.json({"ok": False, "error": "Studio endpoint not found"}, status=404)
+        if sub.startswith("/api/"):
+            return self._api(sub[len("/api/") :], req)
+        return Response.text("Not Found", status=404)
 
-    def _redacted_env(self) -> dict[str, str]:
-        out: dict[str, str] = {}
-        for k in sorted(os.environ.keys()):
-            if not (k.startswith(ENV_PREFIXES) or k == "APP_ENV"):
-                continue
-            val = os.environ.get(k, "")
-            out[k] = "•••••••• (redacted)" if SECRET_ENV_RE.search(k) else val
-        return out
+    READ = "read"
+    CALL = "call"
+    MUTATION = "mutation"
+    FRAME = "frame"
 
-    def _env_rows(self) -> list[dict[str, Any]]:
-        """Studio's Environment view: the LYN_ / PYTHON / ... process variables plus every value loaded from a .env
-        file by Env.load. A secret arrives with its middle hidden (`sk_l••••••••3f9a`) and `masked` set; its full
-        value is only sent when asked for, through env/reveal, and only for a value from a .env file."""
-        rows: dict[str, str] = {}
-        for k in sorted(os.environ.keys()):
-            if k.startswith(ENV_PREFIXES) or k == "APP_ENV":
-                rows[k] = os.environ.get(k, "")
-        for k in Env.loaded_keys():
-            rows[k] = Env.loaded(k) or ""
-        out: list[dict[str, Any]] = []
-        for k in sorted(rows):
-            val = rows[k]
-            secret = bool(SECRET_ENV_RE.search(k))
-            shown = (Env.mask_middle(val) if val else "•••••••• (redacted)") if secret else val
-            out.append({"key": k, "value": shown, "masked": secret, "fromFile": Env.loaded(k) is not None})
-        return out
+    def _actions(self) -> dict[str, tuple[str, Callable[[Request], Any]]]:
+        from .studio_api import StudioApi
 
-    def _env_reveal(self, req: Request) -> Response:
-        data = req.json if isinstance(req.json, dict) else {}
-        key = data.get("key")
-        value = Env.loaded(key) if isinstance(key, str) and key else None
-        if value is None:
-            return Response.json({"ok": False, "error": "Unknown .env variable"}, status=404, headers={"cache-control": "no-store"})
-        return Response.json({"key": key, "value": value}, headers={"cache-control": "no-store"})
-
-    def _overview_payload(self) -> dict[str, Any]:
-        comps = list(self._project.components.values())
-        interactive = sum(1 for c in comps if c["def"].is_interactive)
+        api = StudioApi(self._project, self._profiler)
+        R, C, M, F = self.READ, self.CALL, self.MUTATION, self.FRAME
         return {
-            "framework": "lyn-python",
-            "version": VERSION,
-            "pythonVersion": platform.python_version(),
-            "root": self._project.config.root,
-            "navigation": self._project.config.navigation,
-            "hotReload": self._project.config.hot_reload,
-            "rpcPath": self._project.config.rpc_path,
-            "livePath": self._project.config.live_path,
-            "filesCount": len(self._project.compiled_files),
-            "componentsCount": len(comps),
-            "interactiveComponentsCount": interactive,
-            "staticComponentsCount": len(comps) - interactive,
-            "pagesCount": len(self._project.page_routes),
-            "endpointsCount": len(self._project.endpoint_routes),
-            "serverFunctionsCount": len(self._project.server_registry.names()),
-            "liveChannelsCount": len(LiveHub.channel_patterns()),
-            "liveCursor": LiveHub.cursor(),
-            "env": self._env_rows(),
+            "overview": (R, api.overview),
+            "routes": (R, api.routes),
+            "graph": (R, api.graph),
+            "services": (R, api.services),
+            "middlewares": (R, api.middlewares),
+            "impersonation": (R, api.impersonation),
+            "impersonation/start": (M, api.impersonation_start),
+            "impersonation/stop": (M, api.impersonation_stop),
+            "env/reveal": (M, api.env_reveal),
+            "db/tables": (R, api.db_tables),
+            "db/rows": (R, api.db_rows),
+            "db/query": (M, api.db_query),
+            "migrations": (R, api.migrations),
+            "migrations/run": (M, api.migrations_run),
+            "migrations/rollback": (M, api.migrations_rollback),
+            "queue": (R, api.queue),
+            "queue/work": (M, api.queue_work),
+            "queue/retry": (M, api.queue_retry),
+            "queue/forget": (M, api.queue_forget),
+            "db/connections": (R, api.db_connections),
+            "live": (C, api.live),
+            "live/send": (M, api.live_send),
+            "schedules": (R, api.schedules),
+            "schedules/run": (M, api.schedules_run),
+            "mail": (C, api.mail),
+            "mail/message": (C, api.mail_message),
+            "mail/clear": (M, api.mail_clear),
+            "cache": (R, api.cache),
+            "cache/forget": (M, api.cache_forget),
+            "cache/flush": (M, api.cache_flush),
+            "profiler": (R, api.profiler),
+            "profiler/clear": (M, api.profiler_clear),
+            "ui/catalog": (R, api.ui_catalog),
+            # These fetch code from GitHub (and the demo runs it): never for a request another page can send
+            "ui/remote": (C, api.ui_remote),
+            "ui/remote/preview": (C, api.ui_remote_preview),
+            "ui/remote/demo": (F, api.ui_remote_demo),
+            "ui/remote/install": (M, api.ui_remote_install),
+            "ui/add": (M, api.ui_add),
+            "ui/crud": (M, api.ui_crud),
+            "ui/export": (M, api.ui_export),
+            "ui/install": (M, api.ui_install),
+            "diagnostics": (R, api.diagnostics),
         }
 
-    def _routes_payload(self) -> dict[str, Any]:
-        rpcs: list[dict[str, Any]] = []
-        for cf in self._project.compiled_files.values():
-            for fn in cf.functions:
-                if not fn.called_from_handlers:
-                    continue
-                rpcs.append(
-                    {
-                        "name": fn.name,
-                        "file": self._rel_path(cf.file),
-                        "line": fn.line,
-                        "params": [{"name": p.name, "kind": p.kind, "default": p.default_code} for p in fn.params],
-                        "auth": (fn.auth.ability or "authenticated") if fn.auth else None,
-                        "rateLimit": f"{fn.rate_limit.max}/{fn.rate_limit.per}s" if fn.rate_limit else None,
-                        "service": fn.service.name if fn.service else None,
-                    }
-                )
-        return {
-            "pages": [
-                {
-                    "pattern": r.pattern,
-                    "component": r.comp_def.name,
-                    "interactive": r.comp_def.is_interactive,
-                    "file": self._rel_path(r.file),
-                    "line": r.comp_def.line,
-                }
-                for r in self._project.page_routes
-            ],
-            "endpoints": [
-                {
-                    "methods": r.methods,
-                    "pattern": r.pattern,
-                    "fn": r.fn_def.name,
-                    "auth": (r.fn_def.auth.ability or "authenticated") if r.fn_def.auth else None,
-                    "file": self._rel_path(r.file),
-                    "line": r.fn_def.line,
-                }
-                for r in self._project.endpoint_routes
-            ],
-            "rpcs": rpcs,
-        }
+    def _api(self, action: str, req: Request) -> Response:
+        found = self._actions().get(action)
+        if found is None:
+            if req.header(HEADER) != "1":
+                return _err("Missing X-Lyn-Studio header", 403)
+            return _err("Unknown studio endpoint", 404)
+        kind, fn = found
+        if kind == self.FRAME:
+            refused = self._frame_error(req)
+        elif kind == self.MUTATION:
+            refused = self._mutation_error(req)
+        else:
+            # lyn-python asks every API call for the header, reads too: a GET from another site can't add it
+            refused = self._studio_call_error(req)
+        if refused is not None:
+            return refused
+        try:
+            if kind == self.MUTATION and req.body.strip() and not isinstance(req.json, dict):
+                raise StudioError("Send a JSON object", 400)
+            out = fn(req)
+        except StudioError as exc:
+            return _err(message(exc), exc.status)
+        except Exception as exc:
+            from .errors import RpcError
 
-    def _live_payload(self) -> dict[str, Any]:
-        return {
-            "cursor": LiveHub.cursor(),
-            "channels": LiveHub.channel_patterns(),
-            "events": LiveHub.recent_events(limit=50),
-        }
+            if isinstance(exc, RpcError):
+                return _err(message(exc), exc.status)
+            return _err(message(exc) or type(exc).__name__, 500)
+        if isinstance(out, Response):
+            out.headers.setdefault("cache-control", "no-store")
+            return out
+        return Response.json(out, headers={"cache-control": "no-store"})
 
-    def _diagnostics_payload(self) -> dict[str, Any]:
-        errors = self._project.check()
-        files = [
-            {
-                "file": self._rel_path(cf.file),
-                "jsBytes": len(cf.js_code.encode("utf-8")),
-                "modules": cf.used_modules,
-                "pyHelpers": cf.used_py,
-                "components": [
-                    {
-                        "name": c.name,
-                        "interactive": c.is_interactive,
-                        "stateVars": [s.name for s in c.state_vars],
-                        "liveVars": [l.name for l in c.live_vars],
-                        "callCount": len(c.call_specs),
-                        "line": c.line,
-                    }
-                    for c in cf.components
-                ],
-            }
-            for cf in self._project.compiled_files.values()
-        ]
-        return {
-            "ok": len(errors) == 0,
-            "errors": [
-                {"file": self._rel_path(e.file), "line": e.line, "col": e.col, "message": e.raw_message}
-                for e in errors
-            ],
-            "files": files,
-        }
+    @staticmethod
+    def render_html() -> str:
+        """lyn/devui/studio.html with the shared graph view put in for its one placeholder (docs/studio-api.md)."""
+        from .port_info import fill
 
-    def _rel_path(self, file_path: str) -> str:
-        root = self._project.config.root.rstrip(os.sep) + os.sep
-        return file_path[len(root) :] if file_path.startswith(root) else file_path
-
-    def _render_html(self, base: str) -> str:
-        rpc_path = self._project.config.rpc_path
-        py_ver = platform.python_version()
-        base_js = json.dumps(base)
-        rpc_js = json.dumps(rpc_path)
-        return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lyn Studio — Python Developer Management UI</title>
-<script>(()=>{{try{{const t=localStorage.getItem('lyn_studio_theme')||(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark');document.documentElement.dataset.theme=t;}}catch{{}}}})();</script>
-<style>
-  :root{{--bg:#262626;--panel:#303030;--panel2:#3a3a3a;--code-bg:#1c1c1c;--border:#444444;--border-hover:#5c6385;--th-bg:rgba(255,255,255,.04);--text:#e6e6e6;--muted:#a6a6a6;--accent:#8892bf;--accent-soft:rgba(136,146,191,.2);--btn-text:#ffffff;--link:#99a7e0;--ok-text:#6ee7b7;--warn-text:#fcd34d;--err-text:#fda4af;--info-text:#93c5fd;--teal-text:#c8cff0;--h1-border:#4f5b93;--tb-bg:#4f5b93;--tb-border:#353d66;--tb-active:#353d66;--tb-text:#eef0fa;--tb-pill-bg:rgba(0,0,0,.22);--tb-pill-border:rgba(255,255,255,.22);--side-bg:#222222;--side-border:#383838;--side-text:#cccccc;--side-muted:#8f8f8f;--side-hover:#2e2e2e;--side-active:#3d4775;--side-active-text:#ffffff;--topbar-h:52px;color-scheme:dark}}
-  :root[data-theme="light"]{{--bg:#f2f2f2;--panel:#ffffff;--panel2:#e6e8f2;--code-bg:#f7f7f7;--border:#cccccc;--border-hover:#8892bf;--th-bg:#eceef6;--text:#333333;--muted:#666666;--accent:#4f5b93;--accent-soft:rgba(79,91,147,.12);--btn-text:#ffffff;--link:#336699;--ok-text:#047857;--warn-text:#b45309;--err-text:#b91c1c;--info-text:#336699;--teal-text:#4f5b93;--h1-border:#c4c9df;--tb-bg:#8892bf;--tb-border:#4f5b93;--tb-active:#4f5b93;--tb-text:#ffffff;--tb-pill-bg:rgba(53,61,102,.32);--tb-pill-border:rgba(255,255,255,.28);--side-bg:#333333;--side-border:#444444;--side-text:#d4d4d4;--side-muted:#999999;--side-hover:#404040;--side-active:#4f5b93;--side-active-text:#ffffff;color-scheme:light}}
-  *{{box-sizing:border-box}}
-  body{{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 "Fira Sans",ui-sans-serif,system-ui,-apple-system,sans-serif;min-height:100vh;display:flex;flex-direction:column;overflow-x:hidden}}
-  .topbar{{position:sticky;top:0;z-index:30;height:var(--topbar-h);background:var(--tb-bg);border-bottom:4px solid var(--tb-border);display:flex;align-items:stretch;justify-content:space-between;gap:8px;padding:0 14px;color:var(--tb-text);box-shadow:0 2px 6px rgba(0,0,0,.18)}}
-  .tb-left,.tb-center,.tb-right{{display:flex;align-items:center;gap:6px;min-width:0}}
-  .tb-center{{align-items:stretch;gap:0;overflow-x:auto}}
-  .tb-right{{flex-shrink:0}}
-  .tb-brand{{display:flex;align-items:center;gap:7px;font-weight:700;font-size:15px;white-space:nowrap;padding-right:6px;color:#ffffff}}
-  .lyn-mark{{display:inline-flex;align-items:center;justify-content:center;padding:2px 12px 4px;border-radius:999px;background:#4f5b93;border:2px solid rgba(255,255,255,.8);color:#ffffff;font:italic 800 20px/1.05 ui-sans-serif,system-ui,sans-serif}}
-  .icon-btn{{background:var(--tb-pill-bg);border:1px solid var(--tb-pill-border);color:#ffffff;width:28px;height:28px;padding:0;border-radius:3px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:13px}}
-  .top-nav{{background:none;border:none;color:var(--tb-text);padding:0 11px;cursor:pointer;font:500 13px/1 ui-sans-serif,system-ui;white-space:nowrap;display:inline-flex;align-items:center;opacity:.92}}
-  .top-nav.active{{background:var(--tb-active);color:#ffffff;opacity:1}}
-  .pill{{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 9px;border-radius:3px;font-size:12px;background:var(--tb-pill-bg);border:1px solid var(--tb-pill-border);color:#ffffff;cursor:pointer;text-decoration:none;white-space:nowrap}}
-  .shell{{display:flex;flex:1;min-height:calc(100vh - var(--topbar-h));min-width:0}}
-  aside.sidebar{{width:228px;background:var(--side-bg);color:var(--side-text);border-right:1px solid var(--side-border);padding:14px 10px;display:flex;flex-direction:column;gap:3px;flex-shrink:0;position:sticky;top:var(--topbar-h);height:calc(100vh - var(--topbar-h));overflow-y:auto}}
-  body.sidebar-collapsed aside.sidebar{{width:0;padding:0;border-right:none;overflow:hidden}}
-  .side-group{{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--side-muted);padding:12px 10px 4px;border-bottom:1px dotted rgba(255,255,255,.12);margin-bottom:4px}}
-  .nav{{background:none;border:none;color:var(--side-text);text-align:left;padding:7px 10px;border-radius:3px;cursor:pointer;font:500 13px/1.3 ui-sans-serif,system-ui;display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%}}
-  .nav:hover{{background:var(--side-hover);color:#ffffff}}
-  .nav.active{{background:var(--side-active);color:var(--side-active-text)}}
-  .nav-count{{font:600 11px/1 ui-monospace,monospace;padding:2px 6px;border-radius:3px;background:rgba(255,255,255,.1)}}
-  main{{flex:1;padding:20px 24px;overflow-x:hidden;min-width:0}}
-  h1{{margin:0 0 18px;padding-bottom:8px;border-bottom:1px solid var(--h1-border);font-size:20px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}}
-  .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:14px;margin-bottom:20px}}
-  .stat{{background:var(--panel);border:1px solid var(--border);border-top:3px solid var(--accent);border-radius:3px;padding:14px 16px}}
-  .stat .label{{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}}
-  .stat .val{{font-size:24px;font-weight:700;margin-top:4px}}
-  .card{{background:var(--panel);border:1px solid var(--border);border-radius:3px;margin-bottom:18px;overflow-x:auto}}
-  .card-head{{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;border-bottom:1px solid var(--border);background:var(--th-bg);font-weight:600;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;gap:10px}}
-  table{{width:100%;border-collapse:collapse;font-size:13px}}
-  th,td{{padding:9px 14px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}}
-  th{{color:var(--muted);font-weight:600;font-size:12px;background:var(--th-bg)}}
-  code,pre{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}}
-  pre{{margin:0;padding:14px;background:var(--code-bg);overflow:auto;max-height:340px;border-radius:3px;border:1px solid var(--border)}}
-  .badge{{display:inline-block;padding:2px 7px;border-radius:3px;font-size:11px;font-weight:600;font-family:ui-monospace,monospace}}
-  .b-get{{background:rgba(16,185,129,.15);color:var(--ok-text)}}
-  .b-post{{background:rgba(59,130,246,.16);color:var(--info-text)}}
-  .b-err{{background:rgba(244,63,94,.18);color:var(--err-text)}}
-  .b-warn{{background:rgba(245,158,11,.18);color:var(--warn-text)}}
-  .b-attr{{background:var(--accent-soft);color:var(--teal-text);margin-right:4px}}
-  .btn{{background:var(--accent);color:var(--btn-text);border:none;padding:7px 13px;border-radius:3px;font:600 12px/1 ui-sans-serif,system-ui;cursor:pointer}}
-  .btn.sec{{background:var(--panel2);border:1px solid var(--border);color:var(--text)}}
-  .btn.sm{{padding:4px 9px;font-size:11px}}
-  .env-val{{word-break:break-all}} .env-actions{{white-space:nowrap;text-align:right;width:1%}}
-  .row{{display:flex;gap:10px;align-items:center;flex-wrap:wrap}}
-  input,textarea,select{{background:var(--code-bg);border:1px solid var(--border);color:var(--text);border-radius:3px;padding:7px 10px;font:13px ui-monospace,monospace}}
-  textarea{{width:100%;min-height:84px;resize:vertical}}
-  .pad{{padding:16px}}
-  .muted{{color:var(--muted)}}
-  a{{color:var(--link);text-decoration:none}}
-{UI_CSS}
-</style>
-</head>
-<body>
-<header class="topbar">
-  <div class="tb-left">
-    <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar">☰</button>
-    <div class="tb-brand"><span class="lyn-mark">lyn</span> Studio</div>
-  </div>
-  <nav class="tb-center">
-    <button class="top-nav active" data-tab="overview">Overview</button>
-    <button class="top-nav" data-tab="routes">Routes &amp; RPC</button>
-    <button class="top-nav" data-tab="graph">Components</button>
-    <button class="top-nav" data-tab="live">Live Hub</button>
-    <button class="top-nav" data-tab="queue">Jobs &amp; Queue</button>
-    <button class="top-nav" data-tab="database">Database</button>
-    <button class="top-nav" data-tab="profiler">Profiler</button>
-    <button class="top-nav" data-tab="diagnostics">Diagnostics</button>
-    <button class="top-nav" data-tab="ui">UI Kit</button>
-  </nav>
-  <div class="tb-right">
-    <button class="pill" id="tb-py" onclick="switchTab('overview','summary')">Python {py_ver}</button>
-    <button class="pill" id="tb-live" onclick="switchTab('live','channels')">Live: —</button>
-    <button class="icon-btn" id="toggle-theme" title="Switch theme">☀</button>
-    <button class="icon-btn" onclick="loadTab(activeTab, activeSub)" title="Refresh">↻</button>
-    <a class="pill" href="/_lyn/admin" title="Application Admin Console">Admin ↗</a>
-    <a class="pill" href="/">App ↗</a>
-  </div>
-</header>
-<div class="shell">
-  <aside class="sidebar" id="sidebar"></aside>
-  <main id="studio-main"></main>
-</div>
-<script>
-const API = {base_js} + '/api/';
-const RPC_URL = {rpc_js};
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
-async function api(path, opts = {{}}) {{
-  const res = await fetch(API + path, {{
-    ...opts,
-    headers: {{ 'X-Lyn-Studio': '1', ...(opts.body ? {{'Content-Type':'application/json'}} : {{}}), ...(opts.headers || {{}}) }}
-  }});
-  return res.json();
-}}
-let activeTab = 'overview', activeSub = null;
-function switchTab(tab, sub = null) {{
-  activeTab = tab; activeSub = sub;
-  document.querySelectorAll('.top-nav').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-  loadTab(tab, sub);
-}}
-window.switchTab = switchTab;
-document.querySelectorAll('.top-nav').forEach(b => {{ b.onclick = () => switchTab(b.dataset.tab, null); }});
-document.getElementById('toggle-sidebar').onclick = () => document.body.classList.toggle('sidebar-collapsed');
-document.getElementById('toggle-theme').onclick = () => {{
-  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
-  document.documentElement.dataset.theme = next;
-  try {{ localStorage.setItem('lyn_studio_theme', next); }} catch {{}}
-}};
-const setSidebar = html => {{ document.getElementById('sidebar').innerHTML = html; }};
-const setMain = html => {{ document.getElementById('studio-main').innerHTML = html; }};
-async function refreshChrome() {{
-  try {{
-    const ov = await api('overview');
-    document.getElementById('tb-py').textContent = `Python ${{ov.pythonVersion}} · lyn-python`;
-    document.getElementById('tb-live').textContent = `Live: ${{ov.liveChannelsCount}} ch · #${{ov.liveCursor}}`;
-  }} catch (_) {{}}
-}}
-async function loadTab(tab, sub = null) {{
-  refreshChrome();
-  if (tab === 'overview') return renderOverview(sub || 'summary');
-  if (tab === 'routes') return renderRoutes(sub || 'pages');
-  if (tab === 'graph') return renderGraph();
-  if (tab === 'live') return renderLive(sub || 'channels');
-  if (tab === 'queue') return renderQueue(sub || 'all');
-  if (tab === 'database') return renderDatabase(sub);
-  if (tab === 'profiler') return renderProfiler(sub || 'all');
-  if (tab === 'diagnostics') return renderDiagnostics(sub || 'check');
-  if (tab === 'ui') return renderUi(sub || 'catalog');
-}}
-async function renderOverview(sub) {{
-  activeSub = sub;
-  const d = await api('overview');
-  const envEntries = envRowsFrom(d.env);
-  setSidebar(`
-    <div class="side-group">Overview</div>
-    <button class="nav ${{sub==='summary'?'active':''}}" onclick="renderOverview('summary')"><span>Health &amp; Summary</span></button>
-    <button class="nav ${{sub==='env'?'active':''}}" onclick="renderOverview('env')"><span>Environment</span><span class="nav-count">${{envEntries.length}}</span></button>
-    <div class="side-group">Quick Jump</div>
-    <button class="nav" onclick="switchTab('routes','pages')"><span>Pages</span><span class="nav-count">${{d.pagesCount}}</span></button>
-    <button class="nav" onclick="switchTab('routes','endpoints')"><span>JSON Endpoints</span><span class="nav-count">${{d.endpointsCount}}</span></button>
-    <button class="nav" onclick="switchTab('routes','rpc')"><span>RPC Playground</span><span class="nav-count">${{d.serverFunctionsCount}}</span></button>
-    <button class="nav" onclick="switchTab('live','channels')"><span>Live Hub</span><span class="nav-count">${{d.liveChannelsCount}}</span></button>
-  `);
-  if (sub === 'env') {{
-    renderEnvTable(envEntries);
-    return;
-  }}
-  setMain(`
-    <h1>Project Overview <span class="badge b-attr">lyn-python v${{esc(d.version)}}</span></h1>
-    <div class="grid">
-      <div class="stat"><div class="label">Python Runtime</div><div class="val">${{esc(d.pythonVersion)}}</div></div>
-      <div class="stat"><div class="label">.lynpy Files</div><div class="val">${{d.filesCount}}</div></div>
-      <div class="stat"><div class="label">Components (Static / Int.)</div><div class="val">${{d.staticComponentsCount}} / ${{d.interactiveComponentsCount}}</div></div>
-      <div class="stat"><div class="label">Pages / Endpoints</div><div class="val">${{d.pagesCount}} / ${{d.endpointsCount}}</div></div>
-      <div class="stat"><div class="label">Server Functions (RPC)</div><div class="val">${{d.serverFunctionsCount}}</div></div>
-      <div class="stat"><div class="label">Live Channels</div><div class="val">${{d.liveChannelsCount}}</div></div>
-    </div>
-    <div class="card"><div class="card-head"><span>Runtime Configuration</span><span class="badge ${{d.hotReload?'b-get':'b-warn'}}">Hot Reload: ${{d.hotReload?'ON':'OFF'}}</span></div><table>
-      <tr><th style="width:200px">Project Root</th><td><code>${{esc(d.root)}}</code></td></tr>
-      <tr><th>Navigation Mode</th><td><span class="badge b-post">${{esc(d.navigation)}}</span></td></tr>
-      <tr><th>Server RPC Endpoint</th><td><code>POST ${{esc(d.rpcPath)}}</code></td></tr>
-      <tr><th>Realtime Live Endpoint</th><td><code>GET ${{esc(d.livePath)}}?stream=1</code></td></tr>
-    </table></div>
-  `);
-}}
-async function renderRoutes(sub) {{
-  activeSub = sub;
-  const d = await api('routes');
-  setSidebar(`
-    <div class="side-group">Routes &amp; RPC</div>
-    <button class="nav ${{sub==='pages'?'active':''}}" onclick="renderRoutes('pages')"><span>Pages</span><span class="nav-count">${{d.pages.length}}</span></button>
-    <button class="nav ${{sub==='endpoints'?'active':''}}" onclick="renderRoutes('endpoints')"><span>JSON Endpoints</span><span class="nav-count">${{d.endpoints.length}}</span></button>
-    <button class="nav ${{sub==='rpc'?'active':''}}" onclick="renderRoutes('rpc')"><span>RPC Playground</span><span class="nav-count">${{d.rpcs.length}}</span></button>
-  `);
-  if (sub === 'rpc') {{
-    const opts = d.rpcs.map(r=>`<option value="${{esc(r.name)}}">${{esc(r.name)}}(${{esc(r.params.map(p=>p.name).join(', '))}})</option>`).join('');
-    setMain(`<h1>RPC Playground</h1><div class="card"><div class="card-head"><span>Invoke Python Server Function</span><code>POST ${{esc(RPC_URL)}}</code></div><div class="pad"><div class="row" style="margin-bottom:10px"><select id="rpc-fn" style="flex:1">${{opts||'<option value="">No RPCs</option>'}}</select><button class="btn" id="rpc-run">Run RPC</button></div><textarea id="rpc-args">[]</textarea><pre id="rpc-out" style="margin-top:12px">Select a server function and click Run RPC.</pre></div></div>`);
-    document.getElementById('rpc-run').onclick = async () => {{
-      const fn = document.getElementById('rpc-fn').value;
-      const out = document.getElementById('rpc-out');
-      if (!fn) return;
-      let args; try {{ args = JSON.parse(document.getElementById('rpc-args').value||'[]'); }} catch (e) {{ out.textContent='Invalid JSON: '+e.message; return; }}
-      const res = await fetch(RPC_URL, {{ method:'POST', headers:{{'Content-Type':'application/json','X-Lyn-Rpc':'1'}}, body:JSON.stringify({{fn, args}}) }});
-      out.textContent = `HTTP ${{res.status}}\\n` + await res.text();
-    }};
-    return;
-  }}
-  if (sub === 'endpoints') {{
-    setMain(`<h1>JSON &amp; Multipart Endpoints</h1><div class="card"><table><thead><tr><th>Methods</th><th>Path</th><th>Handler</th><th>Source</th></tr></thead><tbody>${{d.endpoints.map(e=>`<tr><td>${{e.methods.map(m=>`<span class="badge b-post">${{esc(m)}}</span>`).join(' ')}}</td><td><code>${{esc(e.pattern)}}</code></td><td><code>${{esc(e.fn)}}()</code></td><td><code>${{esc(e.file)}}:${{e.line}}</code></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No endpoints.</td></tr>'}}</tbody></table></div>`);
-    return;
-  }}
-  setMain(`<h1>.lynpy Pages</h1><div class="card"><table><thead><tr><th>Path</th><th>Component</th><th>JS Footprint</th><th>Source</th></tr></thead><tbody>${{d.pages.map(p=>`<tr><td><a href="${{esc(p.pattern)}}"><code>GET ${{esc(p.pattern)}}</code></a></td><td><code>&lt;${{esc(p.component)}} /&gt;</code></td><td><span class="badge ${{p.interactive?'b-post':'b-get'}}">${{p.interactive?'Interactive Island':'Static (0 B JS)'}}</span></td><td><code>${{esc(p.file)}}:${{p.line}}</code></td></tr>`).join('')||'<tr><td colspan="4" class="muted">No pages.</td></tr>'}}</tbody></table></div>`);
-}}
-// --- COMPONENT GRAPH (the same view in every Lyn port: studio-graph.js) ---
-async function renderGraph() {{
-  activeSub = null;
-  setSidebar(`<div class="side-group">Components</div><div class="muted" style="padding:8px 10px;font-size:12px">Props, what renders what, and who reads or writes each context. Click a box to see its details; scroll to zoom, drag to move.</div>`);
-  setMain('<h1>Component graph <button class="btn sec" onclick="renderGraph()">Refresh</button></h1><div id="lyn-graph"><p class="muted">Reading the project…</p></div>');
-  let data;
-  try {{ data = await api('graph'); }} catch (e) {{ data = {{ error: String(e && e.message || e) }}; }}
-  const box = document.getElementById('lyn-graph');
-  if (!box) return;
-  if (!data || data.error || !Array.isArray(data.components)) {{ box.innerHTML = `<div class="card pad"><span class="badge b-err">Error</span> ${{esc((data && data.error) || 'The graph could not be read')}}</div>`; return; }}
-  LynGraph.mount(box, data);
-}}
-async function renderLive(sub) {{
-  activeSub = sub;
-  const d = await api('live');
-  setSidebar(`<div class="side-group">Realtime Live Hub</div><button class="nav active" onclick="renderLive('channels')"><span>Channels</span><span class="nav-count">${{d.channels.length}}</span></button>`);
-  setMain(`<h1>Realtime Live Hub <span class="badge b-attr">Cursor #${{d.cursor}}</span></h1><div class="card"><div class="pad"><div class="row"><input id="live-ch" value="${{esc(d.channels[0]||'tasks')}}" /><input id="live-pl" value='{{"ping":true}}' style="flex:1" /><button class="btn" id="live-send">Notify Channel</button></div></div></div><div class="card"><table><thead><tr><th>ID</th><th>Channel</th><th>Payload</th></tr></thead><tbody>${{d.events.map(e=>`<tr><td><code>#${{e.id}}</code></td><td><code>${{esc(e.channel)}}</code></td><td><code>${{esc(JSON.stringify(e.payload))}}</code></td></tr>`).join('')||'<tr><td colspan="3" class="muted">No events yet.</td></tr>'}}</tbody></table></div>`);
-  document.getElementById('live-send').onclick = async () => {{
-    const channel = document.getElementById('live-ch').value;
-    let payload = null; try {{ payload = JSON.parse(document.getElementById('live-pl').value||'null'); }} catch {{}}
-    await api('live/notify', {{ method:'POST', body:JSON.stringify({{channel, payload}}) }});
-    renderLive(sub);
-  }};
-}}
-async function renderQueue(sub) {{
-  activeSub = sub;
-  const d = await api('queue');
-  const jobs = d.recent || [];
-  setSidebar(`<div class="side-group">Durable Job Queue</div><button class="nav active" onclick="renderQueue('all')"><span>Recent Jobs</span><span class="nav-count">${{jobs.length}}</span></button>`);
-  setMain(`<h1>Durable Job Queue</h1><div class="grid"><div class="stat"><div class="label">Queued</div><div class="val">${{d.queued||0}}</div></div><div class="stat"><div class="label">Running</div><div class="val">${{d.running||0}}</div></div><div class="stat"><div class="label">Completed</div><div class="val">${{d.completed||0}}</div></div><div class="stat"><div class="label">Failed</div><div class="val">${{d.failed||0}}</div></div></div><div class="card"><table><thead><tr><th>ID</th><th>Job</th><th>Status</th><th>Progress</th><th>Message</th></tr></thead><tbody>${{jobs.map(j=>`<tr><td><code>${{esc(j.id)}}</code></td><td><code>${{esc(j.name)}}</code></td><td><span class="badge b-post">${{esc(j.status)}}</span></td><td><code>${{j.percent||0}}%</code></td><td>${{esc(j.message||j.error||'—')}}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">No jobs dispatched yet.</td></tr>'}}</tbody></table></div>`);
-}}
-async function renderProfiler(sub) {{
-  activeSub = sub;
-  const d = await api('profiler');
-  const entries = d.entries || [];
-  setSidebar(`<div class="side-group">Request Profiler</div><button class="nav active" onclick="renderProfiler('all')"><span>All Requests</span><span class="nav-count">${{entries.length}}</span></button>`);
-  setMain(`<h1>Request Profiler <button class="btn sec" id="prof-clear">Clear Log</button></h1><div class="card"><table><thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Status</th><th>Duration</th></tr></thead><tbody>${{entries.map(e=>`<tr><td><code>${{esc(e.time)}}</code></td><td><span class="badge b-get">${{esc(e.method)}}</span></td><td><code>${{esc(e.path)}}</code></td><td><span class="badge ${{e.status<400?'b-get':'b-err'}}">${{e.status}}</span></td><td><code>${{e.durationMs}} ms</code></td></tr>`).join('')||'<tr><td colspan="5" class="muted">No requests recorded.</td></tr>'}}</tbody></table></div>`);
-  document.getElementById('prof-clear').onclick = async () => {{ await api('profiler/clear', {{method:'POST', body:'{{}}'}}); renderProfiler(sub); }};
-}}
-async function renderDiagnostics(sub) {{
-  activeSub = sub;
-  const d = await api('diagnostics');
-  setSidebar(`<div class="side-group">Diagnostics</div><button class="nav active" onclick="renderDiagnostics('check')"><span>lynpy check</span><span class="nav-count">${{d.errors.length}}</span></button>`);
-  setMain(`<h1>Compiler Diagnostics <span class="badge ${{d.ok?'b-get':'b-err'}}">${{d.ok?'0 PROBLEMS':d.errors.length+' ERROR(S)'}}</span></h1><div class="card"><div class="card-head"><span>Compiled .lynpy Files &amp; Tree-Shaken JS</span><span>${{d.files.length}} files</span></div><table><thead><tr><th>File</th><th>Components</th><th>Emitted JS</th><th>Modules</th><th>py Helpers</th></tr></thead><tbody>${{d.files.map(f=>`<tr><td><code>${{esc(f.file)}}</code></td><td>${{f.components.map(c=>`<span class="badge ${{c.interactive?'b-post':'b-get'}}">${{esc(c.name)}}</span>`).join(' ')||'<span class="muted">endpoints/helpers</span>'}}</td><td><code>${{f.jsBytes}} B</code></td><td>${{f.modules.map(m=>`<span class="badge b-attr">${{esc(m)}}</span>`).join('')||'—'}}</td><td>${{f.pyHelpers.map(h=>`<code>${{esc(h)}}</code>`).join(' ')||'—'}}</td></tr>`).join('')}}</tbody></table></div>`);
-}}
-{UI_JS}
-{DATABASE_JS}
-{ENV_JS}
-loadTab('overview', 'summary');
-</script>
-<script>
-{GRAPH_JS}</script>
-</body>
-</html>"""
+        return fill(read_ui_file("studio.html"), {"__STUDIO_GRAPH_JS__": read_ui_file("studio-graph.js")})

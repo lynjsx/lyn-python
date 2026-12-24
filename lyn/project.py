@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -13,14 +14,16 @@ import sys
 import threading
 import types
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Callable, Iterable
 
+from ._sources import EXTENSIONS, SKIPPED, discover, extension, stem
 from .compiler.analyzer import Analyzer, AuthAnnotation, ComponentDef, FunctionDef, RateLimitAnnotation
 from .compiler.browser_components import BrowserComponents
 from .compiler.file_compiler import CompiledFile, FileCompiler
 from .compiler.py_emitter import compile_module
-from .config import Config
+from .config import Config, ConfigError
 from .errors import CompileError, LynError
+from .events import Events
 from .runtime.browser_runtime import BrowserRuntime
 from .runtime.component_context import ComponentContext
 from .runtime.context_store import ContextStore
@@ -28,8 +31,7 @@ from .runtime.page import Page
 from .runtime.raw_html import RawHtml
 from .runtime.server_registry import ServerRegistry
 from .runtime.z_index import ZIndex
-
-_HMR_SKIP_DIRS = frozenset({".lyn-cache", "__pycache__", "data", ".git", "node_modules", ".venv", "venv"})
+from .schedule import Schedule
 
 
 @dataclass
@@ -137,13 +139,18 @@ class Project:
         self.app: Any = None
         self._bootstrap_stamp: tuple[Any, ...] | None = None
         self._config_stamp: tuple[int, int] | None = None
+        self._config_read: Config | None = None  # lyn.json as it was at that stamp
+        # For the dev server: the app's Python modules as they were at the last look, and the .lynpy files to load
+        # again because one of them changed.
+        self._code_stamps: dict[str, tuple[int, int]] | None = None
+        self._outdated: set[str] = set()
         self._bootstrap_middlewares: list[Any] = []
         self._bootstrap_calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
         self._lock = threading.RLock()
         self.refresh()
 
     def boot(self) -> None:
-        self._load_bootstrap()
+        self._load_bootstrap(again=self.config.hmr_enabled())
 
     def attach_app(self, app: Any) -> None:
         """Makes `app` the one bootstrap.py's `app` stands for: middleware the bootstrap file added with
@@ -198,18 +205,17 @@ class Project:
             rel = self.rel_path(abs_p).replace(os.sep, "/")
             bucket.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
 
-        def scan_dir(base_dir: str, exts: tuple[str, ...], bucket: list[str], seen: set[str]) -> None:
+        def scan_dir(base_dir: str, wanted: Callable[[str], Any], bucket: list[str], seen: set[str]) -> None:
             if not os.path.isdir(base_dir):
                 return
             for dirpath, dirnames, filenames in os.walk(base_dir):
                 dirnames[:] = [
                     d
                     for d in sorted(dirnames)
-                    if d not in _HMR_SKIP_DIRS and os.path.abspath(os.path.join(dirpath, d)) != cache_path
+                    if d not in SKIPPED and os.path.abspath(os.path.join(dirpath, d)) != cache_path
                 ]
                 for fn in sorted(filenames):
-                    low = fn.lower()
-                    if any(low.endswith(ext) for ext in exts):
+                    if wanted(fn):
                         stat_into(os.path.join(dirpath, fn), bucket, seen)
 
         for name in ("lyn.json", "bootstrap.py"):
@@ -221,7 +227,7 @@ class Project:
         if os.path.isdir(root):
             try:
                 for fn in sorted(os.listdir(root)):
-                    if fn.lower().endswith((".lynpy", ".py")):
+                    if extension(fn) or fn.lower().endswith(".py"):
                         full = os.path.join(root, fn)
                         if os.path.isfile(full):
                             stat_into(full, code_entries, seen_code)
@@ -240,11 +246,11 @@ class Project:
             if abs_d in scanned_dirs or abs_d == cache_path:
                 continue
             scanned_dirs.add(abs_d)
-            scan_dir(abs_d, (".lynpy", ".py"), code_entries, seen_code)
+            scan_dir(abs_d, lambda f: extension(f) or f.lower().endswith(".py"), code_entries, seen_code)
 
         css_entries: list[str] = []
         seen_css: set[str] = set()
-        scan_dir(self.config.public_path, (".css",), css_entries, seen_css)
+        scan_dir(self.config.public_path, lambda f: f.lower().endswith(".css"), css_entries, seen_css)
 
         code_entries.sort()
         css_entries.sort()
@@ -262,8 +268,10 @@ class Project:
             self._load_bootstrap()
             files = self._discover_files()
             stamps: dict[str, tuple[int, int]] = {f: self._file_stamp(f) for f in files}
+            again = {f for f in files if f in self._outdated}
             changed = (
                 force
+                or bool(again)
                 or sorted(files) != sorted(self._mtimes.keys())
                 or any(stamps[f] != self._mtimes.get(f) for f in files)
             )
@@ -275,16 +283,18 @@ class Project:
             new_compiled = dict(self.compiled_files)
             new_modules = dict(self._modules)
             for f in files:
-                if force or self._mtimes.get(f) != stamps[f] or f not in new_compiled:
+                if force or self._mtimes.get(f) != stamps[f] or f not in new_compiled or f in again:
                     linecache.checkcache(f)
                     cf = FileCompiler.compile_file(f)
                     new_compiled[f] = cf
+                    self._take_out([f])
                     new_modules[f] = self._load_compiled_module(cf)
 
             for removed in list(new_compiled.keys()):
                 if removed not in stamps:
                     new_compiled.pop(removed, None)
                     new_modules.pop(removed, None)
+                    self._take_out([removed])
 
             for f, cf in new_compiled.items():
                 for guarded in [*cf.components, *cf.functions]:
@@ -299,6 +309,7 @@ class Project:
             self.compiled_files = new_compiled
             self._modules = new_modules
             self._mtimes = stamps
+            self._outdated -= again
             self._rebuild_tables()
             return True
 
@@ -315,6 +326,11 @@ class Project:
         # (not with a file missing: its components would be reported as unknown)
         return errors or BrowserComponents(compiled.values()).errors()
 
+    def new_problem(self) -> Callable[[], str | None]:
+        """For code that adds a file: a function that says what is wrong now and wasn't when new_problem() was called."""
+        known = {str(e) for e in self.check()}
+        return lambda: next((str(e) for e in self.check() if str(e) not in known), None)
+
     def graph(self) -> dict[str, Any]:
         """The component graph Lyn Studio draws: every component with its props, what it renders (and the props it
         passes), the pages and layouts, and the contexts each component reads or writes. A file that doesn't parse
@@ -326,16 +342,17 @@ class Project:
     def write_cache(self) -> int:
         compiled_dir = os.path.join(self.config.cache_path, "compiled")
         os.makedirs(compiled_dir, exist_ok=True)
+        written: set[str] = set()
         for cf in self.compiled_files.values():
-            base = os.path.basename(cf.file)
-            if base.endswith(".lynpy"):
-                base = base[:-6]
-            stem = f"{base}.{cf.fingerprint}"
-            with open(os.path.join(compiled_dir, f"{stem}.py"), "w", encoding="utf-8") as fh:
-                fh.write(cf.python_code)
-            if cf.js_code.strip():
-                with open(os.path.join(compiled_dir, f"{stem}.js"), "w", encoding="utf-8") as fh:
-                    fh.write(cf.js_code)
+            name = f"{os.path.basename(cf.file).removesuffix('.' + EXTENSIONS[0])}.{cf.fingerprint}"
+            for kind, code in (("py", cf.python_code), ("js", cf.js_code)):
+                if code.strip():
+                    written.add(f"{name}.{kind}")
+                    with open(os.path.join(compiled_dir, f"{name}.{kind}"), "w", encoding="utf-8") as fh:
+                        fh.write(code)
+        for old in os.listdir(compiled_dir):  # of a file that was edited, renamed or deleted since
+            if old not in written and re.search(r"\.[0-9a-f]{12}\.(?:py|js)\Z", old):
+                os.unlink(os.path.join(compiled_dir, old))
         return len(self.compiled_files)
 
     def clear_cache(self) -> None:
@@ -457,51 +474,142 @@ class Project:
 
     # --- Internal helpers ---
 
-    def _load_bootstrap(self) -> None:
-        """Runs the bootstrap file (lyn.json's `bootstrap`) once, and again whenever it is edited or lyn.json names
-        another one (the dev server calls this on every request). Its globals hold `app` (the App, see
-        _BootstrapApp) and `project`. Middleware a run added with `app.use()` is removed before the next run, so an
-        edited file doesn't stack a second copy; registries keyed by name (Live channels, Storage disks) are just
-        set again."""
+    def _load_bootstrap(self, again: bool = True) -> None:
+        """Runs the bootstrap file (lyn.json's `bootstrap`) once. With `again` (the dev server, on every request) it
+        runs anew when it, one of the app's Python modules or its name in lyn.json changed. Its globals hold `app`
+        (the App, see _BootstrapApp) and `project`. What a run put in a list (middleware of `app.use()`, tasks,
+        listeners) is taken out before the next run, so an edited file doesn't stack a second copy; registries keyed
+        by name (Live channels, Storage disks) are just set again."""
         with self._lock:
-            self._reread_bootstrap_setting()
+            if self._bootstrap_loaded and not again:
+                return
+            self._reread_config()
+            edited = self._drop_edited_modules()
             bp = self.config.bootstrap_path
-            stamp = (bp, *self._file_stamp(bp)) if bp and os.path.isfile(bp) else None
-            if self._bootstrap_loaded and stamp == self._bootstrap_stamp:
+            if bp and not os.path.isfile(bp):
+                self._bootstrap_loaded = False
+                raise ConfigError(
+                    f"The bootstrap file {bp} doesn't exist (lyn.json's \"bootstrap\"). The app doesn't run without it: its sign-in and access rules may be in there."
+                )
+            stamp = (bp, *self._file_stamp(bp)) if bp else None
+            if self._bootstrap_loaded and stamp == self._bootstrap_stamp and not edited:
                 return
             self._bootstrap_loaded = True
             self._bootstrap_stamp = stamp
             if self.config.root not in sys.path:
                 sys.path.insert(0, self.config.root)
+            # The bootstrap file's folder (app/ in the standard layout) holds the app's Python modules: pages import
+            # them by name (`from coop_store import CoopStore`), as they did when they sat next to lyn.json. It comes
+            # after Python's own modules: an app/calendar.py must not be what `strptime` finds
+            code_dir = os.path.dirname(bp) if bp else None
+            if code_dir and code_dir != self.config.root and code_dir not in sys.path:
+                installed = (i for i, p in enumerate(sys.path) if os.path.basename(p) in ("site-packages", "dist-packages"))
+                sys.path.insert(next(installed, len(sys.path)), code_dir)
             self._drop_bootstrap_middlewares()
             if stamp is None:
+                self._default_database()
                 return
             spec = importlib.util.spec_from_file_location("lyn_project_bootstrap", bp)
             if spec and spec.loader:
                 mod = importlib.util.module_from_spec(spec)
                 mod.app = _BootstrapApp(self)  # type: ignore[attr-defined]
                 mod.project = self  # type: ignore[attr-defined]
+                self._take_out([bp or ""])
                 try:
                     spec.loader.exec_module(mod)
                 except BaseException:
                     # Shown on this request; run again on the next one until it is fixed.
-                    self._bootstrap_stamp = None
+                    self._bootstrap_loaded = False
                     raise
+            self._default_database()
 
-    def _reread_bootstrap_setting(self) -> None:
-        """Takes up a changed `bootstrap` key from lyn.json (the first look only notes the file's stamp)."""
+    def _default_database(self) -> None:
+        """lyn.json's "database": the SQLite file used when the bootstrap file connected no database. It is opened
+        (and made, with its folder) on the first query."""
+        path = self.config.database_path
+        if not path:
+            return
+        from .db import Connection, Db
+
+        if Db.has_connection():
+            return
+
+        def open_default() -> Connection:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            return Connection(path=path, wal=True, foreign_keys=True)
+
+        Db.register(open_default, dialect="sqlite")
+
+    def _reread_config(self) -> None:
+        """Takes up what changed in lyn.json (the first look only notes how it is)."""
         cfg_file = os.path.join(self.config.root, "lyn.json")
         if not os.path.isfile(cfg_file):
             return
         stamp = self._file_stamp(cfg_file)
-        if self._config_stamp is None or stamp == self._config_stamp:
-            self._config_stamp = stamp
+        if stamp == self._config_stamp:
             return
-        self._config_stamp = stamp
         try:
-            self.config.bootstrap = Config.load_file(self.config.root).bootstrap
-        except (OSError, ValueError):
-            pass  # a half-saved lyn.json: the setting it had stays
+            now = Config.load_file(self.config.root, report=self._config_read is not None)
+        except OSError:
+            return  # saved at this moment
+        except ConfigError:
+            if self._config_read is None:
+                return  # this Config wasn't read from that file
+            raise  # (and again on the next request, until it is right)
+        if self._config_read is not None:
+            self.config.take_over(self._config_read, now)
+        self._config_stamp, self._config_read = stamp, now
+
+    def _own_python_files(self) -> list[str]:
+        """The app's Python modules: next to lyn.json, and in ui/, app/ and the bootstrap file's folder."""
+        root = self.config.root
+        found = {os.path.join(root, f) for f in (os.listdir(root) if os.path.isdir(root) else ()) if f.endswith(".py")}
+        folders = [*self.config.source_paths, os.path.join(root, "ui"), os.path.join(root, "app")]
+        if self.config.bootstrap_path and os.path.dirname(self.config.bootstrap_path) != root:
+            folders.append(os.path.dirname(self.config.bootstrap_path))
+        for folder in folders:
+            for dirpath, dirnames, filenames in os.walk(folder):
+                dirnames[:] = [d for d in dirnames if d not in SKIPPED and d != "site-packages"]
+                found.update(os.path.join(dirpath, f) for f in filenames if f.endswith(".py"))
+        return sorted(f for f in found if os.path.isfile(f))
+
+    def _drop_edited_modules(self) -> bool:
+        """For the dev server: whether a module of the app that is in use was edited. All of the app's modules are then
+        forgotten (one may hold what it imported from another), and the .lynpy files that use them load again."""
+        if self._code_stamps is not None and not self.config.hmr_enabled():
+            return False
+        now = {f: self._file_stamp(f) for f in self._own_python_files()}
+        before, self._code_stamps = self._code_stamps or {}, now
+        changed = {f for f, stamp in before.items() if now.get(f) != stamp}
+        if now.keys() - before.keys():
+            importlib.invalidate_caches()  # (a new file: Python may remember that there is none)
+        if not changed:
+            return False
+        own = {
+            name: mod.__file__
+            for name, mod in list(sys.modules.items())
+            if getattr(mod, "__file__", None) and name not in ("__main__", "lyn") and not name.startswith("lyn.") and os.path.abspath(mod.__file__ or "") in {*before, *now}
+        }
+        if not changed & {os.path.abspath(f or "") for f in own.values()}:
+            return False
+        importlib.invalidate_caches()
+        self._take_out(os.path.abspath(file or "") for file in own.values())
+        for name, file in own.items():
+            del sys.modules[name]
+            with contextlib.suppress(OSError, NotImplementedError):
+                # (Python tells an edited file from its .pyc by the second and the size only)
+                os.unlink(importlib.util.cache_from_source(file or ""))
+        names = "|".join(re.escape(n) for n in sorted({part for name in own for part in name.split(".")}))
+        self._outdated |= {f for f, cf in self.compiled_files.items() if re.search(rf"\b(?:{names})\b", cf.python_code)}
+        return True
+
+    @staticmethod
+    def _take_out(files: Iterable[str]) -> None:
+        """Before these files run again: the tasks and listeners they registered the last time go."""
+        gone = set(files)
+        Schedule._tasks[:] = [task for task in Schedule._tasks if task.source not in gone]
+        for name, entries in list(Events._listeners.items()):
+            Events._listeners[name] = [entry for entry in entries if entry["source"] not in gone]
 
     def _drop_bootstrap_middlewares(self) -> None:
         old, self._bootstrap_middlewares = self._bootstrap_middlewares, []
@@ -510,21 +618,7 @@ class Project:
             self.app._middlewares[:] = [m for m in self.app._middlewares if not any(m is o for o in old)]
 
     def _discover_files(self) -> list[str]:
-        found: list[str] = []
-        cache_path = self.config.cache_path
-        for src_dir in self.config.source_paths:
-            if not os.path.isdir(src_dir):
-                continue
-            for dirpath, dirnames, filenames in os.walk(src_dir):
-                dirnames[:] = [
-                    d
-                    for d in sorted(dirnames)
-                    if d not in _HMR_SKIP_DIRS and os.path.abspath(os.path.join(dirpath, d)) != cache_path
-                ]
-                for fn in sorted(filenames):
-                    if fn.endswith(".lynpy"):
-                        found.append(os.path.abspath(os.path.join(dirpath, fn)))
-        return list(dict.fromkeys(found))
+        return discover(self.config.source_paths, self.config.cache_path)
 
     def _load_compiled_module(self, cf: CompiledFile) -> types.ModuleType:
         mod = types.ModuleType(cf.module_name)
@@ -672,7 +766,7 @@ class Project:
         """The browser calls a server function by its name alone: of two with one name, the one loaded last would replace
         the other, with its guards (a @permission on one, none on the other). The same for components that other files
         embed, when their guards differ. Pages and layouts are known by their folder, so each folder may have an Index."""
-        errors = []
+        errors = self._two_extensions(files)
         seen: dict[str, tuple[str, Any]] = {}
 
         def add(what: str, kind: str, node: Any, file: str) -> None:
@@ -696,6 +790,31 @@ class Project:
             for fn in cf.functions:
                 if fn.called_from_handlers or fn.service is not None:
                     add(f"{fn.name}()", "server function", fn, file)
+        return errors
+
+    def _two_extensions(self, files: dict[str, CompiledFile]) -> list[CompileError]:
+        """What is there twice, in files of the two extensions: a component, or a page, a layout or a 404 page for the
+        same place. (Somebody who renames files one by one, or whose generator doesn't know the other name.)"""
+        errors = []
+        seen: dict[tuple[str, str], str] = {}
+        pages_dir = str(self.config.pages_path or "")
+        for file, cf in sorted(files.items()):
+            things = [(stem(self.rel_path(file)).replace(os.sep, "/"), "", 1)]
+            for comp in cf.components:
+                if not self._answers_requests(file, comp):
+                    things.append((f"the component {comp.name}", "", comp.line))
+                elif comp.route is None and comp.name in ("Layout", "NotFound"):
+                    things.append((f"the {comp.name}", os.path.dirname(file) if comp.name == "Layout" else "", comp.line))
+                else:
+                    address = comp.route.path if comp.route is not None else self._derive_page_pattern(file, pages_dir, comp)
+                    if address:
+                        things.append((f"the page {address}", "", comp.line))
+            for what, where, line in things:
+                other = seen.setdefault((what, where), file)
+                if extension(other) != extension(file):
+                    there, here = (self.rel_path(f).replace(os.sep, "/") for f in (other, file))
+                    errors.append(CompileError(f"There are two files for {what}, {there} and {here}: keep one of them", file=file, line=line))
+                    break
         return errors
 
     @staticmethod
@@ -732,18 +851,14 @@ class Project:
         return out
 
     def _derive_page_pattern(self, file_path: str, pages_dir: str, comp: ComponentDef) -> str | None:
-        rel = file_path[len(pages_dir + os.sep) :]
-        if rel.endswith(".lynpy"):
-            rel = rel[:-6]
+        rel = stem(file_path)[len(pages_dir + os.sep) :]
         segs: list[str] = []
         for s in rel.split(os.sep):
             kebab = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", s)
             kebab = re.sub(r"([a-z\d])([A-Z])", r"\1-\2", kebab).replace("_", "-").lower()
             segs.append(kebab)
 
-        base = os.path.basename(file_path)
-        if base.endswith(".lynpy"):
-            base = base[:-6]
+        base = os.path.basename(rel)
         base_camel = "".join(p.capitalize() for p in re.split(r"[_-]", base) if p)
         if comp.name.lower() != base_camel.lower():
             return None
@@ -813,12 +928,10 @@ class Project:
 
     def _layout_key(self, mod: Any, name: str) -> str:
         """A layout's name in <lyn-slot data-pe-slot> and <meta name="lyn-layouts">: its file, relative to the pages
-        directory and without .lynpy, and the component ("layout:Layout", "admin/layout:Layout")."""
+        directory and without its extension, and the component ("layout:Layout", "admin/layout:Layout")."""
         file = getattr(mod, "__file__", "") or ""
         pages = str(self.config.pages_path or "")
-        rel = os.path.relpath(file, pages) if pages and file else file
-        if rel.endswith(".lynpy"):
-            rel = rel[: -len(".lynpy")]
+        rel = stem(os.path.relpath(file, pages) if pages and file else file)
         return rel.replace(os.sep, "/") + ":" + name
 
     @staticmethod
@@ -858,7 +971,8 @@ class Project:
         )
         hmr_meta = '<meta name="lyn-hmr" content="/_lyn/hmr">' if self.config.hmr_enabled() else ""
         perms_meta = ""
-        if Permissions.is_active():
+        # Only the browser code of a page that asks for a permission reads the list: others don't look for the roles
+        if "is_allowed" in scripts and Permissions.is_active():
             perms_json = json.dumps(Permissions.effective_permissions(), separators=(",", ":"))
             perms_meta = f'<meta name="lyn-permissions" content="{RawHtml.escape(perms_json)}">'
 

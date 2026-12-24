@@ -200,11 +200,13 @@ def import_csv(file: UploadedFile, dry_run: bool = True):
             page.assert_see('class="side-docs-list"')
             page.assert_see("function renderGroupDocsCard(")
             page.assert_see('id="btn-tab-docs"')
-            page.assert_see("Live Discovery Inspector")
-            page.assert_see("Interactive Built-in SVG Icon Gallery")
-            page.assert_see("Production-Ready CSV Import Endpoint Recipe")
-            page.assert_see("Troubleshooting &amp; Common Gotchas")
             page.assert_see('id="docs-search"')
+            # The Docs tab's content comes from the API, in Python
+            docs = t.get(f"{AdminPanel.PREFIX}/api/docs", headers={"X-Lyn-Admin": "1"}).assert_ok().json
+            html = "".join(sec["html"] for sec in docs["sections"])
+            for text in ("Live Discovery Inspector", "Interactive Built-in SVG Icon Gallery",
+                         "Production-Ready CSV Import Endpoint Recipe", "Troubleshooting &amp; Common Gotchas", "@admin("):
+                self.assertIn(text, html)
             # Zero Unicode/emoji UI glyphs
             for forbidden in ("☰", "☀", "⚠", "⚙", "↻", "↗", "▶", "⤓"):
                 self.assertNotIn(forbidden, page.body)

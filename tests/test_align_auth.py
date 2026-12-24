@@ -357,6 +357,47 @@ class OAuthTest(AuthCase):
         self.answers = {cases["google"][0]: {"sub": "1", "email": "v@x.io", "email_verified": True}}
         self.assertEqual(self.finish("google")["email"], "v@x.io")
 
+    def test_what_a_provider_answers_wrongly(self) -> None:
+        """Each is a page that says what failed, and never signs anybody in."""
+        self.assertEqual(OAuth.providers(), ["github", "google", "discord", "microsoft"])
+        user = "https://api.github.com/user"
+        for post, answer, said in (
+            ((200, "{}"), {}, "no access token"), ((200, '["tok"]'), {}, "no access token"), ((200, '{"access_token": 5}'), {}, "no access token"),
+            ((500, "down"), {}, "github.com answered HTTP 500"), ((302, ""), {}, "github.com answered HTTP 302"), ((200, "<html>"), {}, "didn't answer with JSON"),
+            (OSError("no route"), {}, "github.com can't be reached"), ((200, '{"access_token": "tok"}'), {user: (401, "")}, "api.github.com answered HTTP 401"),
+        ):  # fmt: skip
+            def http(method: str, url: str, headers: dict[str, str], body: Any, post: Any = post) -> tuple[int, str]:
+                if method != "POST":
+                    return self.fake(method, url, headers, body)
+                if isinstance(post, Exception):
+                    raise post
+                return post
+
+            with self.subTest(said):
+                OAuth.http = http
+                self.answers = answer
+                sent = self.start("github")
+                self.assertIn(said, self.http.get(f"/auth/github/callback?code=c1&state={sent['state']}").assert_status(502).body)
+                self.http.get("/api/me").assert_status(401)
+        sent = self.start("github")
+        self.assertIn("no authorization code", self.http.get(f"/auth/github/callback?state={sent['state']}").assert_status(400).body)
+        OAuth.http = self.fake
+        OAuth.provider("okta", issuer="https://id.corp", client_id="a", client_secret="b", redirect_uri="https://app.io/cb")
+        self.answers = {"https://id.corp/.well-known/openid-configuration": {"issuer": "https://id.corp", "authorization_endpoint": "https://id.corp/a"}}
+        self.assertIn("lacks an endpoint", self.http.get("/auth/okta").assert_status(502).body)
+
+    def test_a_profile_without_an_id_is_nobody(self) -> None:
+        """Two people without one would share an account."""
+        google, github = "https://openidconnect.googleapis.com/v1/userinfo", "https://api.github.com/user"
+        for raw in ({}, {"sub": None}, {"sub": ""}, {"sub": "  "}, {"sub": 0}, {"sub": ["7"]}, {"sub": {"a": 1}}, {"sub": True}, {"sub": 1.5}, [], "7", None):
+            with self.subTest(raw):
+                self.answers = {google: {**raw, "email": "v@x.io"} if isinstance(raw, dict) else raw}
+                sent = self.start("google")
+                self.http.get(f"/auth/google/callback?code=c1&state={sent['state']}").assert_status(502)
+        for name, url, raw, uid in (("google", google, {"sub": "a b"}, "a b"), ("github", github, {"id": 7}, "7"), ("google", google, {"sub": "", "id": "x"}, "x")):
+            self.answers = {url: raw}
+            self.assertEqual(self.finish(name)["id"], uid)
+
     def test_an_openid_connect_issuer_is_discovered(self) -> None:
         OAuth.provider("okta", issuer="https://id.corp/", client_id="a", client_secret="b", redirect_uri="https://app.io/cb")
         well_known = "https://id.corp/.well-known/openid-configuration"

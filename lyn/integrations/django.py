@@ -41,12 +41,13 @@ class DjangoAdapter:
     def handle_django_request(self, django_request: Any) -> tuple[int, dict[str, str], bytes]:
         """Converts a Django-like HttpRequest object into a Lyn Request and returns `(status, headers, body)`."""
         res = self._handle(django_request)
-        headers = dict(res.headers)
-        if res.cookies:  # (a dict holds one: middleware() sends them all)
-            headers.setdefault("set-cookie", res.cookies[0])
+        headers: dict[str, str] = {}
+        for k, v in res.header_items():  # (a dict holds one cookie: middleware() sends them all)
+            headers.setdefault(k, v)
         return res.status, headers, res.body_bytes
 
     def _handle(self, django_request: Any) -> Response:
+        self.lyn_app.serving()
         return self.lyn_app.handle(self.lyn_request(django_request, body=getattr(django_request, "body", b"") or b""))
 
     @staticmethod
@@ -87,10 +88,11 @@ class DjangoAdapter:
             if path == "/_lyn" or path.startswith("/_lyn/"):
                 res = self._handle(django_request)
                 resp = response_factory(res.body_bytes, status=res.status)
-                for k, v in res.headers.items():
+                sent = res.header_items()
+                for k, v in sent:
                     if k != "set-cookie":
                         resp[k] = v
-                set_cookies(resp, [c for k, c in res.header_items() if k == "set-cookie"])
+                set_cookies(resp, [c for k, c in sent if k == "set-cookie"])
                 return resp
             # Auth.login() in a Django view must not sign in the next visitor
             with Auth.request_scope(lambda: self.lyn_request(django_request)):

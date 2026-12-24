@@ -87,6 +87,16 @@ def _first(raw: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
+def _account_id(raw: Any) -> str:
+    """The id of the provider's profile as text: a number or a text that isn't empty, else "" (refused). Two people whose
+    profile has no usable id would share one account."""
+    for key in ("sub", "id"):
+        val = raw.get(key) if isinstance(raw, dict) else None
+        if val and (isinstance(val, int) and not isinstance(val, bool) or isinstance(val, str) and val.strip()):
+            return str(val)
+    return ""
+
+
 class OAuth:
     Error = OAuthError
     STATE_COOKIE = "_lyn_oauth"
@@ -196,7 +206,7 @@ class OAuth:
             raise OAuthError("The provider gave no access token", 502)
         bearer = {"authorization": f"Bearer {access}"}
         raw = cls._fetch("GET", conf["user_url"], bearer)
-        uid = (raw.get("sub") or raw.get("id")) if isinstance(raw, dict) else None
+        uid = _account_id(raw)
         if not uid:
             raise OAuthError("The provider gave no account id", 502)
         email, verified = cls._email(key, conf, raw, bearer)
@@ -206,7 +216,7 @@ class OAuth:
         refresh = tokens.get("refresh_token")
         return OAuthUser(
             provider=key,
-            id=str(uid),
+            id=uid,
             email=email if verified else None,
             unverified_email=None if verified else email,
             name=_first(raw, "name", "displayName", "global_name", "preferred_username", "username", "login"),

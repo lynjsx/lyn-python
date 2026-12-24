@@ -8,13 +8,17 @@ literals, so neither a table nor a `--fields` list can put code in the page.
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from ._sources import EXTENSIONS, stem, target
+from ._sources import extension as source_extension
 from .errors import LynError
-from .model import plural, snake
+from .model import plural, singular, snake
 
 if TYPE_CHECKING:
     from .db import Connection
@@ -48,19 +52,24 @@ class Field:
 
 @dataclass
 class Crud:
+    """The names of a CRUD page. `table`: a table that is there already and keeps its name; else the model's plural."""
+
     model: str
     fields: list[Field] = field(default_factory=list)
+    table: str = ""
+    needed: list[str] = field(default_factory=list)  # columns the page leaves out, which a new row has to have
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Z][A-Za-z0-9]*", self.model):
             raise ScaffoldError(f"Model name '{self.model}' must be CamelCase letters and digits, e.g. Task or BlogPost")
         self.name = snake(self.model)
-        self.table = plural(self.name)
-        self.component = "".join(p.capitalize() for p in self.table.split("_"))
-        self.title = self.table.replace("_", " ").capitalize()
-        self.functions = (f"list_{self.table}", f"save_{self.name}", f"delete_{self.name}")
-        self.file = f"{self.table}.lynpy"
-        self.route = "/" + self.table.replace("_", "-")
+        self.table = self.table or _table_name(self.name)
+        words = snake(self.table).strip("_")
+        self.component = "".join(p.capitalize() for p in words.split("_"))
+        self.title = words.replace("_", " ").capitalize()
+        self.functions = (f"list_{words}", f"save_{self.name}", f"delete_{self.name}")
+        self.file = words
+        self.route = "/" + words.replace("_", "-")
 
 
 def parse_fields(spec: str) -> list[Field]:
@@ -95,8 +104,8 @@ def parse_fields(spec: str) -> list[Field]:
     return out
 
 
-def read_fields(conn: Connection, table: str) -> tuple[list[Field], list[str]]:
-    """The fields of a table's columns, and the names of those left out."""
+def read_fields(conn: Connection, table: str) -> tuple[list[Field], list[str], list[str]]:
+    """The fields of a table's columns, the names of those left out, and of these the ones a new row can't do without."""
     if conn.dialect == "sqlite" and conn.native is None:
         required = {
             r["name"] for r in conn.query(f"PRAGMA table_info({conn.quote_ident(table)})") if r["notnull"] and r["dflt_value"] is None
@@ -122,7 +131,7 @@ def read_fields(conn: Connection, table: str) -> tuple[list[Field], list[str]]:
             continue
         kind = _type_of(col["type"].lower(), name)
         kept.append(Field(name, kind, name in required and kind != "boolean"))
-    return kept, left
+    return kept, left, [name for name in left if name in required]
 
 
 def _type_of(sql: str, name: str) -> str:
@@ -230,8 +239,15 @@ def _cell(f: Field) -> str:
     return f"                            <td>{{{shown}}}</td>"
 
 
-def crud_page(crud: Crud, guard: str) -> str:
-    """The page's code. `guard` is the line above each function: `@auth`, `@auth("ability")` or nothing."""
+VIRTUAL_ROWS = 10_000
+_ROW_PX = 40
+
+
+def crud_page(crud: Crud, guard: str, *, virtual: bool = False) -> str:
+    """The page's code. `guard` is the line above each function: `@auth`, `@auth("ability")` or nothing.
+
+    `virtual`: one scrolling list of up to VIRTUAL_ROWS rows, of which only those in view are in the page, instead
+    of pages of 15."""
     text = [f for f in crud.fields if f.type in ("string", "text", "email", "enum")]
     search = ""
     if text:
@@ -249,6 +265,10 @@ def crud_page(crud: Crud, guard: str) -> str:
         "SEARCH": search,
         "SEARCH_BOX": '\n                <input type="search" placeholder="Search" value={search} onInput={find} />' if text else "",
         "RULES": "".join(f"        {_lit(f.name)}: {_lit(_rule(f))},\n" for f in crud.fields),
+        "NEEDED": (
+            "    # The table wants these in a new row too, and the page leaves them out. Fill them in here: "
+            + ", ".join(re.sub(r"[^\w .-]+", "?", name) for name in crud.needed) + "\n"
+        ) if crud.needed else "",
         "ROW": "".join(f"        {_lit(f.name)}: {_stored(f)},\n" for f in crud.fields),
         "LABELS": ", ".join(f"{_lit(f.name)}: {_lit(f.label)}" for f in crud.fields),
         "BLANK": ", ".join(f"{_lit(f.name)}: {empty.get(f.type, lambda f: _lit(''))(f)}" for f in crud.fields),
@@ -258,7 +278,56 @@ def crud_page(crud: Crud, guard: str) -> str:
         "CELLS": "\n".join(map(_cell, crud.fields)),
         "SPAN": str(len(crud.fields) + 1),
     }
-    return re.sub(r"__([A-Z_]+?)__", lambda m: subs[m.group(1)], _CRUD)
+    code = re.sub(r"__([A-Z_]+?)__", lambda m: subs[m.group(1)], _CRUD)
+    return _virtual(code, crud) if virtual else code
+
+
+def _virtual(code: str, crud: Crud) -> str:
+    """The CRUD page with its table as a virtual list: every row (up to VIRTUAL_ROWS) is loaded, and only the rows
+    in view (and a few around them) are in the page, as with the UI kit's VirtualList."""
+    swaps = [
+        ("    per_page = 15\n", f"    per_page = {VIRTUAL_ROWS}  # one scrolling list: only the rows in view are in the page\n"),
+        (
+            "    confirming = state(None)  # the row whose Delete was clicked once\n",
+            "    confirming = state(None)  # the row whose Delete was clicked once\n"
+            "    top = state(0)  # the first row in view\n",
+        ),
+        (
+            '    arrow = " \\u25B2" if direction == "asc" else " \\u25BC"\n',
+            '    arrow = " \\u25B2" if direction == "asc" else " \\u25BC"\n'
+            "    first = max(0, top - 6)\n    in_view = found[\"items\"][first:top + 18]\n",
+        ),
+        (
+            "    def load(page):\n",
+            f"    def on_scroll(e):\n        top = int(e.target.scrollTop // {_ROW_PX})\n\n    def load(page):\n",
+        ),
+        (
+            "            <table>\n",
+            '            <div class="window" onScroll={on_scroll}>\n'
+            f'            <div style={{f"height:{{len(found[\'items\']) * {_ROW_PX} + {_ROW_PX}}}px;position:relative"}}>\n'
+            f'            <table style={{f"position:absolute;top:{{first * {_ROW_PX}}}px;left:0"}}>\n',
+        ),
+        ("            </table>\n", "            </table>\n            </div>\n            </div>\n"),
+        ('                        for row in found["items"]\n', "                        for row in in_view\n"),
+        (
+            '                <span>{found["total"]} in all, page {found["page"]} of {found["pages"]}</span>\n'
+            '                <button disabled={found["page"] <= 1} onClick={lambda: load(found["page"] - 1)}>Previous</button>\n'
+            '                <button disabled={found["page"] >= found["pages"]} onClick={lambda: load(found["page"] + 1)}>Next</button>\n',
+            f'                <span>{{found["total"]}} in all{{" (the first {VIRTUAL_ROWS:,})" if found["total"] > {VIRTUAL_ROWS} else ""}}</span>\n',
+        ),
+        (
+            '.crud footer { display: flex; gap: 10px; align-items: center; margin-top: 12px }\n',
+            '.crud footer { display: flex; gap: 10px; align-items: center; margin-top: 12px }\n'
+            f'.crud .window {{ height: 480px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px }}\n'
+            f'.crud .window tr {{ height: {_ROW_PX}px }}\n'
+            '.crud .window td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 320px }\n',
+        ),
+    ]
+    for old, new in swaps:
+        if old not in code:
+            raise ScaffoldError("The virtual list could not be made from the CRUD page")  # (a changed template)
+        code = code.replace(old, new, 1)
+    return code.replace(f"`lynpy make:crud {crud.model}`", f"`lynpy make:crud {crud.model} --virtual`", 1)
 
 
 _NUMBER = """def number(value):
@@ -322,7 +391,7 @@ __ROW__    }
         if not changed and Db.connection().dialect != "mysql":  # (MySQL can count a row that held these values as unchanged)
             raise RpcError(f"Not saved: the database left #{id} as it was", 409)
         return exact(id)
-    added = Db.table("__TABLE__").insert(row)
+__NEEDED__    added = Db.table("__TABLE__").insert(row)
     if not added:
         raise RpcError("Not saved: the database didn't take the new row", 409)
     return exact(added)
@@ -471,12 +540,8 @@ def greet_server(name: str) -> str:
 
 def Index():
     Page.title("Welcome to lyn-python")
-    count = state(0)
     name = state("Python Dev")
     reply = state("")
-
-    def inc():
-        count += 1
 
     def say_hi():
         reply = greet_server(name)
@@ -484,8 +549,7 @@ def Index():
     return (
         <section class="card">
             <h1>Welcome to lyn-python</h1>
-            <p>Clicked <strong>{count}</strong> times.</p>
-            <button onClick={inc}>Increment</button>
+            <Counter />
             <hr />
             <div style="display:flex;gap:8px;margin-top:12px">
                 <input value={name} onInput={lambda e: (name := e.target.value)} />
@@ -517,21 +581,46 @@ def echo(id: int, q: str = ""):
     return {"id": id, "q": q}
 '''
 
-_BOOTSTRAP = '''"""Runs once per process: lynpy serve, lynpy migrate, lynpy queue:work."""
+_BOOTSTRAP = '''"""Runs once per process (lynpy serve, lynpy migrate, lynpy queue:work), before any page or function."""
 
 import os
 
 from lyn import Auth, Db, Env, Live, Queue
 
-here = os.path.dirname(os.path.abspath(__file__))
-if os.path.exists(os.path.join(here, ".env")):
-    Env.load(os.path.join(here, ".env"))
-os.makedirs(os.path.join(here, "storage"), exist_ok=True)
-Db.connect(os.path.join(here, "storage", "app.sqlite3"), wal=True, foreign_keys=True)
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+Env.load(os.path.join(root, ".env"))
+# The database: DB_DATABASE in .env (lyn.json's "database" is used when this file connects none)
+Db.connect(os.path.join(root, Env.get("DB_DATABASE", "database/app.sqlite")), wal=True, foreign_keys=True)
 Queue.use_database()
 Live.use_database()
 # The column Auth.attempt() checks, and where an @auth page sends a visitor
 Auth.configure(password_column="password_hash", login_redirect="/auth/login")
+'''
+
+# --minimal and --api: no database code (lyn.json's "database" still gives the app one)
+_BOOTSTRAP_PLAIN = '''"""Runs once per process (lynpy serve, lynpy migrate, lynpy queue:work), before any page or function.
+Connect a database, register services and middleware here: app.use(...)."""
+
+import os
+
+from lyn import Env
+
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+Env.load(os.path.join(root, ".env"))
+'''
+
+_COUNTER = '''def Counter(start: int = 0):
+    count = state(start)
+
+    def inc():
+        count += 1
+
+    return (
+        <div class="counter">
+            <p>Clicked <strong>{count}</strong> times.</p>
+            <button onClick={inc}>Increment</button>
+        </div>
+    )
 '''
 
 _USERS = '''def up(schema, db):
@@ -614,29 +703,67 @@ def Dashboard():
 '''
 
 
-def new_project(preset: str, stamp: str) -> dict[str, str]:
-    """The files of a new project, by path. `stamp` starts the name of its first migration."""
-    config = {"sources": ["ui"], "pages": "ui/pages", "cache": ".lyn-cache", "navigation": "spa", "public": "public"}
-    if preset == "saas":
-        config["bootstrap"] = "bootstrap.py"
+def app_name(folder: str) -> str:
+    """The app's name from its folder: my-shop is "My Shop"."""
+    words = [w for w in re.split(r"[\W_]+", os.path.basename(os.path.normpath(folder))) if w]
+    return " ".join(w[:1].upper() + w[1:] for w in words) or "My App"
+
+
+def _env_text(value: str) -> str:
+    """A value of a .env file that is read back as it was: one line in double quotes, single ones around a backslash."""
+    value = " ".join(value.split())
+    return f"'{value}'" if "\\" in value else '"' + value.replace('"', '\\"') + '"'
+
+
+def new_project(preset: str, stamp: str, name: str = "My App", extension: str = EXTENSIONS[0]) -> dict[str, str]:
+    """The files of a new project, by path: the layout every Lyn port writes (docs/project-structure.md). `stamp`
+    starts the name of its first migration; `extension`: of its source files."""
+    files = _new_files(preset, stamp, name, extension)
+    return {f"{stem(path)}.{extension}" if source_extension(path) else path: content for path, content in files.items()}
+
+
+def _new_files(preset: str, stamp: str, name: str, extension: str) -> dict[str, str]:
+    config = {
+        "name": name,
+        "sources": ["ui"],
+        "pages": "ui/pages",
+        "components": "ui/components",
+        "extension": extension,
+        "public": "public",
+        "cache": ".lyn-cache",
+        "navigation": "spa",
+        "bootstrap": "app/bootstrap.py",
+        "database": "database/app.sqlite",
+        "migrations": "database/migrations",
+        "port": 8080,
+    }
     links = '\n                <a href="/dashboard">Dashboard</a>' if preset == "saas" else ""
     files = {
-        "lyn.json": json.dumps(config, indent=2) + "\n",
+        "lyn.json": json.dumps(config, indent=4, ensure_ascii=False).replace('[\n        "ui"\n    ]', '["ui"]') + "\n",
+        # Sessions and signed links use APP_KEY: without one, each start would sign everyone out
+        ".env": (
+            f"APP_ENV=local\nAPP_NAME={_env_text(name)}\nAPP_KEY={secrets.token_hex(32)}\n"
+            "# The SQLite file (lyn.json \"database\"); app/bootstrap.py may connect another database\n"
+            "DB_DATABASE=database/app.sqlite\n"
+        ),
+        ".gitignore": ".env\n.lyn-cache/\ndatabase/*.sqlite\ndatabase/*.sqlite-*\n__pycache__/\n",
+        "app/bootstrap.py": _BOOTSTRAP if preset == "saas" else _BOOTSTRAP_PLAIN,
         "public/style.css": _STYLE_CSS,
+        "database/migrations/.gitkeep": "",
+    }
+    if preset == "api":
+        files |= {"ui/api/endpoints.lynpy": _API, "ui/pages/.gitkeep": "", "ui/components/.gitkeep": ""}
+        return files
+    files |= {
         "ui/pages/layout.lynpy": _LAYOUT.replace("__LINKS__", links),
         "ui/pages/index.lynpy": _INDEX,
         "ui/pages/about.lynpy": _ABOUT,
+        "ui/components/Counter.lynpy": _COUNTER,
     }
-    if preset == "api":
-        files["ui/api.lynpy"] = _API
     if preset == "saas":
         files |= {
-            "bootstrap.py": _BOOTSTRAP,
             f"database/migrations/{stamp}_create_users.py": _USERS,
-            # Sessions are signed with it: without one, each start would sign everyone out
-            ".env": f"LYN_APP_SECRET={secrets.token_hex(32)}\n",
-            ".gitignore": ".env\n.lyn-cache/\nstorage/\n__pycache__/\n",
-            "ui/api_auth.lynpy": _API_AUTH,
+            "ui/api/auth.lynpy": _API_AUTH,
             "ui/pages/auth/login.lynpy": _LOGIN,
             "ui/pages/auth/signup.lynpy": _SIGNUP,
             "ui/pages/dashboard.lynpy": _DASHBOARD,
@@ -648,3 +775,166 @@ def entry_file(kind: str) -> str:
     """wsgi.py or asgi.py: what the production server loads."""
     name, value = ("application", "wsgi_app") if kind == "wsgi" else ("app", "AsgiApp")
     return f"import os\n\nfrom lyn import {value}\n\n{name} = {value}(os.path.dirname(os.path.abspath(__file__)))\n"
+
+
+# Words that are a plural already, or have none
+_NO_PLURAL = frozenset("people children men women data media series species news information equipment staff feedback".split())
+
+
+def _table_name(name: str) -> str:
+    """A new table's name: blog_post -> blog_posts, people -> people."""
+    return name if name.rpartition("_")[2] in _NO_PLURAL else plural(name)
+
+
+def crud_model(name: str) -> str:
+    """The model of a CRUD page from what was typed: `Task` as it is, a table's name (`blog_posts`) as `BlogPost`."""
+    raw = str(name).strip()
+    if re.fullmatch(r"[a-z][a-z0-9_]*", raw):
+        words = [w for w in raw.split("_") if w]
+        if words[-1] not in _NO_PLURAL and not words[-1].endswith(("us", "is")):
+            words[-1] = singular(words[-1])
+        raw = "".join(w.capitalize() for w in words)
+    return raw
+
+
+def _crud_of(conn: Connection, typed: str) -> tuple[Crud, bool]:
+    """The CRUD page's names, and whether its table is there already. What was typed may be a table's name, which is
+    then used as it is (`people`, not `peoples`), or a model's (`Task`: the table tasks, or task when that exists)."""
+    # (only PostgreSQL tells Users from users)
+    tables = {t if conn.dialect == "postgres" else t.lower(): t for t in conn.tables()}
+    same = str if conn.dialect == "postgres" else str.lower
+    raw = tables.get(same(str(typed).strip()), str(typed).strip())
+    if raw in tables.values():
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", raw):
+            raise ScaffoldError(f"The table {raw} can't have a page made for it: its name has more than letters, digits and _")
+        return Crud(crud_model(snake(raw)), table=raw), True
+    crud = Crud(crud_model(raw))
+    for name in (crud.table, plural(crud.name), crud.name):
+        if name in tables:
+            return Crud(crud.model, table=tables[name]), True
+    return crud, False
+
+
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# Two clicks on Generate are two requests at once
+_crud_lock = threading.Lock()
+
+
+def generate_crud(
+    project: object,
+    model: str,
+    *,
+    fields: str | None = None,
+    virtual: bool = False,
+    guard: str = "@auth",
+    overwrite: bool = False,
+    stamp: str | None = None,
+) -> dict[str, object]:
+    """Writes the CRUD page of `model` into the project's pages folder (`lynpy make:crud`, Studio's CRUD generator).
+
+    Reads the table's columns, or makes the table (a migration, run at once) from `fields`. Returns the page's
+    `path`, `component`, `table` and `route`, the `migration` file made (or None) and the columns `left_out`. An app
+    that compiled before still does: if the new page doesn't fit in it, nothing is written."""
+    with _crud_lock:
+        return _generate_crud(project, model, fields, virtual, guard, overwrite, stamp)
+
+
+def _generate_crud(
+    project: object, model: str, fields: str | None, virtual: bool, guard: str, overwrite: bool, stamp: str | None
+) -> dict[str, object]:
+    from datetime import datetime, timezone
+
+    from .compiler.file_compiler import FileCompiler
+    from .db import Db
+    from .migrations import Migrator
+
+    cfg = project.config  # type: ignore[attr-defined]
+    wanted = parse_fields(fields) if fields else None
+    if cfg.pages_path is None:
+        raise ScaffoldError('This app has no pages folder ("pages" in lyn.json)')
+    conn = Db.connection()
+    crud, there = _crud_of(conn, model)
+    path = target(cfg.pages_path, crud.file, cfg.extension)
+    if os.path.lexists(path) and not overwrite:
+        raise ScaffoldError(f"{path} exists already: pass --force to replace it")
+    if os.path.islink(path):
+        raise ScaffoldError(f"{path} is a symbolic link: replace it by hand")
+    others = {
+        fn.name
+        for file, cf in project.compiled_files.items()  # type: ignore[attr-defined]
+        if file != path
+        for fn in cf.functions
+        if fn.called_from_handlers
+    }
+    for fn in crud.functions:
+        if fn in others:
+            raise ScaffoldError(f"{fn}() is a server function of another page already: rename it first")
+
+    left_out: list[str] = []
+    new_table = not there
+    if new_table and wanted is None:
+        raise ScaffoldError(f"There is no table {crud.table}: say what it holds with --fields=title:string,done:boolean")
+    if there and "id" not in {c["name"] for c in conn.columns(crud.table)}:
+        raise ScaffoldError(f"The table {crud.table} has no id column, which the page finds a row by")
+    if wanted is None:
+        wanted, left_out, crud.needed = read_fields(conn, crud.table)
+    elif not new_table:
+        columns = {c["name"] for c in conn.columns(crud.table)}
+        for f in wanted:
+            if f.name not in columns:
+                raise ScaffoldError(f"The table {crud.table} has no column {f.name}")
+    if not wanted:
+        raise ScaffoldError(f"{crud.table} has no columns to show: name them with --fields")
+    crud.fields = wanted
+
+    code = crud_page(crud, guard, virtual=virtual)
+    FileCompiler.compile_source(code, path)  # never leave a page that doesn't compile
+
+    directory, made = cfg.migrations_path, None
+    if new_table:
+        waiting = [m.name for m in Migrator.files(directory) if m.name.endswith(f"_create_{crud.table}")]
+        if waiting:
+            raise ScaffoldError(f"The migration {waiting[0]} makes the table {crud.table}: run it first (lynpy migrate)")
+        name = f"{stamp or datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}_create_{crud.table}"
+        made = os.path.join(directory, name + ".py")
+    problem = project.new_problem()  # type: ignore[attr-defined]
+    before = None
+    if os.path.isfile(path):
+        with open(path, "rb") as fh:
+            before = fh.read()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as out:
+            out.write(code)
+        why = problem()
+        if why is not None:
+            raise ScaffoldError(f"The page doesn't fit in this app, so it wasn't made: {why}")
+        if made is not None:
+            os.makedirs(directory, exist_ok=True)
+            with open(made, "x", encoding="utf-8") as out:
+                out.write(migration(crud.table, wanted))
+            Migrator().run([(m.name, m.up) for m in Migrator.files(directory) if m.name == name])
+    except BaseException:
+        if before is None:
+            _remove(path)
+        else:
+            with open(path, "wb") as fh:
+                fh.write(before)
+        if made is not None and not conn.has_table(crud.table):
+            _remove(made)
+        raise
+    return {
+        "path": path,
+        "component": crud.component,
+        "table": crud.table,
+        "route": crud.route,
+        "migration": made,
+        "left_out": left_out,
+        "guard": guard,
+    }

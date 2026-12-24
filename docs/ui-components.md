@@ -149,7 +149,7 @@ Out of the box, changes live in the browser and are gone after a reload. Recipe 
 
 ### 3.1 A table from your database
 
-`Db` is available in every `.lynpy` file (set up the connection once in `bootstrap.py`, see
+`Db` is available in every `.lynpy` file (set up the connection once in `app/bootstrap.py`, see
 [Database](database.md)):
 
 ```python
@@ -326,24 +326,23 @@ your machine. Its **UI Kit** tab has:
 
 | Sidebar entry | What you can do |
 | --- | --- |
-| **Built-in UI Kit** | See the four components, read their **Source**, try a live **Demo**, and **+ Add to Project** (same as `lynpy ui:add`) |
-| **Online Explorer** | Browse components on GitHub (by default [lynjsx/python-components](https://github.com/lynjsx/python-components)), filter by category and tag, read Source, Docs and FAQ, run the Demo, and **+ Install** |
+| **Built-in UI Kit** | See the four components and **+ Add to Project** (same as `lynpy ui:add`) |
+| **Online Explorer** | Browse components on GitHub (by default [lynjsx/python-components](https://github.com/lynjsx/python-components)), filter by category and tag, read Source, Docs and FAQ, run the **Demo**, and **+ Install** |
+| **CRUD Generator** | A page that edits a table (same as `lynpy make:crud`) |
 | **Export Bundle** | Turn one of your `.lynpy` files into a `.lyn-ui.json` bundle to share: copy it or download it |
 | **Install Bundle** | Paste a bundle someone shared with you, and install it |
-| **Lock File** | See what you installed from GitHub, and whether any installed file has changed since |
 
 ### How demos are shown safely
 
 A demo runs the component's Python code on your machine, so Studio is careful about it:
 - Demos only render after a request that Studio's own page makes (other websites can't trigger one).
-- For online components, you click **Run demo** after reading the source. Only run demos from people you trust.
+- For online components, you click **Demo** after reading the source. Only run demos from people you trust.
 - The demo of an online component runs in a process of its own: without your app's environment variables (its `.env` is
   in there), in a temporary folder, for at most 10 seconds. The system's sandbox keeps it from the network, from other
   programs and from your files. Where the system has none, as on Windows, Studio says so and doesn't run it. See
   [what a demo can do on your machine](studio-lsp-testing.md#what-a-demo-can-do-on-your-machine).
 - The demo opens in a sandboxed frame: its JavaScript runs, but cannot reach Studio or your app's server
   functions. (So demos that call server functions won't work in Studio; that's expected.)
-- Each demo link works for 10 minutes.
 
 ---
 
@@ -389,8 +388,9 @@ Redirects are followed only within the same host, and a component is never writt
 
 Commit this file with your app. It tells your team exactly which version of each component is installed. If the
 same file is installed again from the same commit and the download doesn't match `sourceSha256`, Studio refuses to
-install it, because the content of a commit never changes. **UI Kit → Lock File** lists installed files that are
-missing or were edited since. Editing your copy is fine; the list just reminds you that it differs.
+install it, because the content of a commit never changes. `RemoteRegistry.verify_lock("lyn-ui.lock.json")` lists the
+installed files that are missing or were edited since. Editing your copy is fine; the list just reminds you that it
+differs.
 
 ---
 
@@ -424,6 +424,10 @@ A bundle is one JSON file with the source and some facts about it. It uses Lyn P
     "source": "def Badge(label: str):\n    return <span class=\"badge\">{label}</span>\n"
 }
 ```
+
+A component that renders others of your project names them under `"requires": ["Avatar"]` when you export it in
+Studio. A bundle holds one file: export those too, and install them first. Studio's **Install Bundle** refuses a
+bundle whose required components your project doesn't have, and names them.
 
 Before writing anything, `ui:install` checks that:
 - the bundle is for lyn-python (bundles for Lyn PHP's `.lyn` or Java's `.lynj` are refused);

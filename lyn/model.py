@@ -410,13 +410,15 @@ class Model:
 
     @classmethod
     def _broadcast(cls, action: str, row_id: Any) -> None:
+        from .db import LiveNotice
+
         conn = _connection_of(cls)
         if cls.live_channel != cls._table():
             conn.table_changed(cls._table())
         if cls.live_channel:
             channel, payload = cls.live_channel, {"action": action, "id": row_id}
             # Inside a transaction the write isn't visible yet (and may roll back): notify once it has committed
-            conn.after_commit(lambda: LiveHub.notify(channel, payload))
+            conn.after_commit(LiveNotice(channel, lambda: LiveHub.notify_written(channel, conn, payload)))
 
 
 def _connection_of(model: Any) -> Connection:

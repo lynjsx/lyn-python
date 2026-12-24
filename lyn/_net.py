@@ -11,30 +11,34 @@ _ADDRESS_HEADERS = (
     "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "cf-connecting-ipv6", "true-client-ip", "x-client-ip",
     "x-cluster-client-ip", "fly-client-ip", "fastly-client-ip",
 )  # fmt: skip
-# Also at the end of a longer name: X-Original-Forwarded-For, X-Vercel-Forwarded-For
-_ADDRESS_ENDINGS = ("forwarded-for", *_ADDRESS_HEADERS)
+# Also at the end of a longer name: X-Original-Forwarded-For, X-Vercel-Forwarded-For, X-Envoy-Connecting-IP
+_ADDRESS_ENDINGS = ("forwarded-for", "real-ip", "connecting-ip", "connecting-ipv6", "client-ip")
+# Of those, the names known to be a proxy's: only they can say that a proxy connects for this computer. Another one
+# (X-Acme-Client-IP) can only show that the visitor is elsewhere
+_KNOWN_ENDINGS = ("forwarded-for", *_ADDRESS_HEADERS)
 # The name the visitor used, from a proxy that asks this server for another one
 _NAME_HEADERS = ("x-forwarded-host", "x-original-host")
 # Added only by networks that are never on this computer
 _CDN_HEADERS = ("cf-ray", "cdn-loop")
 _HOP = re.compile(r"(?:\[([^\[\]]+)\]|([^:\[\]]+))(?::[0-9]+)?")
-# Each for= up to the next separator: what follows an address (`for=127.0.0.1 for=203.0.113.9`, `for="127.0.0.1"x`)
-# belongs to it, and makes it one that can't be read
-_FORWARDED_FOR = re.compile(r'(?:^|[;,])\s*for\s*=\s*((?:"[^"]*")?[^;,]*)', re.IGNORECASE)
+# One `name=value` of a Forwarded header, or only separators at its end
+_FORWARDED_PAIR = re.compile(
+    r'[ \t;,]*(?:([\w!#$%&\'*+.^`|~-]+)[ \t]*=[ \t]*("(?:[^"\\]|\\.)*"|[^\s;,"\\]+)[ \t]*(?=[;,]|\Z)|\Z)', re.ASCII
+)
+# A name or an IPv4 address, maybe with a port; or an IPv6 one in brackets
+_HOST = re.compile(r"(?:\[([0-9a-f:.]+)\]|([a-z0-9_-][a-z0-9_.-]*))(?::[0-9]*)?")
 
 
-def is_local_visitor(request: Any, peer: str | None = None) -> bool:
+def is_local_visitor(request: Any) -> bool:
     """Whether a request comes from this computer, for what only the developer may use (Lyn Studio, hot reload, the
     Admin Console without a password, its quick sign-in).
 
     A connection from 127.0.0.1 isn't enough: a tunnel (ngrok, cloudflared) or a reverse proxy runs on this computer
     too, and connects from 127.0.0.1 for a visitor anywhere. Most say in a header for whom, so that has to be this
     computer as well. Headers only ever make a visitor less local. What passes on no address (`ssh -R`, `ngrok tcp`,
-    nginx with only `proxy_pass`) can't be told from a browser here.
-
-    `peer`: the address that connected, when that isn't `request.remote_ip`. Without an address nobody is local."""
-    connected = request.remote_ip if peer is None else peer
-    return is_loopback(connected) and remote_header(request.headers, through_server=request.through_server) is None
+    nginx with only `proxy_pass`) can't be told from a browser here. A connection
+    without an address is nobody's."""
+    return is_loopback(request.remote_ip) and remote_header(request.headers, through_server=request.through_server) is None
 
 
 def remote_header(headers: Mapping[str, Any], *, through_server: bool = False) -> str | None:
@@ -54,28 +58,55 @@ def remote_header(headers: Mapping[str, Any], *, through_server: bool = False) -
 
     names = [*_ADDRESS_HEADERS, *(n for n in given if n.endswith(_ADDRESS_ENDINGS) and n not in _ADDRESS_HEADERS)]
     said = [(name, value, value.split(",")) for name in names for value in given.get(name, [])]
-    said += [("forwarded", value, hops) for value in given.get("forwarded", []) if (hops := _FORWARDED_FOR.findall(value))]
+    named = [(name, value, value.split(",")) for name in _NAME_HEADERS for value in given.get(name, [])]
+    for value in given.get("forwarded", []):
+        parts = _forwarded(value)
+        if parts is None:
+            return f"forwarded: {value[:100]}"
+        said += [("forwarded", value, [part or "unknown" for part in parts["for"]])] if parts["for"] else []
+        named.append(("forwarded", value, parts["host"]))
     for name, value, hops in said:
         if through_server or not all(_is_loopback_hop(hop) for hop in hops):
             return f"{name}: {value[:100]}"
     host = host_name(str(headers.get("host") or ""))
-    for name in _NAME_HEADERS:
-        for value in given.get(name, []):
-            if any(n and not is_local_host(n) and host_name(n) != host for n in (v.strip(' \t"') for v in value.split(","))):
-                return f"{name}: {value[:100]}"
+    for name, value, hosts in named:
+        if any(h and not is_local_host(h) and (host is None or host_name(h) != host) for h in map(_unquoted, hosts)):
+            return f"{name}: {value[:100]}"
+    for_whom = any(name == "forwarded" or name.endswith(_KNOWN_ENDINGS) for name, _, _ in said)
     for name, values in given.items():
         by_proxy = name in ("forwarded", "via", *_NAME_HEADERS) or name.startswith("x-forwarded-")
-        if name in _CDN_HEADERS or (by_proxy and not said):
+        if name in _CDN_HEADERS or (by_proxy and not for_whom):
             return f"{name}: {values[0][:100]}"
     return None
+
+
+def _forwarded(value: str) -> dict[str, list[str]] | None:
+    """The `for` and `host` values of a Forwarded header (RFC 7239), or None when it doesn't read from end to end: a
+    visitor sends its first part and the proxy adds the rest, which text after a value (`for=127.0.0.1 x`), an open
+    quote or a `for=` without a separator before it would hide."""
+    found: dict[str, list[str]] = {"for": [], "host": []}
+    at = 0
+    while at < len(value):
+        m = _FORWARDED_PAIR.match(value, at)
+        if m is None:
+            return None
+        at = m.end()
+        if (m.group(1) or "").lower() in found:
+            given = m.group(2)
+            found[m.group(1).lower()].append(re.sub(r"\\(.)", r"\1", given[1:-1]).strip() if given[0] == '"' else given)
+    return found
+
+
+def _unquoted(value: str) -> str:
+    """Without the white space around it and one pair of quotes. A quote alone stays: that is no address or name."""
+    value = value.strip(" \t")
+    return value[1:-1].strip(" \t") if len(value) > 1 and value[0] == value[-1] == '"' else value
 
 
 def _is_loopback_hop(hop: str) -> bool:
     """One address of such a header, maybe in quotes and with a port. Anything else ("unknown", two addresses, a quote
     the visitor left open that swallowed what the proxy added) isn't this computer's; an empty one says nothing."""
-    hop = hop.strip()
-    if len(hop) > 1 and hop[0] == hop[-1] == '"':
-        hop = hop[1:-1].strip()
+    hop = _unquoted(hop)
     m = _HOP.fullmatch(hop)
     address = (m.group(1) or m.group(2)) if m else hop
     return not hop or is_loopback(address)
@@ -97,14 +128,17 @@ def is_loopback(value: Any) -> bool:
 
 
 def host_name(host: str) -> str | None:
-    """The name in a Host header, lowercased, without its port or IPv6 brackets."""
-    h = str(host or "").strip().lower()
-    if h.startswith("["):
-        end = h.find("]")
-        return h[1:end] if end > 1 and re.fullmatch(r"(?::[0-9]*)?", h[end + 1 :]) else None
-    if h.count(":") == 1:
-        h = h.split(":", 1)[0]
-    return h or None
+    """The name in a Host header, lowercased, without its port or IPv6 brackets. None when it isn't one from end to end:
+    what is left of `localhost:80@evil.test` or `[::1].evil.test` names nothing."""
+    text = str(host or "").strip(" \t").lower()
+    m = _HOST.fullmatch(text)
+    if m is not None and m.group(2):
+        return m.group(2)
+    try:  # (without brackets: from a list of allowed names)
+        ipaddress.IPv6Address(m.group(1) if m is not None else text)
+    except ValueError:
+        return None
+    return m.group(1) if m is not None else text
 
 
 def is_local_host(host: str) -> bool:

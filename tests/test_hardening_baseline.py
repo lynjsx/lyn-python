@@ -115,10 +115,11 @@ class HardeningBaselineTest(unittest.TestCase):
     # H-02 Production never shows exception messages, even with debug on.
     def test_h02_no_exception_details_in_production(self) -> None:
         app = self.app({"ui/api.lynpy": "@route('/api/boom')\ndef boom():\n    raise RuntimeError('password=hunter2')\n"}, debug=True)
-        self.assertIn("hunter2", call(app, "GET", "/api/boom").body_string)
+        self.assertIn('"error": "password=', call(app, "GET", "/api/boom").body_string)
         os.environ["APP_ENV"] = "production"
         res = call(app, "GET", "/api/boom")
         self.assertEqual(res.status, 500)
+        self.assertNotIn("password=", res.body_string)
         self.assertNotIn("hunter2", res.body_string)
         self.assertFalse(app.project.config.debug_enabled())
 

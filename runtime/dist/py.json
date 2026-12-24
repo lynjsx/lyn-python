@@ -18,6 +18,7 @@
   "isTruthy": "function isTruthy(r){return null!=r&&!1!==r&&0!==r&&\"\"!==r&&(Array.isArray(r)?r.length>0:!isDict(r)||Object.keys(r).length>0)}",
   "toIter": "function toIter(r){return null==r?[]:Array.isArray(r)?r:\"string\"==typeof r?Array.from(r):isDict(r)?dkeys(r):\"function\"==typeof r[Symbol.iterator]?Array.from(r):[]}",
   "typeName": "function typeName(t){return null==t?\"NoneType\":\"boolean\"==typeof t?\"bool\":\"number\"==typeof t?Number.isInteger(t)?\"int\":\"float\":\"string\"==typeof t?\"str\":Array.isArray(t)?\"list\":isDict(t)?\"dict\":t instanceof Error?errName(t):\"function\"==typeof t?\"function\":typeof t}",
+  "noMethod": "function noMethod(t,e,o){if(null!==t&&\"object\"==typeof t&&!Array.isArray(t)&&!isDict(t)&&\"function\"==typeof t[e])return t[e](...o);const r=isDict(t)&&[\"append\",\"extend\",\"insert\",\"remove\"].includes(e)?\" (a dict gets a key with d[key] = value and loses one with d.pop(key))\":\"\";throw pyError(\"AttributeError\",\"'\"+typeName(t)+\"' object has no attribute '\"+e+\"'\"+r)}",
   "pyError": "function pyError(r,n){const o=new Error(n);return o.name=r,o}",
   "mkErr": "function mkErr(r,n){const t=null==n?[]:Array.isArray(n)?n:[n];let e=\"\";1===t.length?e=\"KeyError\"===r?reprOf(t[0]):toStr(t[0]):t.length>1&&(e=\"(\"+t.map(r=>reprOf(r)).join(\", \")+\")\");const o=pyError(r,e);return o.args=t,o}",
   "errName": "function errName(r){if(!r||\"object\"!=typeof r)return\"Exception\";const e=r.name;return\"ReferenceError\"===e?\"NameError\":\"RangeError\"===e?/call stack/i.test(r.message||\"\")?\"RecursionError\":\"ValueError\":\"TypeError\"===e||\"SyntaxError\"===e?e:\"LynServerError\"===e?\"RpcError\":e&&\"Error\"!==e&&\"AbortError\"!==e?e:\"Exception\"}",
@@ -110,8 +111,8 @@
   "enumerate": "enumerate(e,r){const t=void 0===r?0:r;return toIter(e).map((e,r)=>[t+r,e])}",
   "zip": "zip(...t){const n=t.map(toIter);if(0===n.length)return[];const r=Math.min(...n.map(t=>t.length)),e=[];for(let t=0;t<r;t++)e.push(n.map(n=>n[t]));return e}",
   "sorted": "sorted(r,t,o){const e=toIter(r).slice(),p=t?e.map(r=>t(r)):e,s=e.map((r,t)=>t);return s.sort((r,t)=>{const e=pycmp(p[r],p[t]);return o?-e:e}),s.map(r=>e[r])}",
-  "sort": "sort(r,t,o){if(!Array.isArray(r))throw pyError(\"AttributeError\",\"'\"+typeName(r)+\"' object has no attribute 'sort'\");const e=py.sorted(r,t,o);for(let t=0;t<e.length;t++)r[t]=e[t];return null}",
-  "reverse": "reverse(r){if(!Array.isArray(r))throw pyError(\"AttributeError\",\"'\"+typeName(r)+\"' object has no attribute 'reverse'\");return r.reverse(),null}",
+  "sort": "sort(r,t,o){if(!Array.isArray(r))return noMethod(r,\"sort\",[]);const e=py.sorted(r,t,o);for(let t=0;t<e.length;t++)r[t]=e[t];return null}",
+  "reverse": "reverse:r=>Array.isArray(r)?(r.reverse(),null):noMethod(r,\"reverse\",[])",
   "reversed": "reversed:e=>toIter(e).slice().reverse()",
   "list": "list:i=>void 0===i?[]:toIter(i).slice()",
   "set": "set(o){const t=[];for(const e of toIter(o))t.some(o=>py.eq(o,e))||t.push(e);return t}",
@@ -154,19 +155,20 @@
   "zfill": "zfill(e,r){const t=String(e??\"\"),n=cpLen(t);return n>=r?t:\"-\"===t[0]||\"+\"===t[0]?t[0]+\"0\".repeat(r-n)+t.slice(1):\"0\".repeat(r-n)+t}",
   "removeprefix": "removeprefix(r,t){const e=String(r??\"\"),i=String(t??\"\");return\"\"!==i&&e.startsWith(i)?e.slice(i.length):e}",
   "removesuffix": "removesuffix(e,n){const r=String(e??\"\"),t=String(n??\"\");return\"\"!==t&&r.endsWith(t)?r.slice(0,-t.length):r}",
-  "get": "get:(y,e,i)=>isDict(y)&&hasOwn(y,pykey(e))?y[pykey(e)]:void 0===i?null:i",
-  "keys": "keys:s=>isDict(s)?dkeys(s):[]",
-  "values": "values:a=>isDict(a)?dkeys(a).map(s=>a[s]):[]",
-  "items": "items:i=>isDict(i)?dkeys(i).map(s=>[s,i[s]]):[]",
-  "update": "update(r,e){if(!isDict(r))return null;if(isDict(e))for(const s of dkeys(e))dset(r,s,e[s]);else if(Array.isArray(e))for(const s of e)Array.isArray(s)&&s.length>=2&&dset(r,pykey(s[0]),s[1]);return null}",
-  "setdefault": "setdefault(t,e,n){if(!isDict(t))return null;const l=pykey(e);return hasOwn(t,l)||dset(t,l,void 0===n?null:n),t[l]}",
-  "pop": "pop(r,e,o){if(Array.isArray(r)){if(0===r.length)throw pyError(\"IndexError\",\"pop from empty list\");if(void 0===e)return r.pop();let o=seqIndex(r,e,\"list\");if(o<0&&(o+=r.length),o<0||o>=r.length)throw pyError(\"IndexError\",\"pop index out of range\");return r.splice(o,1)[0]}if(isDict(r)){const t=pykey(e);if(hasOwn(r,t)){const e=r[t];return ddel(r,t),e}if(void 0===o)throw mkErr(\"KeyError\",[e]);return o}return null}",
-  "append": "append:(r,a)=>(Array.isArray(r)&&r.push(a),null)",
-  "extend": "extend:(r,a)=>(Array.isArray(r)&&r.push(...toIter(a)),null)",
-  "insert": "insert(r,n,t){if(Array.isArray(r)){const a=n<0?Math.max(0,r.length+n):Math.min(r.length,n);r.splice(a,0,t)}return null}",
-  "remove": "remove(r,e){if(Array.isArray(r)){const i=r.findIndex(r=>py.eq(r,e));if(i<0)throw pyError(\"ValueError\",\"list.remove(x): x not in list\");r.splice(i,1)}return null}",
-  "clear": "clear(r){if(Array.isArray(r))r.length=0;else if(isDict(r))for(const e of Object.keys(r))ddel(r,e);return null}",
-  "copy": "copy:r=>Array.isArray(r)?r.slice():isDict(r)?dcopy(r):r",
+  "get": "get:(e,o,t)=>isDict(e)?hasOwn(e,pykey(o))?e[pykey(o)]:void 0===t?null:t:noMethod(e,\"get\",[o])",
+  "keys": "keys:e=>isDict(e)?dkeys(e):noMethod(e,\"keys\",[])",
+  "values": "values:a=>isDict(a)?dkeys(a).map(e=>a[e]):noMethod(a,\"values\",[])",
+  "items": "items:e=>isDict(e)?dkeys(e).map(i=>[i,e[i]]):noMethod(e,\"items\",[])",
+  "unpack_dict": "unpack_dict(r){if(!isDict(r))throw pyError(\"TypeError\",\"'\"+typeName(r)+\"' object is not a mapping\");return py.items(r)}",
+  "update": "update(r,e){if(!isDict(r))return noMethod(r,\"update\",[e]);if(isDict(e))for(const t of dkeys(e))dset(r,t,e[t]);else if(Array.isArray(e))for(const t of e)Array.isArray(t)&&t.length>=2&&dset(r,pykey(t[0]),t[1]);else if(void 0!==e)throw pyError(\"TypeError\",\"'\"+typeName(e)+\"' object is not iterable\");return null}",
+  "setdefault": "setdefault(t,e,n){if(!isDict(t))return noMethod(t,\"setdefault\",[e,n]);const s=pykey(e);return hasOwn(t,s)||dset(t,s,void 0===n?null:n),t[s]}",
+  "pop": "pop(r,o,e){if(Array.isArray(r)){if(0===r.length)throw pyError(\"IndexError\",\"pop from empty list\");if(void 0===o)return r.pop();let e=seqIndex(r,o,\"list\");if(e<0&&(e+=r.length),e<0||e>=r.length)throw pyError(\"IndexError\",\"pop index out of range\");return r.splice(e,1)[0]}if(isDict(r)){const t=pykey(o);if(hasOwn(r,t)){const o=r[t];return ddel(r,t),o}if(void 0===e)throw mkErr(\"KeyError\",[o]);return e}return noMethod(r,\"pop\",[])}",
+  "append": "append:(a,p)=>Array.isArray(a)?(a.push(p),null):noMethod(a,\"append\",[p])",
+  "extend": "extend(r,e){if(!Array.isArray(r))return noMethod(r,\"extend\",[e]);if(null==e||isNum(e))throw pyError(\"TypeError\",\"'\"+typeName(e)+\"' object is not iterable\");for(const t of toIter(e).slice())r.push(t);return null}",
+  "insert": "insert(r,n,t){if(!Array.isArray(r))return noMethod(r,\"insert\",[n,t]);const e=n<0?Math.max(0,r.length+n):Math.min(r.length,n);return r.splice(e,0,t),null}",
+  "remove": "remove(r,e){if(!Array.isArray(r))return noMethod(r,\"remove\",void 0===e?[]:[e]);const o=r.findIndex(r=>py.eq(r,e));if(o<0)throw pyError(\"ValueError\",\"list.remove(x): x not in list\");return r.splice(o,1),null}",
+  "clear": "clear(r){if(Array.isArray(r))r.length=0;else{if(!isDict(r))return noMethod(r,\"clear\",[]);for(const e of Object.keys(r))ddel(r,e)}return null}",
+  "copy": "copy:o=>Array.isArray(o)?o.slice():isDict(o)?dcopy(o):noMethod(o,\"copy\",[])",
   "index": "index(r,t,o,n){if(\"string\"==typeof r){const i=findIn(r,t,o,n,!1);if(i<0)throw pyError(\"ValueError\",\"substring not found\");return i}if(Array.isArray(r)){const o=r.findIndex(r=>py.eq(r,t));if(o<0)throw pyError(\"ValueError\",reprOf(t)+\" is not in list\");return o}throw pyError(\"AttributeError\",\"'\"+typeName(r)+\"' object has no attribute 'index'\")}",
   "z_index": "z_index:(o,e)=>(({base:0,dropdown:1e3,sticky:1100,overlay:1200,modal:1300,popover:1400,toast:1500,tooltip:1600}[String(o||\"base\")]??0)+(Number(e)||0))",
   "z_index_next": "z_index_next(n){const e=zStore(),o=String(n||\"modal\"),r=(void 0!==e[o]?e[o]:py.z_index(o,0))+1;return e[o]=r,r}",
@@ -215,6 +217,11 @@
   "typeName": [
    "isDict",
    "errName"
+  ],
+  "noMethod": [
+   "isDict",
+   "typeName",
+   "pyError"
   ],
   "pyError": [],
   "mkErr": [
@@ -560,12 +567,10 @@
   ],
   "sort": [
    "sorted",
-   "typeName",
-   "pyError"
+   "noMethod"
   ],
   "reverse": [
-   "typeName",
-   "pyError"
+   "noMethod"
   ],
   "reversed": [
    "toIter"
@@ -695,55 +700,83 @@
   "get": [
    "hasOwn",
    "pykey",
-   "isDict"
+   "isDict",
+   "noMethod"
   ],
   "keys": [
    "dkeys",
-   "isDict"
+   "isDict",
+   "noMethod"
   ],
   "values": [
    "dkeys",
-   "isDict"
+   "isDict",
+   "noMethod"
   ],
   "items": [
    "dkeys",
-   "isDict"
+   "isDict",
+   "noMethod"
+  ],
+  "unpack_dict": [
+   "items",
+   "isDict",
+   "typeName",
+   "pyError"
   ],
   "update": [
    "dkeys",
    "dset",
    "pykey",
-   "isDict"
+   "isDict",
+   "typeName",
+   "noMethod",
+   "pyError"
   ],
   "setdefault": [
    "hasOwn",
    "dset",
    "pykey",
-   "isDict"
+   "isDict",
+   "noMethod"
   ],
   "pop": [
    "hasOwn",
    "ddel",
    "pykey",
    "isDict",
+   "noMethod",
    "pyError",
    "mkErr",
    "seqIndex"
   ],
-  "append": [],
-  "extend": [],
-  "insert": [],
+  "append": [
+   "noMethod"
+  ],
+  "extend": [
+   "isNum",
+   "toIter",
+   "typeName",
+   "noMethod",
+   "pyError"
+  ],
+  "insert": [
+   "noMethod"
+  ],
   "remove": [
    "eq",
+   "noMethod",
    "pyError"
   ],
   "clear": [
    "ddel",
-   "isDict"
+   "isDict",
+   "noMethod"
   ],
   "copy": [
    "dcopy",
-   "isDict"
+   "isDict",
+   "noMethod"
   ],
   "index": [
    "eq",

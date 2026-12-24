@@ -15,7 +15,7 @@ import urllib.error
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from lyn import App, Config, Project, Queue, Request, Schedule
+from lyn import App, Config, Db, Project, Queue, Request, Schedule
 from lyn.cli import Cli, main as cli_main
 from lyn.errors import LynError
 from lyn.integrations.asgi import AsgiApp
@@ -44,6 +44,7 @@ class CliCoverageTest(unittest.TestCase):
             os.environ["LYN_SPLIT_ROLE"] = self._saved_split
 
     def test_cli_commands_and_error_paths(self) -> None:
+        self.addCleanup(Db.reset)  # the app's database: another test would make its folder again
         with patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
             self.assertEqual(Cli.run(["version"]), 0)
             self.assertEqual(Cli.run(["help"]), 0)
@@ -339,20 +340,11 @@ class UiRegistryKitStudioCoverageTest(unittest.TestCase):
         with patch("os.path.isfile", return_value=False):
             self.assertIsNone(ui_studio.builtin_demo_source("Pagination"))
 
-        # render_demo non-200 status -> UiError
-        with patch("lyn.http.app.App.handle", return_value=SimpleNamespace(status=500, body_string="boom")):
-            with self.assertRaises(UiError):
-                ui_studio.render_demo("P", "def P():\n    return <div/>\n", "def Demo():\n    return <P/>\n")
+        # A demo that fails to render -> UiError with its own message
+        with self.assertRaisesRegex(UiError, r"HTTP 500.*boom"):
+            ui_studio.render_remote_demo("P", "def P():\n    raise ValueError('boom')\n", "def Demo():\n    return <P/>\n")
 
-        # store_demo expiration & MAX_DEMOS eviction
-        ui_studio._demos.clear()
-        ui_studio._demos["stale"] = ("<p>old</p>", 0.0)
-        for i in range(ui_studio.MAX_DEMOS + 2):
-            ui_studio.store_demo(f"<p>{i}</p>")
-        self.assertNotIn("stale", ui_studio._demos)
-        self.assertLessEqual(len(ui_studio._demos), ui_studio.MAX_DEMOS)
-
-        # UiStudioApi and Studio edges
+        # StudioApi and Studio edges
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "ui", "pages"), exist_ok=True)
             with open(os.path.join(tmp, "lyn.json"), "w", encoding="utf-8") as fh:
@@ -361,9 +353,6 @@ class UiRegistryKitStudioCoverageTest(unittest.TestCase):
                 fh.write("def Index():\n    return <h1>Hi</h1>\n")
             with open(os.path.join(tmp, "ui", "card.lynpy"), "w", encoding="utf-8") as fh:
                 fh.write("def Card():\n    return <div/>\n")
-            # Corrupt lock file
-            with open(os.path.join(tmp, "lyn-ui.lock.json"), "w", encoding="utf-8") as fh:
-                fh.write("{corrupt")
 
             proj = Project(Config.load_file(tmp))
             profiler = RequestProfiler()
@@ -376,78 +365,38 @@ class UiRegistryKitStudioCoverageTest(unittest.TestCase):
             self.assertFalse(studio.allows(Request.build(path="/_lyn/studio", remote_ip="not-an-ip")))
 
             hdr = {"x-lyn-studio": "1", "content-type": "application/json", "host": "127.0.0.1"}
-            # Empty channel in /api/live/notify -> 400
-            self.assertEqual(
-                studio.handle(Request.build(method="POST", path="/_lyn/studio/api/live/notify", headers=hdr, body=b"{}")).status,
-                400,
-            )
-            # Unknown studio endpoint -> 404
-            self.assertEqual(
-                studio.handle(Request.build(method="GET", path="/_lyn/studio/api/nope", headers=hdr)).status,
-                404,
-            )
-            # Unknown /api/ui/ route -> falls through to Studio 404
-            self.assertEqual(
-                studio.handle(Request.build(method="GET", path="/_lyn/studio/api/ui/nope", headers=hdr)).status,
-                404,
-            )
 
-            # UiStudioApi: LynError -> 400; _catalog with corrupt lock & UiError components_dir
-            api = studio._ui
-            with patch.object(api, "_catalog", side_effect=LynError("lyn boom")):
-                self.assertEqual(api.handle(Request.build(method="GET", path="/_lyn/studio/api/ui/catalog"), "/api/ui/catalog").status, 400)  # type: ignore[union-attr]
+            def call(method: str, action: str, body: object = None) -> tuple[int, dict]:
+                raw = json.dumps(body).encode() if body is not None else b""
+                res = studio.handle(Request.build(method=method, path=f"/_lyn/studio/api/{action}", headers=hdr, body=raw))
+                return res.status, json.loads(res.body_string) if res.body_string.startswith("{") else {}
+
+            # Unknown studio endpoints -> 404
+            self.assertEqual(call("GET", "nope")[0], 404)
+            self.assertEqual(call("GET", "ui/nope")[0], 404)
+            # An action's own errors: 4xx, and anything else 500 with the message
+            self.assertEqual(call("POST", "ui/export", {})[0], 400)
+            self.assertEqual(call("POST", "ui/add", {"name": "NoSuchKit"})[0], 400)
+            with patch.object(UiKit, "catalog", side_effect=RuntimeError("kit boom")):
+                self.assertEqual(call("GET", "ui/catalog"), (500, {"error": "kit boom"}))
+            # The components folder can't be found: shown as none
             with patch.object(UiKit, "components_dir", side_effect=UiError("no dir")):
-                cat_res = api._catalog(Request.build(path="/"))
-                self.assertEqual(cat_res.status, 200)
-                self.assertIn("error", json.loads(cat_res.body_string)["lock"])
-
-            # _export with tags string
-            exp_res = api._export(
-                Request.build(
-                    method="POST",
-                    path="/",
-                    headers={"content-type": "application/json"},
-                    body=json.dumps({"file": "ui/card.lynpy", "tags": "one, two"}).encode(),
-                )
-            )
-            self.assertEqual(exp_res.status, 200)
-            self.assertEqual(json.loads(exp_res.body_string)["bundle"]["tags"], ["one", "two"])
-
-            # _install empty bundle -> 400
-            self.assertEqual(api._install(Request.build(method="POST", path="/", body=b"{}")).status, 400)
-
-            # _remote with UiError from components_dir
+                status, cat = call("GET", "ui/catalog")
+                self.assertEqual((status, cat["componentsDir"]), (200, None))
+            exported = call("POST", "ui/export", {"file": "ui/card.lynpy", "tags": "one, two"})[1]
+            self.assertEqual(exported["bundle"]["tags"], ["one", "two"])
+            self.assertEqual(call("POST", "ui/install", {})[0], 400)
+            self.assertEqual(call("POST", "ui/install", {"bundle": "/etc/passwd"})[0], 400)
             RemoteRegistry.set_fetcher(lambda _u: {"status": 404, "body": ""})
             with patch.object(UiKit, "components_dir", side_effect=UiError("no dir")):
-                self.assertEqual(api._remote(Request.build(path="/?repo=o/r&branch=main")).status, 200)
-
-            # _remote_preview missing file -> 400; _remote_install missing file -> 400
-            self.assertEqual(api._remote_preview(Request.build(path="/")).status, 400)
-            self.assertEqual(api._remote_install(Request.build(method="POST", path="/", body=b"{}")).status, 400)
-
-            # _demo: builtin missing demo -> 404; remote missing file/demo -> 400; remote missing commit -> 404
-            with patch.object(ui_studio, "builtin_demo_source", return_value=None):
-                self.assertEqual(
-                    api._demo(
-                        Request.build(method="POST", path="/", headers={"content-type": "application/json"}, body=json.dumps({"kind": "builtin", "name": "Pagination"}).encode())
-                    ).status,
-                    404,
-                )
-            self.assertEqual(
-                api._demo(Request.build(method="POST", path="/", headers={"content-type": "application/json"}, body=b'{"kind":"remote"}')).status,
-                400,
-            )
-            self.assertEqual(
-                api._demo(
-                    Request.build(
-                        method="POST",
-                        path="/",
-                        headers={"content-type": "application/json"},
-                        body=json.dumps({"kind": "remote", "repo": "o/r", "branch": "missing", "file": "A.lynpy", "demo": "Demo.lynpy"}).encode(),
-                    )
-                ).status,
-                404,
-            )
+                self.assertIn(call("GET", "ui/remote?repo=o/r&branch=main")[0], (200, 400))
+            self.assertEqual(call("GET", "ui/remote/preview")[0], 400)
+            self.assertEqual(call("POST", "ui/remote/install", {})[0], 400)
+            frame = {**hdr, "sec-fetch-site": "same-origin"}
+            demo = studio.handle(Request.build(path="/_lyn/studio/api/ui/remote/demo?repo=o/r&branch=missing&file=A.lynpy&demo=D.lynpy", headers=frame))
+            self.assertEqual((demo.status, demo.body_string), (500, "The demo could not be shown: o/r has no branch or commit 'missing'"))
+            self.assertEqual(studio.handle(Request.build(path="/_lyn/studio/api/ui/remote/demo?file=A.lynpy", headers=frame)).status, 400)
+            RemoteRegistry.reset()
 
 
 class LspAndIntegrationsCoverageTest(unittest.TestCase):

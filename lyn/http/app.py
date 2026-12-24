@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -15,10 +16,13 @@ import weakref
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import quote, urlsplit
 
+from .. import error_details
 from .._json import dumps as json_dumps
 from .._net import parse_ip, rate_limit_address
+from ..activity_store import ActivityStore
 from ..auth import Auth
 from ..config import Config
+from ..db import record_queries, recorded_queries, stop_recording
 from ..env import Env
 from ..errors import AuthError, CompileError, LynError, RateLimitError, RpcError, ValidationError
 from ..project import EndpointRoute, PageRoute, Project
@@ -26,11 +30,11 @@ from ..middleware import Middleware, middleware_of, user_after
 from ..runtime.browser_runtime import BrowserRuntime
 from ..runtime.live_hub import LiveEvent, LiveHub
 from ..runtime.raw_html import RawHtml
-from ..runtime.server_registry import check_auth, check_permissions, coerce_argument, parse_annotation, public_error
+from ..runtime.server_registry import check_auth, check_permissions, coerce_argument, parse_annotation
 from ..service import SIG_HEADER, Service
 from ..storage import Storage
 from ..studio import RequestProfiler, Studio
-from .request import JsonBodyError, PayloadTooLarge, Request
+from .request import BodyCutShort, JsonBodyError, PayloadTooLarge, Request
 from .response import Response
 
 log = logging.getLogger("lyn")
@@ -75,7 +79,10 @@ def is_cross_site(req: Request) -> bool:
         return False
     if origin == "null":
         return True
-    netloc = urlsplit(origin).netloc.lower()
+    try:
+        netloc = urlsplit(origin).netloc.lower()
+    except ValueError:  # `http://[::1`: no browser's
+        return True
     hosts = {req.header("host").strip().lower()}
     fwd = req.header("x-forwarded-host").split(",", 1)[0].strip().lower()
     if fwd:
@@ -170,9 +177,11 @@ class App:
         self.project = project
         self._middlewares: list[Callable[[Request, Callable[[Request], Response]], Response]] = []
         self._profiler = RequestProfiler()
+        self._serving = False
         self._studio = Studio(project, self._profiler)
         self._admin: Any = None
         self._live_slots = _Slots()
+        self._not_static: set[str] = set()  # addresses of pages and endpoints, for which public/ has no file
         if project.config.hot_reload:
             self._enable_dev_admin()
         # bootstrap.py's `app` is this App: what it added (app.use(...)) applies here
@@ -189,7 +198,13 @@ class App:
                 allow_loopback_dev=True,
                 rpc_path=cfg.rpc_path,
                 studio_url=lambda: cfg.studio_path if cfg.studio_enabled() else None,
+                title=self._admin_title(),
             )
+
+    def _admin_title(self) -> str:
+        """`<name> Admin` when lyn.json has a name, else `Lyn Admin`."""
+        name = (self.project.config.name or "").strip()
+        return f"{name} Admin" if name else "Lyn Admin"
 
     def hot(self, enabled: bool = True) -> App:
         """Enables hot reload, Lyn Studio (`/_lyn/studio`), and dev Lyn Admin (`/_lyn/admin`)."""
@@ -198,13 +213,26 @@ class App:
             self._enable_dev_admin()
         return self
 
+    def studio(
+        self,
+        *,
+        guard: Callable[[Request], Any] | None = None,
+        allowed_hosts: list[str] | tuple[str, ...] = (),
+    ) -> App:
+        """Who may open Lyn Studio (development only; never in production). Without a guard only this machine (a
+        loopback peer) gets in; `guard(request)` must return exactly True to let a request in instead. Host names
+        besides localhost and IP addresses go in `allowed_hosts` (or LYN_STUDIO_HOSTS, lyn.json "studio_hosts")."""
+        self._studio.guard = guard
+        self._studio.allowed_hosts = [str(h) for h in allowed_hosts]
+        return self
+
     def admin(
         self,
         *,
         guard: Callable[[Request], bool] | None = None,
         ability: str | None = None,
         authenticate: Callable[..., Any] | None = None,
-        title: str = "Lyn Admin",
+        title: str | None = None,
         built_in_login: bool = True,
         require_login: bool | None = None,
         auto_discover: bool = True,
@@ -233,7 +261,7 @@ class App:
         cfg = self.project.config
         self._admin = AdminPanel(
             project=self.project,
-            title=title,
+            title=title if title is not None else self._admin_title(),
             guard=guard,
             ability=ability,
             authenticate=authenticate,
@@ -255,12 +283,21 @@ class App:
 
     # WSGI 1.0 entry point
     def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
+        self.serving()
         try:
             req = Request.from_wsgi(environ, max_body_bytes=self.project.config.max_body_bytes)
-        except PayloadTooLarge as exc:
+        except (PayloadTooLarge, BodyCutShort) as exc:
             return self._error_json(exc).to_wsgi(start_response)
         res = self._dispatch_with_middleware(req)
         return res.to_wsgi(start_response)
+
+    def serving(self) -> None:
+        """This process answers for a server (WSGI, ASGI, Django). Where Studio is on, which is in development, its list has
+        the mails the process sends from now on."""
+        if not self._serving:
+            self._serving = True
+            if self.project.config.studio_enabled():
+                ActivityStore.keep_in(self.project.config.cache_path)
 
     # ASGI 3.0 entry point
     async def asgi(self, scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]) -> None:
@@ -278,6 +315,7 @@ class App:
         if scope_type != "http":
             return
 
+        self.serving()
         limit = self.project.config.max_body_bytes
         for k, v in scope.get("headers") or []:
             if bytes(k).lower() == b"content-length":
@@ -323,6 +361,12 @@ class App:
         # `/admin/` reaches the page /admin: middleware that compares paths must see that one
         req.path = req.path.rstrip("/") or "/"
         auth_scope = Auth.begin_request(req)
+        profiled = cfg.studio_enabled() and not req.path.startswith(cfg.studio_path) and req.path != "/_lyn/hmr"
+        # Studio's profiler: the SQL this request runs, with timings
+        recording = record_queries() if profiled else None
+        queries: list[dict[str, Any]] = []
+        user: Any = None
+        impersonating = False
         try:
             if cfg.hmr_enabled() and req.path != "/_lyn/hmr":
                 # An edited bootstrap.py runs again before the middleware it adds is chained (see Project._load_bootstrap)
@@ -338,13 +382,70 @@ class App:
             if res.cookies:
                 # The answer signs somebody in (or out): no shared cache may hand it to the next visitor
                 res.headers["cache-control"] = "no-store"
+            if recording is not None:
+                queries = recorded_queries()
+                stop_recording(recording)  # before Auth.user(), whose queries aren't the request's
+                recording = None
+                try:
+                    user, impersonating = Auth.user(), Auth.is_impersonating()
+                except Exception:
+                    user = None
         finally:
             Auth.end_request(auth_scope)
+            if recording is not None:
+                stop_recording(recording)
         self._add_security_headers(req, res)
-        if cfg.studio_enabled() and not req.path.startswith(cfg.studio_path) and req.path != "/_lyn/hmr":
+        if profiled:
             ms = (time.perf_counter() - t0) * 1000.0
-            self._profiler.record(method=req.method, path=req.path, status=res.status, duration_ms=ms)
+            try:
+                self._profiler.record_request(
+                    req,
+                    res,
+                    ms,
+                    queries=queries,
+                    route=self._profile_route(req),
+                    error=self._profile_error(req, res),
+                    user=user,
+                    impersonating=impersonating,
+                    param_names=self._rpc_param_names,
+                )
+            except Exception:
+                log.debug("Lyn Studio could not profile a request", exc_info=True)
         return res
+
+    def _profile_route(self, req: Request) -> dict[str, Any] | None:
+        """What answered a request, for Studio's profiler: `{kind, pattern, handler, params}`."""
+        cfg = self.project.config
+        if req.path == cfg.rpc_path:
+            body = req.json if req.is_json and isinstance(req.json, dict) else {}
+            fn = body.get("fn") if isinstance(body.get("fn"), str) else ("batch" if "batch" in body else None)
+            return {"kind": "rpc", "pattern": cfg.rpc_path, "handler": fn, "params": {}}
+        if self._admin is not None and self._admin.handles(req.path):
+            return {"kind": "admin", "pattern": self._admin.prefix, "handler": "AdminPanel", "params": {}}
+        endpoint = self.project.match_endpoint(req.method, req.path)
+        if endpoint is not None:
+            return {"kind": "endpoint", "pattern": endpoint[0].pattern, "handler": endpoint[0].fn_def.name, "params": endpoint[1]}
+        page = self.project.match_page(req.path)
+        if page is not None:
+            return {"kind": "page", "pattern": page[0].pattern, "handler": page[0].comp_def.name, "params": page[1]}
+        return None
+
+    def _profile_error(self, req: Request, res: Response) -> str | None:
+        if req.unexpected_error is not None:  # whoever got the answer: Studio is the developer's
+            return error_details.text(req.unexpected_error, self.project.config.root)
+        if res.status < 500:
+            return None
+        try:
+            found = json.loads(res.body_string)
+            if isinstance(found, dict) and isinstance(found.get("error"), str):
+                return found["error"]
+        except (ValueError, AttributeError, TypeError):
+            pass
+        return f"HTTP {res.status}"
+
+    def _rpc_param_names(self, fn: str) -> list[str] | None:
+        entry = self.project.server_registry._entries.get(fn)
+        return [p.name for p in entry.fn_def.params] if entry is not None else None
 
     def _add_security_headers(self, req: Request, res: Response) -> None:
         """Default security headers (Config.security_headers, HSTS on HTTPS); a response's own headers win."""
@@ -377,7 +478,7 @@ class App:
             names = self.project.config.middleware
             if names:
                 self.project.boot()  # the bootstrap file defines them
-            res = self._response_of(Middleware.run(names, req, chain)) if names else chain(req)
+            res = self._response_of(Middleware.run(names, req, chain) if names else chain(req))
             # A header holding CR/LF/NUL (say, a redirect built from user input) would split the response.
             res.header_items()
         except Exception as exc:
@@ -406,48 +507,30 @@ class App:
             return True
         return "text/html" in accept or req.header("x-lyn-navigate") == "1"
 
-    def _error_html(self, exc: BaseException) -> Response:
-        """HTML 500 error page formatted for browsers and `hmr.js`'s compile-error overlay."""
+    def _error_html(self, req: Request, exc: BaseException) -> Response:
+        """The HTML 500 page, which `hmr.js` shows over the page that is open. (error_details: who may read what)"""
         log.error("Lyn request failed", exc_info=exc)
-        if self.project.config.debug_enabled():
-            kind = "Compile error" if isinstance(exc, CompileError) else type(exc).__name__
-            detail = f"{kind}: {exc}"
-        else:
-            detail = "Internal Server Error"
-        body = (
-            "<!DOCTYPE html>\n"
-            '<html lang="en">\n'
-            "<head>\n"
-            '<meta charset="utf-8">\n'
-            "<title>Lyn error</title>\n"
-            "</head>\n"
-            "<body>\n"
-            '<pre style="white-space:pre-wrap;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;'
-            'padding:1.5rem;color:#b91c1c">'
-            f"{RawHtml.escape(detail)}"
-            "</pre>\n"
-            "</body>\n"
-            "</html>\n"
-        )
+        req.unexpected_error = exc
+        body = error_details.page(exc, self.project.config, req)
         return Response.html(body, status=500, headers={"cache-control": "no-store"})
 
-    def _page_error(self, exc: BaseException) -> Response:
+    def _page_error(self, req: Request, exc: BaseException) -> Response:
         """The HTML answer when rendering a page raises: an RpcError's own status and message (they are meant for
-        the client), else the 500 page (details only in debug mode, always escaped)."""
+        the client), else the 500 page."""
         if isinstance(exc, RpcError):
             body = (
                 '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Lyn error</title>\n</head>\n'
                 f"<body>\n<p>{RawHtml.escape(str(exc))}</p>\n</body>\n</html>\n"
             )
             return Response.html(body, status=exc.status, headers={"cache-control": "no-store"})
-        return self._error_html(exc)
+        return self._error_html(req, exc)
 
     def _error_response(self, req: Request, exc: BaseException) -> Response:
         if self._wants_html_error(req, exc):
-            return self._error_html(exc)
-        return self._error_json(exc)
+            return self._error_html(req, exc)
+        return self._error_json(exc, req)
 
-    def _error_json(self, exc: BaseException) -> Response:
+    def _error_json(self, exc: BaseException, req: Request | None = None) -> Response:
         """The JSON answer for an exception: its own message for errors meant for the client, a generic one else."""
         no_store = {"cache-control": "no-store"}
         if isinstance(exc, ValidationError):
@@ -458,8 +541,9 @@ class App:
                 headers["retry-after"] = str(exc.retry_after)
             return Response.json({"ok": False, "error": str(exc), "data": exc.data}, status=exc.status, headers=headers)
         log.error("Lyn request failed", exc_info=exc)
-        msg = public_error(exc, debug=self.project.config.debug_enabled())
-        return Response.json({"ok": False, "error": msg}, status=500, headers=no_store)
+        if req is not None:
+            req.unexpected_error = exc
+        return Response.json({"ok": False, **error_details.fields(exc, self.project.config, req)}, status=500, headers=no_store)
 
     def _route_request(self, req: Request) -> Response:
         try:
@@ -531,7 +615,7 @@ class App:
                 return self._handle_file(req)
 
             # 4. Static files in `public/`
-            if req.method in ("GET", "HEAD"):
+            if req.method in ("GET", "HEAD") and path not in self._not_static:
                 static_res = self._try_static(path)
                 if static_res is not None:
                     return static_res
@@ -539,6 +623,8 @@ class App:
             # 6. Custom JSON / multipart endpoints (`@route("/api/...")`)
             ep_hit = self.project.match_endpoint(req.method, path)
             if ep_hit is not None:
+                if req.method in ("GET", "HEAD"):
+                    self._answered_by(ep_hit[0], path)
                 res = self._handle_endpoint(ep_hit[0], ep_hit[1], req)
                 if req.header("cookie") or req.header("authorization") or "set-cookie" in res.headers:
                     # Possibly one visitor's data: a shared cache must not serve it to the next one.
@@ -549,6 +635,7 @@ class App:
             if req.method == "GET":
                 page_hit = self.project.match_page(path)
                 if page_hit is not None:
+                    self._answered_by(page_hit[0], path)
                     return self._handle_page(page_hit[0], page_hit[1], req)
                 if self.project.not_found_route is not None:
                     not_found = self.project.not_found_route
@@ -581,7 +668,9 @@ class App:
         res = self.project.render_page_route(route, request_path=req.path, request=req)
         return Response.html(res["html"], status=404)
 
-    def _resolve_user(self, req: Request) -> Any:
+    def _resolve_user(self, req: Request, *, called: bool = False) -> Any:
+        """Who makes the request. `called`: it is for an endpoint or a server function, which the Admin Console calls for
+        whoever is signed in to it. On the app's own pages that person is nobody: the console's session isn't the app's."""
         user = req.user
         if user is None and self.project.config.auth_resolver is not None:
             user = self.project.config.auth_resolver(req)
@@ -591,13 +680,9 @@ class App:
             self.project.boot()  # the bootstrap sets the secret and connects the database the user is in
             user = Auth.user_from_request(req)
         if user is None:
-            adm_tok = req.cookies.get("_lyn_admin_session")
-            if adm_tok:
-                from ..admin_panel import AdminPanel
-
+            if called and self._admin is not None and self._admin.made_by_console(req):
                 self.project.boot()  # it looks the account up, and the bootstrap connects the database
-                quick = self._admin is not None and self._admin._is_local_dev_quick_login_allowed(req)
-                user = AdminPanel.decode_session(adm_tok, quick=quick)
+                user = self._admin.session_user(req)
         if user is None:
             user = Auth.user()
         if req.user is None and user is not None:
@@ -638,7 +723,7 @@ class App:
         if not isinstance(payload, dict):
             return Response.json({"ok": False, "error": "Invalid JSON payload"}, status=400)
 
-        user = self._resolve_user(req)
+        user = self._resolve_user(req, called=True)
         tok = Auth.push_request_user(user)
         try:
             result = self.project.server_registry.dispatch(payload, request=req, user=user)
@@ -684,10 +769,11 @@ class App:
                 LiveHub.register_sse_queue(q)
                 try:
                     # Read after the queue is there, so an event that comes in between is in one of the two (or both)
-                    last = 0
-                    for ev in LiveHub.events_since(since, channels=allowed, user=user)["events"]:
-                        last = ev["id"]
-                        yield f"id: {ev['id']}\ndata: {json_dumps(ev)}\n\n".encode("utf-8")
+                    last = int(since)
+                    while missed := LiveHub.events_since(last, channels=allowed, user=user)["events"]:  # (some at a time)
+                        for ev in missed:
+                            last = max(last, ev["id"])
+                            yield f"id: {ev['id']}\ndata: {json_dumps(ev)}\n\n".encode("utf-8")
                     deadline = time.monotonic() + timeout_sec
                     last_ping = time.monotonic()
                     while True:
@@ -754,7 +840,7 @@ class App:
         if req.method in UNSAFE_METHODS and req.media_type in SIMPLE_BODY_TYPES and is_cross_site(req):
             return Response.json({"ok": False, "error": "Cross-site request refused"}, status=403)
 
-        user = self._resolve_user(req)
+        user = self._resolve_user(req, called=True)
         fn = getattr(route.mod, route.fn_def.name)
         tok = Auth.push_request_user(user)
         try:
@@ -878,7 +964,7 @@ class App:
             if expects_json:
                 raise
             # A page is HTML, whatever the client accepts (curl sends */*): the error page, not JSON
-            return self._page_error(exc)
+            return self._page_error(req, exc)
         if rendered.get("redirect"):
             return Response.redirect(
                 rendered["redirect"], status=rendered["status"], allow_external=bool(rendered.get("allow_external"))
@@ -891,6 +977,12 @@ class App:
             secure = "; Secure" if req.is_secure or Env.is_production() else ""
             headers["set-cookie"] = f"_lyn_csrf={csrf}; Path=/; SameSite=Lax; HttpOnly{secure}"
         return Response.html(rendered["html"], status=rendered["status"], headers=headers)
+
+    def _answered_by(self, route: PageRoute | EndpointRoute, path: str) -> None:
+        """public/ was asked first and has no file for `path`. While the app runs without hot reload, that is asked once
+        for each address a route names in full (/about, not /posts/7): such a file comes with a deploy, not in between."""
+        if route.pattern == path and not self.project.config.hmr_enabled():
+            self._not_static.add(path)
 
     def _try_static(self, path: str) -> Response | None:
         pub = self.project.config.public_path

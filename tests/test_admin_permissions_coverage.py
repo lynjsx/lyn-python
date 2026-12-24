@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from lyn import Admin, App, Auth, Config, Db, Env, Permission, Permissions, Project, Request, Response, admin, permission
-from lyn.admin_panel import AdminPanel
+from lyn.admin_panel import AdminPanel, _AccountsUnreachable
 from lyn.errors import LynError, RateLimitError, RpcError
 from lyn.http.uploaded_file import UploadedFile
 
@@ -670,10 +670,11 @@ def Home():
         )
         # _rbac_users query exception & _has_db_users_table exception
         Db.connection().execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, username TEXT, password TEXT, role TEXT)")
-        with patch.object(Db, "table", side_effect=RuntimeError("db fail")):
-            self.assertEqual(panel._rbac_users(), [])
-        with patch.object(Db, "has_table", side_effect=RuntimeError("db fail")):
-            self.assertFalse(AdminPanel._has_db_users_table())
+        # (test_devtools_unreachable.py: what the console answers then)
+        with patch.object(Db, "table", side_effect=RuntimeError("db fail")), self.assertRaises(RuntimeError):
+            panel._rbac_users()
+        with patch.object(Db, "has_table", side_effect=RuntimeError("db fail")), self.assertRaisesRegex(_AccountsUnreachable, "db fail"):
+            AdminPanel._has_db_users_table()
 
         # Login / Logout / Dev-login edge cases
         self.assertEqual(panel.handle(_make_req("/_lyn/admin/api/login", "GET", headers=hdr)).status, 405)
@@ -705,7 +706,7 @@ def Home():
 
         # _access_error loopback check when allow_loopback_dev=True and require_login=False
         dev_no_login = AdminPanel(self.project, allow_loopback_dev=True, require_login=False)
-        self.assertEqual(dev_no_login._access_error(_make_req("/_lyn/admin", remote_ip="8.8.8.8"), True, "8.8.8.8").status, 403)  # type: ignore[union-attr]
+        self.assertEqual(dev_no_login._access_error(_make_req("/_lyn/admin", remote_ip="8.8.8.8"), True).status, 403)  # type: ignore[union-attr]
 
         # _active_non_admin_user via auth_resolver and via lyn_session cookie
         self.project.config.auth_resolver = lambda _req: {"id": 5, "role": "admin"}
@@ -762,12 +763,12 @@ def Home():
 
         # Dev quick login in production blocked + _dev_admin_accounts exception & non-dict row
         os.environ["APP_ENV"] = "production"
-        self.assertFalse(db_panel._is_local_dev_quick_login_allowed(_make_req("/_lyn/admin"), "127.0.0.1"))
+        self.assertFalse(db_panel._is_local_dev_quick_login_allowed(_make_req("/_lyn/admin")))
         os.environ.pop("APP_ENV", None)
-        with patch.object(Auth, "impersonatable_accounts", side_effect=RuntimeError("err")):
-            self.assertEqual(db_panel._dev_admin_accounts(_make_req("/_lyn/admin"), "127.0.0.1"), [])
+        with patch.object(Auth, "impersonatable_accounts", side_effect=RuntimeError("err")), self.assertRaisesRegex(_AccountsUnreachable, "err"):
+            db_panel._dev_admin_accounts(_make_req("/_lyn/admin"))  # (test_devtools_unreachable.py: what is answered then)
         with patch.object(Auth, "impersonatable_accounts", return_value=["not-a-dict", {"id": 1, "role": "admin"}]):
-            accs = db_panel._dev_admin_accounts(_make_req("/_lyn/admin"), "127.0.0.1")
+            accs = db_panel._dev_admin_accounts(_make_req("/_lyn/admin"))
             self.assertEqual(len(accs), 1)
 
 
