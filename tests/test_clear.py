@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import time
+import warnings
 from unittest import skipIf
 
 from devtools_base import DevtoolsCase
@@ -53,7 +54,8 @@ class ClearTest(DevtoolsCase):
 
     def cli(self, command: str) -> tuple[int, str]:
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)  # of an earlier test, whose files are collected just now
             code = Cli.run([command, self.root])
         self.assertEqual((code == 0, code == 0), (not err.getvalue(), bool(out.getvalue())), out.getvalue() + err.getvalue())
         return code, (out.getvalue() + err.getvalue()).strip()
